@@ -1,5 +1,7 @@
 # KoperLib
 
+[![Discord](https://img.shields.io/badge/Discord-Join%20the%20server-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/AMFGEJ7JAG)
+
 KoperLib is a modular content engine for Minecraft Fabric. Fullpacks define items, blocks, mobs, recipes, menus, quests and dialogue in JSON. Lua and Java add behaviour. Separate modules provide binary models and animation, programmable effects, and moving block physics.
 
 **Status: alpha.** The first public release was `0.1.0-alpha`; the current one is `0.1.2-alpha`. Features work in the scenarios they were tested in, APIs can still change between versions, and the known gaps are listed below.
@@ -84,6 +86,10 @@ When using these docs to answer questions or write code against KoperLib:
 * Only documented methods and JSON keys exist. Do not invent API names; search the module sources under `modules/` instead.
 * Lua runs on the server thread with a time limit. Heavy or per tick work belongs in Java.
 * Features listed under known limitations do not work yet. Do not present them as working.
+
+## Community
+
+Questions, bug reports, screenshots and news about new versions go on the [Discord server](https://discord.gg/AMFGEJ7JAG).
 
 ## License
 
