@@ -58,6 +58,11 @@ java {
 tasks.withType(JavaCompile).configureEach { options.release = 25 }
 tasks.named('test') { failOnNoDiscoveredTests = false }
 
+tasks.withType(AbstractArchiveTask).configureEach {
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+}
+
 // Native libraries are compiled once for the whole workspace. Their owning
 // subprojects copy only their own library into their resources.
 def rustTarget = file('engine/target/release')

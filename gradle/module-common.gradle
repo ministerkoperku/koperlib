@@ -26,6 +26,10 @@ java {
 }
 
 tasks.withType(JavaCompile).configureEach { options.release = 25 }
+tasks.withType(AbstractArchiveTask).configureEach {
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+}
 tasks.withType(Jar).configureEach {
     destinationDirectory = rootProject.layout.buildDirectory.dir('libs')
 }
