@@ -17,6 +17,14 @@ public final class KenderGeoBridge {
                        float bodyX, float bodyY, float bodyZ, Quaternionf rotation,
                        float offsetX, float offsetY, float offsetZ,
                        BlockPos worldPos, int packedLight);
+        /** As above, with the grid and the block's local cell, for per block poses (triggers, live values). */
+        default boolean submit(ClientLevel level, Object binding, BlockState state,
+                               float bodyX, float bodyY, float bodyZ, Quaternionf rotation,
+                               float offsetX, float offsetY, float offsetZ,
+                               BlockPos worldPos, int packedLight, long gridId, BlockPos localPos) {
+            return submit(level, binding, state, bodyX, bodyY, bodyZ, rotation, offsetX, offsetY, offsetZ,
+                worldPos, packedLight);
+        }
         default void dropMovingGrid(long id) {}
         default void clearMovingGrids() {}
         default boolean vulkanActive() { return false; }
@@ -50,6 +58,14 @@ public final class KenderGeoBridge {
         Provider current = provider;
         return current != null && binding != null && current.submit(level, binding, state,
             bodyX, bodyY, bodyZ, rotation, offsetX, offsetY, offsetZ, worldPos, packedLight);
+    }
+    public static boolean submit(ClientLevel level, Object binding, BlockState state,
+                                 float bodyX, float bodyY, float bodyZ, Quaternionf rotation,
+                                 float offsetX, float offsetY, float offsetZ,
+                                 BlockPos worldPos, int packedLight, long gridId, BlockPos localPos) {
+        Provider current = provider;
+        return current != null && binding != null && current.submit(level, binding, state,
+            bodyX, bodyY, bodyZ, rotation, offsetX, offsetY, offsetZ, worldPos, packedLight, gridId, localPos);
     }
     public static void drop(long id) {
         Provider current = provider;

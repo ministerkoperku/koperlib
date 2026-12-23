@@ -33,6 +33,7 @@ public final class KuiPreview {
     public static void clear() { CACHE.clear(); FAILED.clear(); }
 
     public static void render(GuiGraphicsExtractor g, KuiElement e, int mouseX, int mouseY) {
+        if (e.text.isBlank()) return;
         if (FAILED.contains(e.text)) return;
         LivingEntity ent = get(e.text);
         if (ent == null) return;

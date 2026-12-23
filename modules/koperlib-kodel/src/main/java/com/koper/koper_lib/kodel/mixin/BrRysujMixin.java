@@ -23,7 +23,6 @@ public abstract class BrRysujMixin {
         at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/entity/EntityRenderer;submit(Lnet/minecraft/client/renderer/entity/state/EntityRenderState;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/renderer/state/level/CameraRenderState;)V"))
     private void koperlib$bedrockDraw(EntityRenderer<?, ?> renderer, EntityRenderState state, PoseStack pose,
                                       SubmitNodeCollector tasks, CameraRenderState camera, Operation<Void> original) {
-        BrAktorzy.frame();
         BrKlatka k = ((BrNosiciel) state).koperlib$br();
         if (k == null || k.onVanillaModel || k.geo == null || k.geo.model == null) {
             original.call(renderer, state, pose, tasks, camera);

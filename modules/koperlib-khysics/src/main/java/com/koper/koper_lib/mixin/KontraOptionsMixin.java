@@ -1,5 +1,6 @@
 package com.koper.koper_lib.mixin;
 
+import com.koper.koper_lib.kender.KontraMachineCamera;
 import com.koper.koper_lib.kender.KontraRideClient;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
@@ -24,12 +25,11 @@ public abstract class KontraOptionsMixin {
 
     @Inject(method = "<init>", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Options;load()V"))
     private void koper$addKontraKeys(Minecraft minecraft, File workingDirectory, CallbackInfo ci) {
-        KeyMapping key = KontraRideClient.cameraModeKey();
-        for (KeyMapping existing : this.keyMappings) {
-            if (existing == key) return;
+        for (KeyMapping key : new KeyMapping[] { KontraRideClient.cameraModeKey(), KontraMachineCamera.key(), com.koper.koper_lib.kender.KhysGrabClient.key() }) {
+            if (Arrays.asList(this.keyMappings).contains(key)) continue;
+            KeyMapping[] next = Arrays.copyOf(this.keyMappings, this.keyMappings.length + 1);
+            next[next.length - 1] = key;
+            this.keyMappings = next;
         }
-        KeyMapping[] next = Arrays.copyOf(this.keyMappings, this.keyMappings.length + 1);
-        next[next.length - 1] = key;
-        this.keyMappings = next;
     }
 }

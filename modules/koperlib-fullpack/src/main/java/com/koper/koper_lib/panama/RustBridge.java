@@ -98,12 +98,21 @@ public final class RustBridge {
     public static boolean isUpcallActive() { return CMD_UPCALL_STUB != MemorySegment.NULL; }
 
     public static long scriptCreateVm() {
-        var h = fn("koper_script_create_vm", RET_LONG);
+        return scriptCreateVm(true);
+    }
+
+    // sandboxed=false is the trusted noapiver path. an engine too old to know it gets no vm at all,
+    // never a sandboxed one pretending to be what the pack asked for
+    public static long scriptCreateVm(boolean sandboxed) {
+        var with = fn("koper_script_create_vm_with", FunctionDescriptor.of(JAVA_LONG, JAVA_INT));
+        var h = with != null ? with : sandboxed ? fn("koper_script_create_vm", RET_LONG) : null;
         if (h == null) return 0L;
         try {
-            long handle = (long) h.invoke();
+            long handle = with != null ? (long) h.invoke(sandboxed ? 1 : 0) : (long) h.invoke();
             if (handle != 0L) {
-                scriptSetTimeout(handle, com.koper.koper_lib.fullpack.config.FullpackConfig.get().scriptTimeoutMs);
+                var config = com.koper.koper_lib.fullpack.config.FullpackConfig.get();
+                scriptSetTimeout(handle, config.scriptTimeoutMs);
+                scriptSetMemoryLimit(handle, Math.max(0L, config.scriptMemoryMb) * 1024L * 1024L);
             }
             if (handle != 0L && CMD_UPCALL_STUB != MemorySegment.NULL) {
                 scriptSetUpcall(handle, CMD_UPCALL_STUB);
@@ -121,6 +130,13 @@ public final class RustBridge {
         if (h == null || handle == 0L) return;
         try { h.invoke(handle, ms); }
         catch (Throwable e) { KoperLib.LOGGER.warn("[Script] set_timeout failed: {}", e.getMessage()); }
+    }
+
+    public static void scriptSetMemoryLimit(long handle, long bytes) {
+        var h = fn("koper_script_set_memory_limit", FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_LONG));
+        if (h == null || handle == 0L) return;
+        try { h.invoke(handle, bytes); }
+        catch (Throwable e) { KoperLib.LOGGER.warn("[Script] set_memory_limit failed: {}", e.getMessage()); }
     }
 
     public static void scriptSetUpcall(long handle, MemorySegment stub) {
@@ -173,6 +189,47 @@ public final class RustBridge {
             buf.set(JAVA_BYTE, bytes.length, (byte) 0);
             return (int) h.invoke(handle, buf) == 0;
         } catch (Throwable e) { KoperLib.LOGGER.error("[Script] exec failed", e); return false; }
+    }
+
+    // 1 truthy, 0 falsy, -1 error or no engine. cancellable events ask through this
+    public static int scriptExecFlag(long handle, String code) {
+        var h = fn("koper_script_exec_flag", INT_LONG_PTR);
+        if (h == null || handle == 0L) return -1;
+        try (Arena a = Arena.ofConfined()) {
+            return (int) h.invoke(handle, a.allocateFrom(code));
+        } catch (Throwable e) { KoperLib.LOGGER.error("[Script] exec_flag failed", e); return -1; }
+    }
+
+    public static boolean scriptSetPolicy(long handle, String json) {
+        var h = fn("koper_script_set_policy", INT_LONG_PTR);
+        if (h == null || handle == 0L) return false;
+        try (Arena a = Arena.ofConfined()) {
+            return (int) h.invoke(handle, a.allocateFrom(json)) == 0;
+        } catch (Throwable e) { KoperLib.LOGGER.error("[Script] set_policy failed", e); return false; }
+    }
+
+    public static void scriptRegate(long handle) {
+        var h = fn("koper_script_regate", INT_LONG);
+        if (h == null || handle == 0L) return;
+        try { h.invoke(handle); }
+        catch (Throwable e) { KoperLib.LOGGER.error("[Script] regate failed", e); }
+    }
+
+    public static void scriptTick(long handle, long gameTime, boolean day) {
+        var h = fn("koper_script_tick", FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT));
+        if (h == null || handle == 0L) return;
+        try { h.invoke(handle, gameTime, day ? 1 : 0); }
+        catch (Throwable e) { KoperLib.LOGGER.error("[Script] tick failed", e); }
+    }
+
+    // "apiver K feature,feature" from the engine, or null when it predates api tiers
+    public static String scriptApiInfo() {
+        var h = fn("koper_script_api_info", INT_PTR_LONG);
+        if (h == null) return null;
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment buf = a.allocate(1024);
+            return (int) h.invoke(buf, 1024L) > 0 ? buf.getString(0) : null;
+        } catch (Throwable e) { return null; }
     }
 
     // fallback for when upcall stub couldn't be built — drains the command queue manually

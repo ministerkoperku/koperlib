@@ -3,7 +3,7 @@
   "package": "com.koper.koper_lib.mixin",
   "plugin": "com.koper.koper_lib.coremod.KoperMixinKrzykacz",
   "compatibilityLevel": "JAVA_21",
-  "mixins": ["DisplayAccessor", "KoperPlacementRotationMixin"],
+  "mixins": ["DisplayAccessor", "KoperPlacementRotationMixin", "KoperPlaceRedirectMixin"],
   "client": ["KoperPlacementRotationClientMixin", "KoperAttachmentAttackMixin"],
   "injectors": { "defaultRequire": 1 }
 }

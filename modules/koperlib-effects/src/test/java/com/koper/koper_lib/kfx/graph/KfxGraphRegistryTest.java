@@ -8,10 +8,12 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class KfxGraphRegistryTest {
     @Test
@@ -122,6 +124,30 @@ final class KfxGraphRegistryTest {
 
         assertSame(active, registry.runtimeLinked("test:json_ring"));
         assertNull(registry.runtimeLinked("test:replacement"));
+    }
+
+    @Test
+    void aBrokenPackOnTheFirstLoadLeavesTheOtherPacksGraphs() {
+        KfxGraphRegistry registry = new KfxGraphRegistry();
+        registry.beginReload(Set.of(KfxOrigin.JSON, KfxOrigin.LUA));
+        registry.declare(KfxOrigin.JSON, jsonBase());
+        // half a script: its graph points at something the script died before declaring
+        registry.declare(KfxOrigin.LUA, wrapper("test:half_a_script", "missing", "test:nope", 100));
+
+        assertTrue(registry.finishFailedReload());
+        assertNotNull(registry.runtimeLinked("test:json_ring"));
+        assertNull(registry.runtimeLinked("test:half_a_script"));
+    }
+
+    @Test
+    void aBrokenPackOnALaterReloadKeepsWhatWasLive() {
+        KfxGraphRegistry registry = new KfxGraphRegistry();
+        registry.declare(KfxOrigin.JSON, jsonBase());
+        KfxLinkedGraph active = registry.linked("test:json_ring");
+
+        registry.beginReload(Set.of(KfxOrigin.JSON, KfxOrigin.LUA));
+        assertFalse(registry.finishFailedReload());
+        assertSame(active, registry.runtimeLinked("test:json_ring"));
     }
 
     @Test

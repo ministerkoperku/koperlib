@@ -10,13 +10,18 @@ authoring and runtime surface; known limits are listed below.
 
 ## Graph authoring and runtime
 
+A pack that fails to load does not take other packs' graphs with it. On the first load, what did load
+goes in. On a later reload with an error, the graphs from before it stay.
+
 Graphs support typed inputs, includes, deterministic compilation, live handles and client-resolved
 anchors. Server controllers perform contact sweeps and publish impact events. Materials and primitives
 lower into render batches; cosmetic collision does not apply gameplay damage.
 
 ### Fluent Lua graph and live handles
 
-Lua can assemble the same graph schema without hand-writing a nested JSON object:
+Lua can assemble the same graph schema without hand-writing a nested JSON object. `koper.kfx` is an
+experimental Lua API: the pack lists `"kfx"` under `experimental` in `pack.kopermeta`, or the calls
+raise an error (see [LUA_API.md](LUA_API.md#stability)).
 
 ```lua
 local fx = koper.kfx.graph("aq:void_cast")
@@ -297,6 +302,11 @@ Available anchors:
 - `Bone(entityId, boneName, entityFallback, missing)` subscribes to the current rendered Kodel bone
   transform. Kodel only captures bones requested by a live KFX anchor. Before that bone has rendered,
   or when the model has no such bone, the declared entity socket fallback is used.
+- `Body(bodyId, local, localNormal, missing)` rides a Khysics body: the point and normal are in the
+  body's own axes (the frame of its block offsets). The client resolves it against the pose the body is
+  drawn at this frame, so fire on a flying ship stays on its nozzle; a world anchor moved from the
+  server every tick runs ahead of the drawn body. Missing (the body gone or not synced) defaults to
+  `FADE`. Khysics answers the pose through `KoperBodyPoses`; without Khysics the anchor is missing.
 - `Between(start, end, mix, missing)` recursively resolves two anchors. `mix=0.5` is the midpoint and its
   forward axis points from start to end.
 
@@ -410,7 +420,7 @@ A `koper_lib:render/particles` node draws whatever source feeds it. The source d
 | source type | shape-specific fields | what it draws |
 |---|---|---|
 | `koper_lib:source/ring` | `radius`, `radius_to`, `spin`, `wobble`, `mode` | a ring, or an expanding shockwave with `"mode":"burst"` |
-| `koper_lib:source/spiral` | `radius`, `spin`, `depth`, `speed` | a helix along the effect axis |
+| `koper_lib:source/spiral` | `radius`, `radius_to`, `spin`, `depth`, `speed`, `along`, `phase` | a helix along the effect axis, `depth` long and centred on the start anchor. `speed` is its number of turns. `radius_to` narrows or widens it towards the far end, `along` slides it along the axis, `phase` turns it in degrees |
 | `koper_lib:source/sigil` | `radius`, `points`, `skip`, `spin` | the star polygon `{points/skip}`, e.g. a `{5/2}` pentagram |
 | `koper_lib:source/stream` | `wobble`, `speed` | sparks climbing the start-to-end line |
 | `koper_lib:source/orb` | `depth` | one particle at the anchor, for a core or a spark |
@@ -597,7 +607,116 @@ flat rings, lens flares, lit meshes and the built-in laser. Light falls back to 
 version in the main pass when the glow pass is off. An unregistered id or an effect that throws logs one
 error and that node stops drawing; the rest of the graph keeps going.
 
+**Pixel sprites.** An fx whose `usesSprites()` returns true gets one more `draw` call per frame, in
+which `paint.spritePass()` is true and only `paint.sprite(x, y, z, half, argb, sprite)` draws: one
+camera-facing quad from a strip of 8x8 pixel sprites, cutout like vanilla's opaque particles and lit
+by the world light where the effect is. `KfxPaint.DUST_0` to `DUST_7` are vanilla's dust frames,
+from one pixel to the full splotch, so an fx can look exactly like vanilla dust or smoke at one quad
+per mote and without vanilla's per-particle block collision. The sprite pass draws what the main pass
+last simulated; it never advances the effect.
+
 `KOPER_KFX_PODGLAD=fx` with the dev client photographs every built-in fx by night and by day.
+
+### KFX Deep: raymarched volumes and layered effects
+
+Fire, smoke and blasts that are bodies of gas and not sheets of particles. A deep effect hands the
+renderer volumes; the GPU marches a ray through each one at half resolution (a third with `-Dkoperlib.kfx.quality=low`),
+lights it, blooms it, bends the picture behind it and casts its light on the blocks around. They are
+ordinary fx ids for `koper_lib:render/fx`; the server only sends the id and the node's values.
+
+| id | look | `variant` |
+|---|---|---|
+| `koper_lib:deep/fire` | flame with embers, own smoke from intensity 1.4 | |
+| `koper_lib:deep/smoke` | lit smoke column, `core_color` makes its foot glow | |
+| `koper_lib:deep/jet` | burner or thruster along the start to end axis | 1: blue with shock diamonds |
+| `koper_lib:deep/explosion` | one-shot fireball cooling to soot, shockwave, debris | 1: no shockwave |
+| `koper_lib:deep/plasma` | ball of filaments | |
+| `koper_lib:deep/singularity` | black hole that bends the world behind it | |
+| `koper_lib:deep/shockwave` | one-shot sphere of pressed air | |
+
+A node without a colour gets the natural palette. At most 80 volumes are drawn per frame, further ones
+are dropped by distance and size.
+
+**Effects without Java.** `assets/<ns>/kfx_effects/<name>.json` in a mod or resource pack becomes the fx
+`<ns>:<name>`. F3+T reloads files and shaders and restarts running effects. A mistake is logged with its
+path, for example `$.layers[0].radus is not a known field`, and only that file is left out.
+
+```json
+{ "layers": [
+  { "kind": "explosion", "radius": 3, "to": 3, "color": "#FF7A1E", "hot": "#FFF0C8" },
+  { "kind": "screen", "to": 0.6, "shake": [[0, 2.5], [1, 0]], "aberration": [[0, 1], [1, 0]] },
+  { "kind": "particles", "texture": "line", "burst": 80, "life": [0.3, 0.9], "direction": "out",
+    "speed": [8, 20], "size": [[0, 0.2], [1, 0]], "face": "flight", "stretch": 0.05,
+    "color": [[0, "#FFFFFF"], [1, "#C02000"]], "brightness": 4 },
+  { "shader": "mymod:kfx/frost", "shape": "ball", "radius": 2, "from": 0.5, "to": 2.5,
+    "fade_in": 0.25, "fade_out": 1, "grow": [[0, 0.2], [1, 1]], "params": [0.35, 0, 0, 0],
+    "light": { "color": "#66B8FF", "power": 1.4, "reach": 9, "flicker": 0.2 } }
+] }
+```
+
+A layer has a built-in `kind` (`fire`, `smoke`, `explosion`, `jet`, `plasma`, `shockwave`, `singularity`)
+or its own `shader` with a `shape` (`column`, `ball`). `radius`, `length`, `offset` and light `reach` are
+multiplied by the node's `size`; `offset` is x and z across the axis and y along it. Times are seconds.
+A layer without `to` lasts as long as the node and its `life` stays 0, so `explosion` and `shockwave`
+need `to`. Further fields: `emission`, `turbulence`, `density`, `speed`, `refraction`, `variant`.
+Without `color` or `hot` the layer takes the node's.
+
+**Textured layers.** Drawn at full resolution into the same bloomed picture as the volumes:
+
+| `kind` | what | own fields |
+|---|---|---|
+| `particles` | sparks, smoke, flames, debris | `rate`, `burst`, `burst_every`, `count`, `life`, `shape` (`point`, `ball`, `ring`, `disc`, `column`), `shape_size`, `direction` (`axis`, `out`, `in`), `spread`, `speed`, `acceleration`, `drag`, `curl`, `swirl`, `pull`, `size`, `rotation`, `rot_speed`, `squash`, `face` (`camera`, `flight`, `flat`), `stretch`, `locked` |
+| `beam` | beams and lightning from start to end, or bolts with `direction` `ball` or `ring` | `strands`, `segments`, `width`, `grow`, `reach`, `length`, `jitter`, `reroll`, `twist`, `coil`, `sag`, `tile`, `scroll` |
+| `trail` | ribbons behind a moving anchor, or around the axis | `strands`, `memory`, `width`, `orbit`, `turn`, `rise`, `wave` |
+| `mesh` | `form` `disc` (floor marks), `ring`, `slash`, `tube`, `ball` | `repeat`, `every`, `life`, `size`, `height`, `band`, `arc`, `top`, `scatter`, `tilt`, `random_tilt`, `spin`, `sweep`, `tile`, `scroll` |
+| `screen` | what the hit does to the viewer, less with distance up to `reach`; needs `to` | `shake`, `flash` and its `color`, `impact`, `aberration`, `blur` |
+
+All but `screen` also take `texture`, `flipbook` `[columns, rows]`, `flipbook_fps`, `color`, `alpha`, `brightness` (over 1
+blooms), `erode` (0 to 1, eaten away by noise), `emission` (1 adds light, 0 covers like paint), `lit` and `soft`.
+A plain texture name is one of `textures/kfx/` in koper_lib: `glow`, `spark`, `line`, `burst`, `ring`, `shock`, `circle`,
+`crack`, `shard`, `slash`, `wind`, `energy`, `beam`, `trail`, and the 4 by 4 flipbooks `smoke`, `arc`, `flame`. They are
+painted by `tools/kfx_textures.py`. Another one is `mymod:rune`, for `assets/mymod/textures/kfx/rune.png`.
+
+A curve is a number, or `[[time, value], ...]` with time from 0 to 1 over the life; a third number in a key spreads it at
+random. A colour can run the same way, and `"main"` and `"hot"` are the node's. `impact` is a drawn black and white hit
+frame, inverted over 0.5. Shake and the rest of the screen's part follow the player's settings: Distortion Effects scales
+the shake, Hide Lightning Flashes turns off `flash` and `impact`.
+
+`koperstuff` ships six to take apart: `black_flash`, `thousand_cuts`, `hyper_beam`, `power_up`, `meteor_impact` and
+`void_domain`. `/koperlib kfx fx <size> <id>` plays any fx where you look. From Java:
+`KfxApi.playFx(level, "mymod:blast", start, end, size, ticks)`, no graph needed.
+
+**Own shaders.** `"shader": "mymod:kfx/frost"` is `assets/mymod/shaders/core/kfx/frost.fsh`. It only says
+what fills a point, KFX does the rest:
+
+```glsl
+#version 330
+#extension GL_ARB_separate_shader_objects : require
+#include <koper_lib:kfx_volume.glsl>
+
+// p: radii from the origin, y along the axis. h: 0 at the foot of a column, 1 at its tip
+Matter matter(KfxVolume v, vec3 p, float h, int detail) {
+    float n = fbm(p * 2.0 - vec3(0.0, kfxTime(v), 0.0), detail);
+    float d = smoothstep(0.0, 0.3, 0.8 - length(p) + (n - 0.5));
+    // density, heat (haze), light given off, colour lit by the world (black: not lit, cheaper)
+    return Matter(d, 0.0, v.color.rgb * d * v.hot.w, vec3(0.0));
+}
+```
+
+The include brings `noise`, `fbm`, `flame`, `kfxTime`, `kfxLife`, `kfxSeed`, `kfxTurbulence` and
+`v.params`. With `#define KFX_TRACE` before the include the shader also writes
+`bool trace(KfxVolume v, Ray ray)` and may take over the whole ray, as the singularity does. A shader that
+does not compile costs its own effect and one log line. From Java the same is
+`new KfxVolume(Identifier, Shape)`, added in `KfxFx.volumes`; there the id is the full `mymod:core/kfx/frost`.
+`koperstuff:frostfire` is a working example.
+
+**Shader packs.** Volumes are drawn after the pack has finished its picture and before the hand, against
+the world's depth. They need nothing from a pack, and a pack does not know about them: no volume shows in
+its reflections or shadows. Checked on Vulkan with Iris 1.12.3 (Complementary
+Reimagined r5.9.3) and GreenMarine 0.9.11 (`solstice_rt`). Sulkan had no 26.3 build to check with.
+
+`KOPER_KFX_PODGLAD=deep` photographs the volumes, `anime` the six layered ones. `-Dkoperlib.kfx.timer=true` measures the GPU time of the
+passes, `KfxDeepRenderer.gpuMillis()` reads it.
 
 ### Cosmetic particle collision
 

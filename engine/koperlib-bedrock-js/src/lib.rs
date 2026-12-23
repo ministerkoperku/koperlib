@@ -89,6 +89,15 @@ impl Resolver for KoperResolver {
         if !file.starts_with(&self.root) || !file.is_file() {
             return Err(rquickjs::Error::new_resolving(base, name));
         }
+        // the check above is only text. a symlink inside the pack can still point at /etc,
+        // so ask the disk where the file really lives and compare that too
+        let real_root = self.root.canonicalize().map_err(|_| rquickjs::Error::new_resolving(base, name))?;
+        let real_file = file.canonicalize().map_err(|_| rquickjs::Error::new_resolving(base, name))?;
+        if !real_file.starts_with(&real_root) {
+            eprintln!("[KoperLib] ERROR bedrock script import '{}' from '{}' refused: it is a link leading outside the pack ({})",
+                name, base, real_file.display());
+            return Err(rquickjs::Error::new_resolving(base, name));
+        }
         Ok(file.to_string_lossy().into_owned())
     }
 }

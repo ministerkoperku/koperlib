@@ -38,6 +38,13 @@ public final class KuiJson {
         return add("button", id, x, y, w, h, text, color);
     }
 
+    /** A button for a slot that may stay unused: it is not there at all until it is given a text. */
+    public KuiJson spareButton(String id, int x, int y, int w, int h) {
+        StringBuilder sb = head("button", id, x, y);
+        sb.append(",\"w\":").append(w).append(",\"h\":").append(h);
+        return push(sb.append(",\"text\":\"\",\"hide_empty\":true"));
+    }
+
     public KuiJson item(String id, int x, int y) {
         StringBuilder sb = head("item", id, x, y);
         sb.append(",\"item\":\"minecraft:air\"");

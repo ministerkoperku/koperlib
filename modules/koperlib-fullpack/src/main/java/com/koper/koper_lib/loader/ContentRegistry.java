@@ -14,6 +14,7 @@ import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.Identifier;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -37,6 +38,7 @@ public class ContentRegistry {
         BLOCKS.clear();
         ENTITIES.clear();
         ITEM_DATA.clear();
+        itemDataVersion++;
         BLOCK_DATA.clear();
         com.koper.koper_lib.core.KoperBlockRuntimeEvents.invalidate();
         com.koper.koper_lib.scripting.ItemScriptRegistry.clear();
@@ -47,7 +49,20 @@ public class ContentRegistry {
     // called from ItemFactory right after registerItem — stores the raw data for API access
     public static void storeItemData(String idStr, KoperItemData data) {
         Identifier id = Identifier.tryParse(idStr);
-        if (id != null && data != null) ITEM_DATA.put(id, data);
+        if (id != null && data != null) {
+            ITEM_DATA.put(id, data);
+            itemDataVersion++;
+        }
+    }
+
+    // bumped whenever ITEM_DATA changes, so per-tick users can cache what they derive from it
+    private static volatile int itemDataVersion;
+
+    public static int itemDataVersion() { return itemDataVersion; }
+
+    /** Every stored item's data, read only. */
+    public static java.util.Collection<KoperItemData> allItemData() {
+        return java.util.Collections.unmodifiableCollection(ITEM_DATA.values());
     }
 
     public static KoperItemData getItemData(Identifier id) {
@@ -59,6 +74,7 @@ public class ContentRegistry {
         if (id == null || data == null) return;
         BLOCK_DATA.put(id, data);
         com.koper.koper_lib.core.KoperBlockRuntimeEvents.invalidate(); // tick plan is derived from this map
+        com.koper.koper_lib.api.bigblock.KoperBigBlocks.dataChanged();
     }
 
     public static com.koper.koper_lib.data.KoperBlockData getBlockData(Identifier id) {
@@ -86,6 +102,68 @@ public class ContentRegistry {
             restoreIntrusiveCache(registry);
         }
         KoperLib.LOGGER.debug("[ContentRegistry] Intrusive holder caches restored for new content registration.");
+    }
+
+    /**
+     * Item components are bound only by a data reload (ReloadableServerResources). An item registered
+     * live has none until that async reload lands, and anything building an ItemStack of it in
+     * between (the creative tab, owner crash 2026-10-27) died on "Components not bound yet". Bind
+     * the item registry's components right after live registration, the same build a reload runs.
+     */
+    public static void bindLiveItemComponents(net.minecraft.core.HolderLookup.Provider lookup) {
+        if (lookup == null) {
+            KoperLib.LOGGER.error("[ContentRegistry] live items cannot get their components: no registry lookup. "
+                + "Opening the creative inventory before the reload finishes will crash");
+            return;
+        }
+        int bound = 0;
+        try {
+            for (var pending : BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(lookup)) {
+                if (!pending.key().equals(net.minecraft.core.registries.Registries.ITEM)) continue;
+                pending.apply();
+                bound++;
+            }
+        } catch (RuntimeException error) {
+            KoperLib.LOGGER.error("[ContentRegistry] binding live item components failed; new items stay unusable until "
+                + "the data reload finishes", error);
+            return;
+        }
+        if (bound == 0)
+            KoperLib.LOGGER.error("[ContentRegistry] item components were not bound after a live reload: no item initializers built");
+    }
+
+    /**
+     * A live reload of an item that is already registered: the item object stays, its component initializer
+     * is swapped for one built from this reload's settings. The old entries for the id go, so a field
+     * removed from the JSON (glint, lore) goes too. {@link #bindLiveItemComponents} then applies it; stacks
+     * made after that (the creative tab rebuilds its own) carry the new components.
+     */
+    public static void replaceItemComponents(Identifier id, Item.Properties settings) {
+        Item item = BuiltInRegistries.ITEM.getValue(id);
+        ResourceKey<Item> key = ResourceKey.create(Registries.ITEM, id);
+        try {
+            Method finalize = Item.Properties.class.getDeclaredMethod("finalizeInitializer",
+                net.minecraft.network.chat.Component.class, Identifier.class);
+            finalize.setAccessible(true);
+            Object initializer = finalize.invoke(settings,
+                net.minecraft.network.chat.Component.translatable(item.getDescriptionId()), settings.effectiveModel());
+
+            var initializers = BuiltInRegistries.DATA_COMPONENT_INITIALIZERS;
+            Field listField = initializers.getClass().getDeclaredField("initializers");
+            listField.setAccessible(true);
+            List<?> entries = (List<?>) listField.get(initializers);
+            Method entryKey = null;
+            for (var it = entries.iterator(); it.hasNext(); ) {
+                Object entry = it.next();
+                if (entryKey == null) { entryKey = entry.getClass().getDeclaredMethod("key"); entryKey.setAccessible(true); }
+                if (key.equals(entryKey.invoke(entry))) it.remove();
+            }
+            @SuppressWarnings("unchecked")
+            var typed = (net.minecraft.core.component.DataComponentInitializers.Initializer<Item>) initializer;
+            initializers.add(key, typed);
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            KoperLib.LOGGER.error("[ContentRegistry] {} keeps its old components until a restart: {}", id, error.toString());
+        }
     }
 
     private static void restoreIntrusiveCache(MappedRegistry<?> registry) {
@@ -137,9 +215,13 @@ public class ContentRegistry {
 
         if (!BuiltInRegistries.ITEM.containsKey(id)) {
             Registry.register(BuiltInRegistries.ITEM, id, item);
-            KoperLib.LOGGER.info("[ContentRegistry] Registered Item: {}", idStr);
+            com.koper.koper_lib.core.KoperLog.detail(KoperLib.LOGGER, "[ContentRegistry] Registered Item: {}", idStr);
         } else {
             KoperLib.LOGGER.debug("[ContentRegistry] Item already registered, refreshing assets: {}", idStr);
+            // a reload builds a fresh Item for an id the registry already holds. that object is never
+            // registered, so its holder never gets components and every ItemStack of it NPEs. the
+            // registered one is the only real item with this id
+            item = BuiltInRegistries.ITEM.getValue(id);
         }
 
         ITEMS.put(id, item);
@@ -164,7 +246,7 @@ public class ContentRegistry {
                 Item blockItem = new BlockItem(block, new Item.Properties().setId(itemKey));
                 Registry.register(BuiltInRegistries.ITEM, id, blockItem);
                 ITEMS.put(id, blockItem);
-                KoperLib.LOGGER.info("[ContentRegistry] Registered Block & BlockItem: {}", idStr);
+                com.koper.koper_lib.core.KoperLog.detail(KoperLib.LOGGER, "[ContentRegistry] Registered Block & BlockItem: {}", idStr);
             }
         } else {
             KoperLib.LOGGER.debug("[ContentRegistry] Block already registered, refreshing assets: {}", idStr);
@@ -182,7 +264,7 @@ public class ContentRegistry {
 
         if (!BuiltInRegistries.ENTITY_TYPE.containsKey(id)) {
             Registry.register(BuiltInRegistries.ENTITY_TYPE, id, entityType);
-            KoperLib.LOGGER.info("[ContentRegistry] Registered Entity: {}", idStr);
+            com.koper.koper_lib.core.KoperLog.detail(KoperLib.LOGGER, "[ContentRegistry] Registered Entity: {}", idStr);
         } else {
             KoperLib.LOGGER.debug("[ContentRegistry] Entity already registered: {}", idStr);
         }

@@ -1,10 +1,13 @@
 package com.koper.koper_lib.physics;
 
+import com.koper.koper_lib.api.core.KoperPerWorld;
 import com.koper.koper_lib.config.KoperLibConfig;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.MoverType;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.phys.Vec3;
+
+import com.koper.koper_lib.physics.carry.KhysCarryZone;
 
 import java.util.function.LongFunction;
 import java.util.function.Predicate;
@@ -30,6 +33,9 @@ public final class KontraGlue {
         public int stampTick = Integer.MIN_VALUE;
         public long lastRideNanos;       // visuals grace
         public float[] deckRot;          // support frame from the solve, HUD/camera stuff
+        public boolean leftDeck;         // released, the ground/wall flags still describe the deck
+        public long parkedId;            // parked body last stood on: vanilla ground, but still the support
+        public float[] parkedPos, parkedRot; // its pose while parked, the base the carry resumes from
     }
 
     public interface MindHaver { Mind koper$rideMind(); }
@@ -42,13 +48,24 @@ public final class KontraGlue {
     public static volatile Predicate<Entity> CLIENT_LOCAL = null;
     public static volatile Predicate<Entity> CLIENT_FAST = e -> false;
     public static volatile java.util.function.BiFunction<Entity,Vec3,Vec3> CLIENT_DEPARTURE = (e,at) -> null;
+    // the ride is an exact move with the body: terrain never sweeps it, a fast body would only find walls
+    // with it. the body's own collision handles terrain. the client player rides like this only inside a
+    // body-relative motion session, before that the old world-space glue runs
     public static boolean fastCarry(Entity e) {
-        return e.level().isClientSide()?CLIENT_FAST.test(e):com.koper.koper_lib.physics.dim.KhysDimensions.getFor(e.level().dimension().identifier().toString()).flight().fastFlight();
+        return !e.level().isClientSide() || CLIENT_FAST.test(e);
     }
+    // client: a body carries this (non-local) entity and places it every frame, see KontraRideClient.framed
+    public static volatile Predicate<Entity> CLIENT_FRAMED = e -> false;
+    // client: vanilla's position for a carried entity, kept for the moment the body lets it go
+    public static volatile java.util.function.BiConsumer<Entity, Vec3> CLIENT_VANILLA_TARGET = (e, at) -> {};
+    // client: the body block at a world cell under this tick's pose (water on bodies for entity fluid checks)
+    public static volatile java.util.function.Function<net.minecraft.core.BlockPos, net.minecraft.world.level.block.state.BlockState> CLIENT_BODY_BLOCK = pos -> null;
+    // carry zone of a body as the client sees it, see KhysCarryZone
+    public static volatile LongFunction<KhysCarryZone> CLIENT_ZONE = id -> null;
     public static volatile Predicate<Entity> CLIENT_VACUUM = e -> false;
 
-    // how long tracking survives with no support (jump arc ≈ 12 ticks)
-    private static final int LOST_GRACE_TICKS = 40;
+    // a live body whose zone cannot be built rides on the old reach test, once reported per body
+    private static final java.util.Set<Long> ZONELESS = KoperPerWorld.all(java.util.concurrent.ConcurrentHashMap.newKeySet());
     // 16 blocks/tick = 320 m/s. Koper gliders move fast; the old 8 was only a teleport guard
     // sized for walking-speed ships
     private static final double MAX_INHERITED_SQ = 256.0;
@@ -84,11 +101,7 @@ public final class KontraGlue {
             zeroGhost(m);
             return delta;
         }
-        if (self instanceof Player p && p.getAbilities().flying) {
-            if (m.deckId != 0L) release(self, m, "flying", true);
-            return ghostFeed(self, m, delta);
-        }
-
+        resumeFromParked(self, m);
         if (m.deckId != 0L) {
             float[] pose = peekPose(self, m.deckId);
             if (pose == null) {
@@ -110,6 +123,7 @@ public final class KontraGlue {
             double ix = pose[0] + now[0] - px;
             double iy = pose[1] + now[1] - py;
             double iz = pose[2] + now[2] - pz;
+            float[] oldRot = m.baseRot.clone();
             m.basePos[0] = pose[0]; m.basePos[1] = pose[1]; m.basePos[2] = pose[2];
             m.baseRot[0] = pose[3]; m.baseRot[1] = pose[4]; m.baseRot[2] = pose[5]; m.baseRot[3] = pose[6];
             double sq = ix * ix + iy * iy + iz * iz;
@@ -118,6 +132,7 @@ public final class KontraGlue {
                 zeroGhost(m);
                 return delta;
             }
+            if (!client && !(self instanceof Player)) turnWithBody(self, oldRot, pose);
             m.ghostX = ix; m.ghostY = iy; m.ghostZ = iz; // stepping off keeps this as momentum
             m.fedX = ix; m.fedY = iy; m.fedZ = iz;
             m.fedCarry = true;
@@ -141,12 +156,16 @@ public final class KontraGlue {
     }
 
     private static void dragGhost(Entity self, Mind m) {
-        if (self.onGround() || self.verticalCollision) {
+        // the first free move after the deck vanished still carries its ground and wall flags; read as a
+        // landing they ate 30% of the momentum of everything standing on a destroyed moving deck
+        boolean stale = m.leftDeck;
+        m.leftDeck = false;
+        if (!stale && (self.onGround() || self.verticalCollision)) {
             // vertical momentum DIES on landing — keeping it relaunched the player every
             // touchdown, bouncing them across the map like a rubber ball (koper report)
             m.ghostX *= 0.7; m.ghostZ *= 0.7; m.ghostY = 0.0;
         }
-        if (self.horizontalCollision) {
+        if (!stale && self.horizontalCollision) {
             m.ghostX *= 0.8; m.ghostY *= 0.6; m.ghostZ *= 0.8;
         }
         if (self.isInWater()) {
@@ -180,17 +199,22 @@ public final class KontraGlue {
                 }
             }
             m.deckRot = r.obbRot != null ? r.obbRot.clone() : m.deckRot;
-            KontraStanders.note(self, at, m.deckId, peekPose(self, m.deckId));
+            KontraStanders.track(self);
             m.lostTicks = 0;
             m.lastRideNanos = System.nanoTime();
             com.koper.koper_lib.network.KontraMotionServer.track(self);
             return;
         }
+        boolean worldFloor = solved != null && afterVanilla != null
+            && solved.y < -1.0e-7 && afterVanilla.y - solved.y > 1.0e-7;
+        if (worldFloor) noteParkedFloor(self, m, at);
         if (m.deckId == 0L) return;
+        // in a body-relative session the server ends the ride: it gets this position in the body's frame
+        // and answers with a leave. releasing here first would stop the reports it needs to see that
+        if (self.level().isClientSide() && CLIENT_FAST.test(self)) { m.lostTicks++; return; }
 
         // vanilla floor caught a fall the solve let through = we stand on the WORLD now
-        if (solved != null && afterVanilla != null
-                && solved.y < -1.0e-7 && afterVanilla.y - solved.y > 1.0e-7) {
+        if (worldFloor) {
             releaseAt(self, m, "world-ground", true, at);
             return;
         }
@@ -199,25 +223,147 @@ public final class KontraGlue {
             releaseAt(self, m, "deck-gone", true, at);
             return;
         }
-        double dx = at.x - pose[0], dy = at.y - pose[1], dz = at.z - pose[2];
-        double reach = pose[7] + 2.0;
-        if (dx * dx + dy * dy + dz * dz > reach * reach) {
-            releaseAt(self, m, "walked-away", true, at);
-            return;
+        // not touching anything: the ride holds as long as the entity stays in the body's space. a jump,
+        // a fall inside a tall cabin or creative flight off the deck keep riding; there is no timer
+        if (!inZone(self, m.deckId, at, pose)) {
+            // a plane is many bodies joined together: leaving the wing's zone over the hull is not leaving the
+            // plane. hand the rider to the joined body whose zone it is in, release only when it is in none
+            long next = joinedZoneAt(self, m.deckId, at);
+            if (next == 0L) {
+                releaseAt(self, m, "left-zone", true, at);
+                return;
+            }
+            com.koper.koper_lib.physics.carry.KhysCarryTrace.event(false, "handover", self.getId(), 0,
+                self.getType().toShortString() + " body " + m.deckId + " -> " + next);
+            m.deckId = next;
+            float[] np = peekPose(self, next);
+            m.basePos = new float[]{np[0], np[1], np[2]};
+            m.baseRot = new float[]{np[3], np[4], np[5], np[6]};
         }
-        // still near the hull (mid-jump etc.) — carry keeps flowing, but not forever
-        if (++m.lostTicks > LOST_GRACE_TICKS) releaseAt(self, m, "lost-grace", true, at);
+        m.lostTicks++;
+        KontraStanders.track(self);
+    }
+
+    /** Whether {@code at} (the entity's feet) is inside the carry zone of {@code body}, as this side sees it. */
+    public static boolean inCarryZone(Entity self, long body, Vec3 at) {
+        float[] pose = peekPose(self, body);
+        return pose != null && inZone(self, body, at, pose);
+    }
+
+    // middle of the entity's box, in the body's frame, against the body's carry zone
+    static boolean inZone(Entity self, long deckId, Vec3 at, float[] pose) {
+        KhysCarryZone zone = zone(self, deckId);
+        double cx = at.x, cy = at.y + self.getBbHeight() * 0.5, cz = at.z;
+        if (zone == null) {
+            if (ZONELESS.add(deckId))
+                com.koper.koper_lib.coremod.KoperCore.LOGGER.error("[Khysics] carry zone of body {} is missing on the {}; "
+                    + "riders on it fall back to a reach test around the body centre", deckId, self.level().isClientSide() ? "client" : "server");
+            double dx = cx - pose[0], dy = cy - pose[1], dz = cz - pose[2];
+            double reach = pose[7] + 2.0;
+            return dx * dx + dy * dy + dz * dz <= reach * reach;
+        }
+        double[] l = invRot(cx - pose[0], cy - pose[1], cz - pose[2], new float[]{pose[3], pose[4], pose[5], pose[6]});
+        return zone.contains(l[0], l[1], l[2]);
+    }
+
+    // server only: the joined body (same assembly) whose carry zone holds the entity, 0 when none does
+    private static long joinedZoneAt(Entity self, long deckId, Vec3 at) {
+        if (self.level().isClientSide()) return 0L;
+        for (long other : KoperPhys.assemblyOf(deckId)) {
+            if (other == deckId) continue;
+            float[] p = peekPose(self, other);
+            if (p != null && p[8] < 0.5f && inZone(self, other, at, p)) return other;
+        }
+        return 0L;
+    }
+
+    private static KhysCarryZone zone(Entity self, long id) {
+        if (self.level().isClientSide()) return CLIENT_ZONE.apply(id);
+        KontraEntry d = KoperPhys.all().get(id);
+        return d == null ? null : KhysCarryZone.of(d.offsets());
+    }
+
+    // a mob on a turning deck turns with it, or it spins in place relative to the deck it stands on
+    private static void turnWithBody(Entity self, float[] before, float[] pose) {
+        double[] f0 = fwdRot(0, 0, 1, before), f1 = fwdRot(0, 0, 1, new float[]{pose[3], pose[4], pose[5], pose[6]});
+        if (f0[0] * f0[0] + f0[2] * f0[2] < 1.0e-6 || f1[0] * f1[0] + f1[2] * f1[2] < 1.0e-6) return;
+        float turn = (float) Math.toDegrees(Math.atan2(-f1[0], f1[2]) - Math.atan2(-f0[0], f0[2]));
+        turn = net.minecraft.util.Mth.wrapDegrees(turn);
+        if (Math.abs(turn) < 1.0e-4f) return;
+        self.setYRot(self.getYRot() + turn);
+        self.setYHeadRot(self.getYHeadRot() + turn);
+        if (self instanceof net.minecraft.world.entity.LivingEntity le) le.yBodyRot += turn;
+    }
+
+    // ── parked bodies ───────────────────────────────────────────────────────────────
+    // a body resting on the world grid is plain solid blocks to vanilla, so an entity on it stands on
+    // "the world" and the ride ends. the body is still what holds it up. when it moves off again the ride
+    // has to be there on the first tick: a lift leaving its stop rose into a player nobody was carrying,
+    // the player sank into the plate and went through it (KL-134)
+
+    private static void noteParkedFloor(Entity self, Mind m, Vec3 at) {
+        // on the client only the local player carries itself, everything else is placed by the server
+        if (self.level().isClientSide()) {
+            Predicate<Entity> local = CLIENT_LOCAL;
+            if (local == null || !local.test(self)) return;
+        }
+        var box = self.getBoundingBox();
+        double half = (box.maxX - box.minX) * 0.5;
+        int y = (int) Math.floor(at.y - 0.05);
+        long found = 0L;
+        var cell = new net.minecraft.core.BlockPos.MutableBlockPos();
+        scan:
+        for (int x = (int) Math.floor(at.x - half); x <= (int) Math.floor(at.x + half); x++)
+            for (int z = (int) Math.floor(at.z - half); z <= (int) Math.floor(at.z + half); z++) {
+                found = KontraSolidBook.ownerAt(self.level(), cell.set(x, y, z));
+                if (found != 0L) break scan;
+            }
+        float[] pose = found == 0L ? null : peekPose(self, found);
+        if (pose == null) { m.parkedId = 0L; m.parkedPos = null; m.parkedRot = null; return; }
+        m.parkedId = found;
+        m.parkedPos = new float[]{pose[0], pose[1], pose[2]};
+        m.parkedRot = new float[]{pose[3], pose[4], pose[5], pose[6]};
+    }
+
+    /** The parked body under this entity started moving: it rides again, from the pose the body rested at. */
+    public static boolean resumeFromParked(Entity self, Mind m) {
+        if (m.parkedId == 0L || m.deckId != 0L) return false;
+        float[] pose = peekPose(self, m.parkedId);
+        if (pose == null) { m.parkedId = 0L; m.parkedPos = null; m.parkedRot = null; return false; }
+        if (pose[8] > 0.5f) return false;
+        long id = m.parkedId;
+        float[] basePos = m.parkedPos, baseRot = m.parkedRot;
+        m.parkedId = 0L; m.parkedPos = null; m.parkedRot = null;
+        // jumped or flew away from it while it stood: the last support was not this body any more
+        if (!inZone(self, id, self.position(), pose)) return false;
+        m.deckId = id;
+        m.basePos = basePos;
+        m.baseRot = baseRot;
+        m.lostTicks = 0;
+        m.lastRideNanos = System.nanoTime();
+        com.koper.koper_lib.physics.carry.KhysCarryTrace.event(self.level().isClientSide(), "resume-parked", self.getId(), 0,
+            self.getType().toShortString() + " body " + id);
+        if (!self.level().isClientSide()) com.koper.koper_lib.network.KontraMotionServer.track(self);
+        return true;
     }
 
     public static void release(Entity self, Mind m, String why, boolean keepGhost) {
         releaseAt(self,m,why,keepGhost,self.position());
     }
     private static void releaseAt(Entity self, Mind m, String why, boolean keepGhost,Vec3 at) {
-        if (m.deckId != 0L) dbg(self, "ride OFF id=" + m.deckId + " why=" + why);
+        if (m.deckId != 0L) {
+            dbg(self, "ride OFF id=" + m.deckId + " why=" + why);
+            com.koper.koper_lib.physics.carry.KhysCarryTrace.event(self.level().isClientSide(), "release", self.getId(), 0,
+                self.getType().toShortString() + " body " + m.deckId + " why " + why);
+        }
         if (keepGhost && fastCarry(self)) {
             Vec3 velocity=self.level().isClientSide()?CLIENT_DEPARTURE.apply(self,at):com.koper.koper_lib.network.KontraMotionServer.pointVelocity(m.deckId,at);
             if (velocity!=null && KontraFrame.finite(velocity)) { m.ghostX=velocity.x; m.ghostY=velocity.y; m.ghostZ=velocity.z; }
         }
+        // only a deck that vanished under the entity: a mob shoved off the bumper or walking off keeps
+        // the old landing drag, or it rode on in front of the hull at full speed and ended under the wheels
+        m.leftDeck = keepGhost && m.deckId != 0L && ("kontra-destroyed".equals(why) || "deck-gone".equals(why));
+        if (m.deckId != 0L) KontraStanders.released(self);
         m.deckId = 0L;
         m.basePos = null;
         m.baseRot = null;

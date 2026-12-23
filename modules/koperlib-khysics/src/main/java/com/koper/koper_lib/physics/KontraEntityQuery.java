@@ -32,7 +32,7 @@ public final class KontraEntityQuery {
             offset[0] + hx, offset[1] + hy, offset[2] + hz), position, rotation);
     }
 
-    KontraEntityQuery(AABB localBox, float[] position, float[] rotation) {
+    public KontraEntityQuery(AABB localBox, float[] position, float[] rotation) {
         double x = rotation[0], y = rotation[1], z = rotation[2], w = rotation[3];
         double scale = 2 / (x*x + y*y + z*z + w*w);
         // Columns of the normalized quaternion rotation matrix: local axes in world space.

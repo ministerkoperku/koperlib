@@ -61,7 +61,7 @@ public final class KoperMountSpots {
         double minY = bounds.minY - 0.5, maxY = bounds.maxY - 0.5;
         double minZ = bounds.minZ - 0.5, maxZ = bounds.maxZ - 0.5;
         double midX = (minX + maxX) * 0.5, midY = (minY + maxY) * 0.5, midZ = (minZ + maxZ) * 0.5;
-        List<Vec3> out = new ArrayList<>(5);
+        List<Vec3> out = new ArrayList<>(9);
         // on a small part the four corners sit within a couple of pixels of each other, so aiming a
         // hair off centre snapped a suspension onto a corner of the microblock. something that size
         // has one sensible mount and it is the middle of it
@@ -77,6 +77,7 @@ public final class KoperMountSpots {
             out.add(new Vec3(midX, midY, midZ));
             return out;
         }
+        // corners, middle, and the middle of each edge: a part centred across two blocks side by side
         switch (face.getAxis()) {
             case Y -> {
                 out.add(new Vec3(minX, midY, minZ));
@@ -84,6 +85,10 @@ public final class KoperMountSpots {
                 out.add(new Vec3(minX, midY, maxZ));
                 out.add(new Vec3(maxX, midY, maxZ));
                 out.add(new Vec3(midX, midY, midZ));
+                out.add(new Vec3(minX, midY, midZ));
+                out.add(new Vec3(maxX, midY, midZ));
+                out.add(new Vec3(midX, midY, minZ));
+                out.add(new Vec3(midX, midY, maxZ));
             }
             case X -> {
                 out.add(new Vec3(midX, minY, minZ));
@@ -91,6 +96,10 @@ public final class KoperMountSpots {
                 out.add(new Vec3(midX, maxY, minZ));
                 out.add(new Vec3(midX, maxY, maxZ));
                 out.add(new Vec3(midX, midY, midZ));
+                out.add(new Vec3(midX, minY, midZ));
+                out.add(new Vec3(midX, maxY, midZ));
+                out.add(new Vec3(midX, midY, minZ));
+                out.add(new Vec3(midX, midY, maxZ));
             }
             case Z -> {
                 out.add(new Vec3(minX, minY, midZ));
@@ -98,14 +107,50 @@ public final class KoperMountSpots {
                 out.add(new Vec3(minX, maxY, midZ));
                 out.add(new Vec3(maxX, maxY, midZ));
                 out.add(new Vec3(midX, midY, midZ));
+                out.add(new Vec3(minX, midY, midZ));
+                out.add(new Vec3(maxX, midY, midZ));
+                out.add(new Vec3(midX, minY, midZ));
+                out.add(new Vec3(midX, maxY, midZ));
             }
         }
         return out;
     }
 
+    // the middle of each half-size piece a whole block's face splits into: a part going onto a block face
+    // can sit on any of the four 8 px pieces like on micro blocks (owner 2026-12-04). only for parts put
+    // on a block face: a wheel on a bearing plate snapped to them and stood a quarter block off the axle
+    public static List<Vec3> pieceMiddles(BlockState state, Direction face) {
+        if (state == null || face == null || BY_BLOCK.containsKey(state.getBlock())
+                || BY_ID.containsKey(BuiltInRegistries.BLOCK.getKey(state.getBlock()))) return List.of();
+        AABB bounds = bounds(state);
+        double spanU = switch (face.getAxis()) { case Y, Z -> bounds.getXsize(); case X -> bounds.getZsize(); };
+        double spanV = switch (face.getAxis()) { case Y -> bounds.getZsize(); case X, Z -> bounds.getYsize(); };
+        if (spanU < 0.99 || spanV < 0.99) return List.of();
+        double midX = bounds.getCenter().x - 0.5, midY = bounds.getCenter().y - 0.5, midZ = bounds.getCenter().z - 0.5;
+        double qX = bounds.getXsize() * 0.25, qY = bounds.getYsize() * 0.25, qZ = bounds.getZsize() * 0.25;
+        List<Vec3> out = new ArrayList<>(4);
+        for (int a = -1; a <= 1; a += 2) for (int b = -1; b <= 1; b += 2)
+            out.add(switch (face.getAxis()) {
+                case Y -> new Vec3(midX + a * qX, midY, midZ + b * qZ);
+                case X -> new Vec3(midX, midY + a * qY, midZ + b * qZ);
+                case Z -> new Vec3(midX + a * qX, midY + b * qY, midZ);
+            });
+        return out;
+    }
+
+    // snap for a part going onto a block face: the face's spots plus its piece middles
+    public static Vec3 snapOnFace(BlockState state, Direction face, Vec3 tangent) {
+        List<Vec3> spots = new ArrayList<>(of(state, face));
+        spots.addAll(pieceMiddles(state, face));
+        return nearest(spots, face, tangent);
+    }
+
     // the spot you actually clicked. tangent is centred block-local; the normal component is ignored
     public static Vec3 snap(BlockState state, Direction face, Vec3 tangent) {
-        List<Vec3> spots = of(state, face);
+        return nearest(of(state, face), face, tangent);
+    }
+
+    private static Vec3 nearest(List<Vec3> spots, Direction face, Vec3 tangent) {
         if (spots.isEmpty()) return flatten(face, tangent);
         Vec3 aim = flatten(face, tangent);
         Vec3 best = null;

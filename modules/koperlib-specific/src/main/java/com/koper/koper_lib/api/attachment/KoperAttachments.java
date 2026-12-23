@@ -68,6 +68,62 @@ public final class KoperAttachments {
         else ROTATABLE_PLACEMENT_ITEM_IDS.remove(itemId);
     }
 
+    // client checks that hide the placement preview this frame: a mod placing the same item its own way
+    // (a tiny piece on a logic panel) draws its own ghost and must not get a second one beside it
+    private static final List<java.util.function.Predicate<net.minecraft.world.item.ItemStack>> PREVIEW_VETOES =
+        new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    /** while veto answers true for the held stack, no placement preview is drawn for it */
+    public static void vetoPlacementPreview(java.util.function.Predicate<net.minecraft.world.item.ItemStack> veto) {
+        PREVIEW_VETOES.add(veto);
+    }
+
+    public static boolean placementPreviewVetoed(net.minecraft.world.item.ItemStack held) {
+        for (var veto : PREVIEW_VETOES) {
+            try {
+                if (veto.test(held)) return true;
+            } catch (RuntimeException broken) {
+                // one mod's broken check must not kill every preview
+            }
+        }
+        return false;
+    }
+
+    /**
+     * An extra block the placement brings along. {@code offset} is the cell it needs free, relative to
+     * the placed cell; {@code shift} moves only the drawing, for parts that get nudged after they spawn.
+     */
+    public record PreviewPart(net.minecraft.core.BlockPos offset, net.minecraft.world.level.block.state.BlockState state,
+                              net.minecraft.world.phys.Vec3 shift) {
+        public PreviewPart(net.minecraft.core.BlockPos offset, net.minecraft.world.level.block.state.BlockState state) {
+            this(offset, state, net.minecraft.world.phys.Vec3.ZERO);
+        }
+    }
+
+    // blocks a placement spawns next to itself (a lift's platform above its foot). the preview draws them
+    // too, or the ghost shows half the thing and lies about whether it fits
+    private static final List<java.util.function.Function<net.minecraft.world.level.block.state.BlockState, List<PreviewPart>>>
+        PREVIEW_PARTS = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    /** parts answers the companion blocks for a placed state, or an empty list */
+    public static void addPreviewParts(
+            java.util.function.Function<net.minecraft.world.level.block.state.BlockState, List<PreviewPart>> parts) {
+        PREVIEW_PARTS.add(parts);
+    }
+
+    public static List<PreviewPart> previewParts(net.minecraft.world.level.block.state.BlockState placed) {
+        List<PreviewPart> out = new java.util.ArrayList<>();
+        for (var source : PREVIEW_PARTS) {
+            try {
+                var parts = source.apply(placed);
+                if (parts != null) out.addAll(parts);
+            } catch (RuntimeException broken) {
+                // same deal as the vetoes: one broken mod keeps its own parts, everyone else keeps theirs
+            }
+        }
+        return out;
+    }
+
     public static boolean hasPlacementPreview(Item item) {
         return PLACEMENT_ITEMS.contains(item)
             || PLACEMENT_ITEM_IDS.contains(BuiltInRegistries.ITEM.getKey(item));

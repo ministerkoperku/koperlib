@@ -44,6 +44,28 @@ public final class KfxGraphRegistry {
         stagedDeclarations = null;
     }
 
+    /**
+     * A reload where some pack failed. With effects already live the old ones stay. With nothing live
+     * yet there is nothing to protect: a broken script of one pack must not take every other pack's
+     * effects away, so what did load goes in. True when it did.
+     */
+    public synchronized boolean finishFailedReload() {
+        if (stagedDeclarations == null) return false;
+        boolean live = declarations.values().stream().anyMatch(entry -> entry.origin() == KfxOrigin.JSON || entry.origin() == KfxOrigin.LUA);
+        if (live) {
+            stagedDeclarations = null;
+            return false;
+        }
+        try {
+            commitReload();
+        } catch (KfxGraphException error) {
+            // half a script's graphs can point at what it never got to declare. json still stands alone
+            stagedDeclarations.values().removeIf(entry -> entry.origin() == KfxOrigin.LUA);
+            commitReload();
+        }
+        return true;
+    }
+
     public synchronized Map<String, KfxLinkedGraph> linkAll() {
         Map<String, KfxLinkedGraph> candidate = KfxGraphLinker.link(Map.copyOf(declarations));
         linked = candidate;

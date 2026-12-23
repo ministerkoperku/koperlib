@@ -1,5 +1,6 @@
 package com.koper.koper_lib.mixin;
 
+import com.koper.koper_lib.physics.scope.KhysScope;
 import com.koper.koper_lib.kender.KenderClientState;
 import com.koper.koper_lib.kender.KenderTargeting;
 import com.koper.koper_lib.physics.KoperPhys;
@@ -32,10 +33,20 @@ public abstract class ClientLevelAccessMixin {
             cir.setReturnValue(KenderClientState.gridBlockState(grid, self, pos));
             return;
         }
-        if (BYPASS.get() || KoperPhys.CLIENT_BLOCK_LOOKUP_BYPASS.get()) return;
+        if (BYPASS.get() || KhysScope.CLIENT_BLOCK_LOOKUP_BYPASS.active()) return;
         BlockState logical = KenderClientState.logicalBlockStateAt(pos);
         if (logical != null) { cir.setReturnValue(logical); return; }
-        if (KoperPhys.ENTITY_COLLISION_ACTIVE.get() || KenderClientState.isEmpty()) return;
+        if (KhysScope.ENTITY_COLLISION.active() || KenderClientState.isEmpty()) return;
+        // an entity applying the blocks it is inside sees body blocks under the pose of its own tick, where
+        // the real cell is empty (see KontraEntitySwimMixin)
+        if (KhysScope.ENTITY_INSIDE.active()) {
+            BlockState body = KenderClientState.tickBlockStateAt(pos);
+            if (body == null) return;
+            BYPASS.set(true);
+            try { if (!self.getBlockState(pos).isAir()) return; } finally { BYPASS.set(false); }
+            cir.setReturnValue(body);
+            return;
+        }
 
         // only overlay physics block state for the position KenderTargeting is actively aiming at
         // this prevents phantom blocks at rounded positions for ALL nearby blocks
@@ -64,33 +75,47 @@ public abstract class ClientLevelAccessMixin {
         cir.setReturnValue(phys);
     }
 
+    // the fluid of a body cell, for client code that runs in the body's grid: a dripstone looking for
+    // lava above it, a sponge, a kelp. only getBlockState answered for a body, so this read fell through
+    // to an empty chunk and every stalactite on a body dripped the default water at the "nothing above" rate
+    @Inject(method = "getFluidState", at = @At("HEAD"), cancellable = true)
+    private void koperlib$physicsFluidClientLookup(BlockPos pos,
+            CallbackInfoReturnable<net.minecraft.world.level.material.FluidState> cir) {
+        Level self = (Level)(Object)this;
+        if (!self.isClientSide()) return;
+        var grid = KenderClientState.activeGrid();
+        if (grid != null) {
+            cir.setReturnValue(KenderClientState.gridBlockState(grid, self, pos).getFluidState());
+            return;
+        }
+        if (BYPASS.get() || KhysScope.CLIENT_BLOCK_LOOKUP_BYPASS.active()) return;
+        BlockState logical = KenderClientState.logicalBlockStateAt(pos);
+        if (logical != null) cir.setReturnValue(logical.getFluidState());
+    }
+
     @Inject(method = "getBlockEntity", at = @At("HEAD"), cancellable = true, require = 0)
     private void koperlib$physicsBlockEntityClientLookup(BlockPos pos, CallbackInfoReturnable<BlockEntity> cir) {
         Level self = (Level)(Object)this;
         if (!self.isClientSide()) return;
         var grid = KenderClientState.activeGrid();
         if (grid != null) { cir.setReturnValue(KenderClientState.gridBlockEntity(grid, self, pos)); return; }
-        BlockEntity logical = KenderClientState.logicalBlockEntityAt(pos);
-        if (logical != null) { cir.setReturnValue(logical); return; }
-        if (BYPASS.get() || KoperPhys.CLIENT_BLOCK_LOOKUP_BYPASS.get()) return;
+        if (KenderClientState.logicalBlockStateAt(pos) != null) {
+            cir.setReturnValue(KenderClientState.logicalBlockEntityAt(pos));
+            return;
+        }
+        if (BYPASS.get() || KhysScope.CLIENT_BLOCK_LOOKUP_BYPASS.active()) return;
+        Minecraft mc = Minecraft.getInstance();
+        if (!mc.isSameThread() || KhysScope.ENTITY_COLLISION.active()) return;
         BYPASS.set(true);
         try {
-            if (self.getBlockEntity(pos) != null) return;
+            if (!self.getBlockState(pos).isAir()) return;
         } finally {
             BYPASS.set(false);
         }
-        var hit = KenderTargeting.getHit();
-        Minecraft mc = Minecraft.getInstance();
-        if (hit != null && mc.hitResult instanceof BlockHitResult blockHit && blockHit.getBlockPos().equals(pos)) {
-            var targetedGrid = KenderClientState.getById(hit.kontraId());
-            if (targetedGrid != null) {
-                BlockEntity targeted = targetedGrid.blockEntities.get(
-                    new BlockPos(hit.hitLocalX(), hit.hitLocalY(), hit.hitLocalZ()));
-                if (targeted != null) { cir.setReturnValue(targeted); return; }
-            }
+        var cell = KenderTargeting.targetedCell();
+        if (cell != null && mc.hitResult instanceof BlockHitResult blockHit && blockHit.getBlockPos().equals(pos)) {
+            cir.setReturnValue(cell.blockEntity());
         }
-        BlockEntity physical = KenderClientState.physicalBlockEntityAt(pos);
-        if (physical != null) cir.setReturnValue(physical);
     }
 
     @Inject(method = "isLoaded", at = @At("HEAD"), cancellable = true, require = 0)

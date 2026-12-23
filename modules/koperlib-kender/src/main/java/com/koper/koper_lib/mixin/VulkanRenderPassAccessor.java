@@ -16,4 +16,6 @@ public interface VulkanRenderPassAccessor {
     @Accessor("outputWidth")   int koperlib$width();
     @Accessor("outputHeight")  int koperlib$height();
     @Accessor("hasDepth")      boolean koperlib$hasDepth();
+    @Accessor("pipeline")      com.mojang.renderpearl.backend.vulkan.VulkanRenderPipeline koperlib$pipeline();
+    @Accessor("anyDescriptorDirty") void koperlib$setAnyDescriptorDirty(boolean dirty);
 }

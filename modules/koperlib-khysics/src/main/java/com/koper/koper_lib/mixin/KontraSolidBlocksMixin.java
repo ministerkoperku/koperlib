@@ -6,9 +6,7 @@ import net.minecraft.world.level.BlockCollisions;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.CollisionGetter;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.shapes.CollisionContext;
-import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.world.phys.shapes.VoxelShape;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -47,12 +45,6 @@ public abstract class KontraSolidBlocksMixin {
     private VoxelShape koper$kontraShape(CollisionContext ctx, BlockState state,
                                          CollisionGetter getter, BlockPos pos) {
         // only if THIS state is the one we just projected, else we'd stomp a real world block
-        if (KontraSolidBook.at(getter, pos) != state) return ctx.getCollisionShape(state, getter, pos);
-        var boxes = KontraSolidBook.shapeAt(getter, pos);
-        if (boxes == null || boxes.isEmpty()) return ctx.getCollisionShape(state, getter, pos);
-        VoxelShape out = Shapes.empty();
-        for (AABB b : boxes)
-            out = Shapes.or(out, Shapes.box(b.minX, b.minY, b.minZ, b.maxX, b.maxY, b.maxZ));
-        return out;
+        return KontraSolidBook.collisionShape(ctx, state, getter, pos);
     }
 }

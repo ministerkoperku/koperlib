@@ -215,6 +215,9 @@ fn event(b: &mut Book, v: &J, errs: &mut Vec<String>) -> Ev {
     Ev::Node { effect, sound, expr }
 }
 
+// "NaN" and "inf" parse as floats too
+fn finite(key: &str) -> Option<f32> { key.parse::<f32>().ok().filter(|t| t.is_finite()) }
+
 impl Def {
     pub fn build(src: &J) -> Def {
         let pe = src.get("particle_effect").unwrap_or(src);
@@ -248,7 +251,7 @@ impl Def {
                         let mut nodes = Vec::new();
                         if let Some(m) = cv.get("nodes").and_then(|x| x.as_object()) {
                             for (t, n) in m {
-                                let Ok(t) = t.parse::<f32>() else { continue };
+                                let Some(t) = finite(t) else { continue };
                                 let value = n.get("value");
                                 let lv = prog(&mut b, n.get("left_value").or(value), 0.0, &mut errs);
                                 let rv = prog(&mut b, n.get("right_value").or(value), 0.0, &mut errs);
@@ -381,7 +384,7 @@ impl Def {
                         for (i, c) in a.iter().enumerate() { stops.push((i as f32 / n as f32, color(c))); }
                     }
                     Some(J::Object(o)) => {
-                        for (k, c) in o { if let Ok(t) = k.parse::<f32>() { stops.push((t, color(c))); } }
+                        for (k, c) in o { if let Some(t) = finite(k) { stops.push((t, color(c))); } }
                         stops.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
                         // gradient keys are in interpolant units, normalise to the last one
                         if let Some(last) = stops.last().map(|s| s.0).filter(|l| *l > 0.0) {
@@ -562,7 +565,7 @@ impl Emitter {
                 }
                 CurveKind::Chain(n) if !n.is_empty() => {
                     let tt = c.input.num(&mut cx);
-                    if tt <= n[0].0 { n[0].1.num(&mut cx) } else if tt >= n[n.len() - 1].0 { n[n.len() - 1].2.num(&mut cx) } else {
+                    if !(tt > n[0].0) { n[0].1.num(&mut cx) } else if tt >= n[n.len() - 1].0 { n[n.len() - 1].2.num(&mut cx) } else {
                         let mut k = 0;
                         while k + 1 < n.len() && n[k + 1].0 <= tt { k += 1; }
                         let (a, b) = (&n[k], &n[k + 1]);
@@ -872,8 +875,9 @@ fn quad_of(def: &Def, origin: [f32; 3], p: &P, cx: &mut Ctx, _cam: [f32; 3]) -> 
             Tint::None => [1.0; 4],
             Tint::Rgba(c) => [c[0].num(cx), c[1].num(cx), c[2].num(cx), c[3].num(cx)],
             Tint::Gradient(stops, interp) => {
+                // written so a NaN from molang lands on the first stop, past both ends it indexed off the list
                 let t = interp.num(cx);
-                if stops.is_empty() { [1.0; 4] } else if t <= stops[0].0 { stops[0].1 } else if t >= stops[stops.len() - 1].0 { stops[stops.len() - 1].1 } else {
+                if stops.is_empty() { [1.0; 4] } else if !(t > stops[0].0) { stops[0].1 } else if t >= stops[stops.len() - 1].0 { stops[stops.len() - 1].1 } else {
                     let mut k = 0;
                     while k + 1 < stops.len() && stops[k + 1].0 <= t { k += 1; }
                     let (a, b) = (&stops[k], &stops[k + 1]);
@@ -894,6 +898,32 @@ pub const QUAD_FLOATS: usize = 19;
 mod tests {
     use super::*;
     use serde_json::json;
+
+    // a panic here leaves an extern "C" function and takes the whole game down
+    #[test]
+    fn a_nan_from_molang_does_not_index_past_the_stops() {
+        for (gradient, nodes) in [
+            (json!({"0.5": "#FFFF0000"}), json!({"0.5": {"value": 0.3, "slope": 0}})),
+            (json!({"0.0": "#FFFF0000", "inf": "#FF00FF00", "NaN": "#FF0000FF"}), json!({"NaN": {"value": 1, "slope": 0}, "0.0": {"value": 0.2, "slope": 0}})),
+        ] {
+            let src = json!({"format_version": "1.10.0", "particle_effect": {
+                "description": {"identifier": "t:nan", "basic_render_parameters": {"material": "particles_alpha", "texture": "x"}},
+                "curves": {"variable.size": {"type": "bezier_chain", "input": "math.pow(-1, 0.5)", "nodes": nodes}},
+                "components": {
+                    "minecraft:emitter_rate_steady": {"spawn_rate": 20, "max_particles": 100},
+                    "minecraft:emitter_lifetime_looping": {"active_time": 1},
+                    "minecraft:emitter_shape_point": {},
+                    "minecraft:particle_lifetime_expression": {"max_lifetime": 1},
+                    "minecraft:particle_appearance_billboard": {"size": ["v.size", "v.size"], "facing_camera_mode": "lookat_xyz",
+                        "uv": {"texture_width": 16, "texture_height": 16, "uv": [0, 0], "uv_size": [16, 16]}},
+                    "minecraft:particle_appearance_tinting": {"color": {"gradient": gradient, "interpolant": "math.pow(-1, 0.5)"}}
+                }}});
+            let mut e = Emitter::new(Arc::new(Def::build(&src)), [0.0; 3], 7);
+            let mut out = Vec::new();
+            for _ in 0..20 { e.tick(1.0 / 20.0, [0.0; 3], &mut out); }
+            assert!(out.len() >= QUAD_FLOATS, "nothing was drawn");
+        }
+    }
 
     #[test]
     fn steady_emitter_with_gravity_and_gradient() {

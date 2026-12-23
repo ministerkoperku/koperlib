@@ -3,7 +3,7 @@
 	"id": "koperlib_khysics",
 	"version": "${version}",
 	"name": "KoperLib Khysics",
-	"description": "Khysics, kontraktions, local grids and the Kender physics adapter; Create compatibility is built in conditionally.",
+	"description": "Khysics, kontraktions, local grids and the Kender physics adapter; Create on moving bodies is built in conditionally.",
 	"authors": [
 		"Koper"
 	],

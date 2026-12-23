@@ -49,7 +49,7 @@ public class LootTableFactory {
                 com.koper.koper_lib.scripting.UniversalScriptEngine.loadScript(scriptId);
             }
 
-            KoperLib.LOGGER.info("LootTableFactory: Registered loot table: {}", rawId);
+            com.koper.koper_lib.core.KoperLog.detail(KoperLib.LOGGER, "LootTableFactory: Registered loot table: {}", rawId);
         } catch (Exception e) {
             KoperLib.LOGGER.warn("LootTableFactory: Failed to build '{}': {}", rawId, e.getMessage());
         }

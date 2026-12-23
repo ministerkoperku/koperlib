@@ -68,6 +68,7 @@ public class KodelBoneHitMixin {
             // Swing arm (client visual) and send bone hit to server
             player.swing(InteractionHand.MAIN_HAND, player.getMainHandItem().getAttackAnimation(), false);
             ClientPlayNetworking.send(new KodelBoneHitPayload(target.getId(), hitBone, hitMult));
+            player.resetAttackStrengthTicker(); // vanilla attack() does this, the server mirrors it
             ci.cancel(); // Don't send vanilla PlayerAttackEntityC2SPacket
         }
         // If hitBone == null: player clicked entity area but missed all bones → vanilla attack as fallback

@@ -40,11 +40,11 @@ public abstract class BrPierwszaOsobaMixin {
         AbstractClientPlayer player = Minecraft.getInstance().player;
         if (avatar == null || player == null) return;
         boolean main = hand == InteractionHand.MAIN_HAND;
+        BrKlatka gracz = BrAktorzy.firstPersonPlayer(player, frame);
         BrKlatka att = stack.isEmpty() ? null : BrAktorzy.firstPersonAttachable(player, main, frame);
         HumanoidArm arm = main ? avatar.mainArm : avatar.mainArm.getOpposite();
         // a pack that animates the player: its own first person, arms and attachables from the model.
         // a held item without an attachable stays java's
-        BrKlatka gracz = BrAktorzy.firstPersonPlayer(player, frame);
         if (gracz != null && gracz.onVanillaModel && (att != null || stack.isEmpty())) {
             var renderer = Minecraft.getInstance().getEntityRenderDispatcher().getRenderer(avatar);
             BrAktorzy.pierwszaOsoba(gracz, att, renderer.getModel(), avatar.skin.body().texturePath(),

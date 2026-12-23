@@ -143,6 +143,36 @@ fn imports_cannot_leave_the_pack() {
     js_destroy(h);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_link_inside_the_pack_cannot_reach_outside_it() {
+    let dir = std::env::temp_dir().join(format!("koper_js_link_jail_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("pack/inner")).unwrap();
+    std::fs::create_dir_all(dir.join("outside")).unwrap();
+    std::fs::write(dir.join("outside/secret.js"), "export const s = 1;").unwrap();
+    std::fs::write(dir.join("pack/inner/ok.js"), "export const s = 2;").unwrap();
+    std::os::unix::fs::symlink(dir.join("outside/secret.js"), dir.join("pack/file_link.js")).unwrap();
+    std::os::unix::fs::symlink(dir.join("outside"), dir.join("pack/dir_link")).unwrap();
+    // a link that stays inside the pack is nobody's problem
+    std::os::unix::fs::symlink(dir.join("pack/inner/ok.js"), dir.join("pack/fine_link.js")).unwrap();
+    std::fs::write(dir.join("pack/file.js"), "import { s } from './file_link.js';").unwrap();
+    std::fs::write(dir.join("pack/dir.js"), "import { s } from './dir_link/secret.js';").unwrap();
+    std::fs::write(dir.join("pack/fine.js"), "import { s } from './fine_link.js';").unwrap();
+    let root = std::ffi::CString::new(dir.join("pack").to_str().unwrap()).unwrap();
+    let load = |file: &str| {
+        let h = js_create(root.as_ptr().cast());
+        let entry = std::ffi::CString::new(dir.join("pack").join(file).to_str().unwrap()).unwrap();
+        let code = js_load(h, entry.as_ptr().cast());
+        js_destroy(h);
+        code
+    };
+    assert_eq!(load("file.js"), 1, "a file link out of the pack was followed");
+    assert_eq!(load("dir.js"), 1, "a folder link out of the pack was followed");
+    assert_eq!(load("fine.js"), 0, "a link inside the pack was refused");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn sample_addon_script_loads_and_runs() {
     // the same main.js the fullpack converter test uses, straight out of the java test resources
@@ -199,4 +229,175 @@ fn unhandled_rejection_is_logged() {
     assert!(seen_has("Unhandled promise rejection: Error: no usable sites"), "{:?}", SEEN.lock().unwrap());
     assert!(!seen_has("caught later"));
     js_destroy(h);
+}
+
+#[test]
+fn permutation_with_state_updates_either_alias_spelling() {
+    extern "C" fn permutations(req: *const u8, len: i32, out: *mut u8, _cap: i32) -> i32 {
+        let text = unsafe { std::str::from_utf8(std::slice::from_raw_parts(req, len as usize)).unwrap() };
+        let q: serde_json::Value = serde_json::from_str(text).unwrap();
+        let answer = if q["op"] == "perm" {
+            // Gson visits the state object in wire order, applying the last spelling of a property.
+            let java_at = text.find("\"test_active\"").unwrap();
+            let bedrock_at = text.find("\"test:active\"").unwrap();
+            let last = if java_at > bedrock_at { "test_active" } else { "test:active" };
+            serde_json::json!({"ty":"test:block", "st": {"test_active": q["st"][last], "test:active": q["st"][last]}}).to_string()
+        } else {
+            if q["op"] == "log" { eprintln!("{}", q["msg"]); }
+            "null".into()
+        };
+        unsafe { std::ptr::copy_nonoverlapping(answer.as_ptr(), out, answer.len()) };
+        answer.len() as i32
+    }
+    let dir = std::env::temp_dir().join(format!("koper_js_alias_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.js"), r#"
+        import { BlockPermutation } from "@minecraft/server";
+        const original = new BlockPermutation("test:block", {test_active: false, "test:active": false});
+        const javaUpdate = original.withState("test_active", true);
+        if (javaUpdate.getState("test_active") !== true || javaUpdate.getState("test:active") !== true)
+            throw new Error("Java spelling was overridden by the stale original alias");
+        const bedrockUpdate = javaUpdate.withState("test:active", false);
+        if (bedrockUpdate.getState("test_active") !== false || bedrockUpdate.getState("test:active") !== false)
+            throw new Error("original spelling was overridden by the stale Java alias");
+        if (original.getState("test_active") !== false) throw new Error("withState mutated the original");
+    "#).unwrap();
+    let root = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+    let h = js_create(root.as_ptr().cast());
+    js_set_query(h, permutations as *const () as usize);
+    js_set_timeout(h, 2000);
+    let entry = std::ffi::CString::new(dir.join("main.js").to_str().unwrap()).unwrap();
+    let result = js_load(h, entry.as_ptr().cast());
+    js_destroy(h);
+    assert_eq!(result, 0, "updating either spelling must update the shared property");
+}
+
+#[test]
+fn missing_dynamic_properties_are_undefined_and_storage_can_initialize() {
+    static VALUES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+    extern "C" fn properties(req: *const u8, len: i32, out: *mut u8, _cap: i32) -> i32 {
+        let text = unsafe { std::str::from_utf8(std::slice::from_raw_parts(req, len as usize)).unwrap() };
+        let q: serde_json::Value = serde_json::from_str(text).unwrap();
+        let answer = if q["op"] == "dyn" {
+            let key = format!("{}|{}", q["o"], q["k"]);
+            let mut values = VALUES.lock().unwrap();
+            if q["a"] == "set" {
+                values.retain(|(k, _)| k != &key);
+                if !q["v"].is_null() { values.push((key, q["v"].to_string())); }
+                "null".into()
+            } else {
+                values.iter().find(|(k, _)| k == &key).map(|(_, v)| v.clone()).unwrap_or("null".into())
+            }
+        } else {
+            if q["op"] == "log" { eprintln!("{}", q["msg"]); }
+            "null".into()
+        };
+        unsafe { std::ptr::copy_nonoverlapping(answer.as_ptr(), out, answer.len()) };
+        answer.len() as i32
+    }
+    VALUES.lock().unwrap().clear();
+    let dir = std::env::temp_dir().join(format!("koper_js_dyn_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.js"), r#"
+        import { Entity, world } from "@minecraft/server";
+        const entity = new Entity("test:entity", "test:machine");
+        for (const owner of [entity, world]) {
+            if (owner.getDynamicProperty("absent") !== undefined)
+                throw new Error("missing dynamic property must be undefined");
+            for (const value of [0, false, "", {x: 1, y: 2, z: 3}]) {
+                owner.setDynamicProperty("value", value);
+                if (JSON.stringify(owner.getDynamicProperty("value")) !== JSON.stringify(value))
+                    throw new Error("stored dynamic property changed");
+            }
+            owner.setDynamicProperty("value", undefined);
+            if (owner.getDynamicProperty("value") !== undefined) throw new Error("deletion did not clear value");
+            // Transactional storage distinguishes an absent manifest from a present but corrupt one.
+            const validate = (raw) => {
+                if (raw === undefined) return {generation: 0};
+                if (typeof raw !== "string") throw new Error("unverified storage manifest");
+                return JSON.parse(raw);
+            };
+            let rejected = false;
+            try { validate(null); } catch { rejected = true; }
+            if (!rejected) throw new Error("defined null must remain a corrupt manifest");
+            const load = () => validate(owner.getDynamicProperty("storage:commit"));
+            const current = load();
+            if (current.generation !== 0) throw new Error("fresh storage was not empty");
+            owner.setDynamicProperty("storage:commit", JSON.stringify({generation: 1}));
+            if (load().generation !== 1) throw new Error("verified storage was overwritten");
+        }
+    "#).unwrap();
+    let root = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+    let h = js_create(root.as_ptr().cast());
+    js_set_query(h, properties as *const () as usize);
+    js_set_timeout(h, 2000);
+    let entry = std::ffi::CString::new(dir.join("main.js").to_str().unwrap()).unwrap();
+    let result = js_load(h, entry.as_ptr().cast());
+    js_destroy(h);
+    assert_eq!(result, 0, "missing properties must allow fresh transactional storage");
+}
+
+#[test]
+fn player_input_info_reads_live_movement_and_buttons() {
+    static PHASE: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn input(req: *const u8, len: i32, out: *mut u8, _cap: i32) -> i32 {
+        let text = unsafe { std::str::from_utf8(std::slice::from_raw_parts(req, len as usize)).unwrap() };
+        let q: serde_json::Value = serde_json::from_str(text).unwrap();
+        let answer: String = match q["op"].as_str().unwrap_or("") {
+            "ent" => {
+                if q["e"] == "fallback" { r#"{"ok":true}"#.into() }
+                else if PHASE.load(Ordering::Relaxed) == 0 {
+                    r#"{"ok":true,"input":{"move":{"x":0,"y":0},"jump":false,"sneak":false}}"#.into()
+                } else {
+                    r#"{"ok":true,"input":{"move":{"x":-0.5,"y":1},"jump":true,"sneak":true}}"#.into()
+                }
+            }
+            "test.phase" => { PHASE.store(q["value"].as_u64().unwrap() as usize, Ordering::Relaxed); "null".into() }
+            _ => { if q["op"] == "log" { eprintln!("{}", q["msg"]); } "null".into() }
+        };
+        unsafe { std::ptr::copy_nonoverlapping(answer.as_ptr(), out, answer.len()) };
+        answer.len() as i32
+    }
+    PHASE.store(0, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("koper_js_input_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.js"), r#"
+        import { Entity, Player, InputButton, ButtonState } from "@minecraft/server";
+        const player = new Player("input", "minecraft:player");
+        const info = player.inputInfo;
+        const neutral = (info) => {
+            if (info.getMovementVector().x !== 0 || info.getMovementVector().y !== 0
+                || info.getButtonState(InputButton.Jump) !== ButtonState.Released
+                || info.getButtonState(InputButton.Sneak) !== ButtonState.Released)
+                throw new Error("neutral input was not released");
+        };
+        neutral(info);
+        neutral(new Player("fallback", "minecraft:player").inputInfo);
+        if (player.isJumping || new Player("fallback", "minecraft:player").isJumping)
+            throw new Error("released or missing jump input must not jump");
+        if (new Entity("fallback", "test:machine").isJumping)
+            throw new Error("nonplayer without input must not jump");
+        __koper.ask("test.phase", {value: 1});
+        __koper.enter();
+        const movement = info.getMovementVector();
+        if (movement.x !== -0.5 || movement.y !== 1) throw new Error("movement input was ignored");
+        if (info.getButtonState(InputButton.Jump) !== ButtonState.Pressed
+            || info.getButtonState(InputButton.Sneak) !== ButtonState.Pressed)
+            throw new Error("pressed buttons were ignored");
+        if (!player.isJumping) throw new Error("isJumping ignored pressed input");
+        movement.x = 99;
+        if (info.getMovementVector().x !== -0.5) throw new Error("movement vector mutated the snapshot");
+        __koper.ask("test.phase", {value: 0});
+        __koper.enter();
+        neutral(info);
+        if (player.isJumping) throw new Error("isJumping ignored released input");
+    "#).unwrap();
+    let root = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+    let h = js_create(root.as_ptr().cast());
+    js_set_query(h, input as *const () as usize);
+    js_set_timeout(h, 2000);
+    let entry = std::ffi::CString::new(dir.join("main.js").to_str().unwrap()).unwrap();
+    let result = js_load(h, entry.as_ptr().cast());
+    js_destroy(h);
+    assert_eq!(result, 0, "inputInfo must expose current player input");
 }

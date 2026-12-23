@@ -65,6 +65,14 @@ public class KenderGeoDrawMixin {
                 vp.rotateX((float) Math.toRadians(Math.abs(net.minecraft.util.Mth.cos(wd * pi - 0.2f) * bob) * 5.0f));
             }
             vp.mul(cam.viewRotationMatrix);
+            // fog needs the camera-relative position, but vp also carries each body's pose, so the shader
+            // rebuilds it from clip space: 1/P00, 1/P11, 1/P23 undo the projection, and world up seen through
+            // everything between projection and translation (hurt tilt, bobbing, view rotation) gives height
+            Matrix4f proj = cam.projectionMatrix;
+            Matrix4f worldToView = new Matrix4f(proj).invert().mul(vp);
+            org.joml.Vector3f up = worldToView.transformDirection(new org.joml.Vector3f(0f, 1f, 0f));
+            com.koper.koper_lib.kender.KenderFrame.setViewToWorld(new Matrix4f(worldToView).invert());
+            com.koper.koper_lib.kender.KenderFrame.setFogCamera(1f / proj.m00(), 1f / proj.m11(), Math.abs(proj.m23()) > 1e-6f ? 1f / proj.m23() : 0f, up.x, up.y, up.z);
             vp.translate((float) (ox - camPos.x), (float) (oy - camPos.y), (float) (oz - camPos.z));
             float[] vpArr = new float[16];
             vp.get(vpArr);

@@ -1,0 +1,11 @@
+[package]
+name    = "koperlib-cli"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "koperlib"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"

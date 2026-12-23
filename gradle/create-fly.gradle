@@ -1,0 +1,47 @@
+import groovy.json.JsonSlurper
+import java.security.MessageDigest
+import java.util.zip.ZipFile
+
+def libraryRoot = project.hasProperty('koperlib_path')
+        ? project.file(project.property('koperlib_path')) : rootProject.projectDir
+ext.createFlyJar = project.hasProperty('create_fly_jar')
+        ? rootProject.file(project.property('create_fly_jar'))
+        : new File(libraryRoot, 'libs/create-fly-26.3-6.0.9-3.jar')
+
+// A fresh clone has no jar: fetch the same public Create Fly release from Modrinth's maven once.
+if (!createFlyJar.isFile() && !project.hasProperty('create_fly_jar')) {
+    def version = createFlyJar.name.replaceFirst(/^create-fly-/, '').replaceFirst(/\.jar$/, '')
+    project.repositories {
+        maven { url = 'https://api.modrinth.com/maven'; content { includeGroup 'maven.modrinth' } }
+    }
+    def download = project.configurations.detachedConfiguration(project.dependencies.create("maven.modrinth:create-fly:${version}"))
+    download.transitive = false
+    createFlyJar.parentFile.mkdirs()
+    java.nio.file.Files.copy(download.singleFile.toPath(), createFlyJar.toPath())
+    logger.lifecycle("Create Fly ${version} downloaded from Modrinth to ${createFlyJar}")
+}
+
+def selected = createFlyJar
+def verify = tasks.register('verifyCreateFlyArtifact') {
+    inputs.file(selected).optional()
+    doLast {
+        if (!selected.isFile()) throw new GradleException(
+                "Create Fly compile artifact is missing. Set -Pcreate_fly_jar=<26.3 jar> or place it at ${selected}")
+        new ZipFile(selected).withCloseable { zip ->
+            def entry = zip.getEntry('fabric.mod.json')
+            if (entry == null) throw new GradleException('Create Fly artifact has no fabric.mod.json')
+            def metadata = zip.getInputStream(entry).withCloseable { new JsonSlurper().parse(it) }
+            def range = metadata.depends?.minecraft?.toString() ?: ''
+            if (metadata.id != 'create' || !range.contains('26.3') || range.contains('26.2'))
+                throw new GradleException("Expected Create Fly for Minecraft 26.3, got ${metadata.id} ${metadata.version} (${range})")
+            def digest = MessageDigest.getInstance('SHA-256')
+            selected.withInputStream { input ->
+                byte[] buffer = new byte[65536]
+                int count
+                while ((count = input.read(buffer)) != -1) digest.update(buffer, 0, count)
+            }
+            logger.lifecycle("Create integration artifact: ${selected.name}, version ${metadata.version}, SHA-256 ${digest.digest().encodeHex()}")
+        }
+    }
+}
+ext.createFlyFiles = files(selected).builtBy(verify)

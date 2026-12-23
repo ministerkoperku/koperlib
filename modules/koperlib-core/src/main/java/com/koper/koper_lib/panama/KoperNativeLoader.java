@@ -118,8 +118,14 @@ public final class KoperNativeLoader {
     }
 
     // pojav/zalith run an android jvm — /system is the tell, desktop linux has none of it
+    // ...but a glibc jvm in proot/chroot on a phone sees /system too, and bionic natives can't load
+    // into it. what decides is the libc this process actually mapped.
     static boolean isAndroid() {
         if (System.getProperty("java.vendor", "").toLowerCase().contains("android")) return true;
+        try {
+            String maps = Files.readString(Path.of("/proc/self/maps"));
+            if (maps.contains("/libc.so.6") || maps.contains("/ld-musl-")) return false;
+        } catch (Throwable ignored) {}
         try {
             return Files.exists(Path.of("/system/build.prop"));
         } catch (Throwable ignored) {

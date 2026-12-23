@@ -12,10 +12,15 @@ import net.minecraft.server.packs.resources.ResourceManager;
 public final class KoperKodelClient implements ClientModInitializer {
     @Override
     public void onInitializeClient() {
+        if (net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("greenmarine")) {
+            try { Class.forName("com.koper.koper_lib.kodel.compat.KodelGreenMarine").getMethod("install").invoke(null); }
+            catch (Throwable t) { com.koper.koper_lib.coremod.KoperCore.LOGGER.warn("[Kodel/GreenMarine] bridge failed to install", t); }
+        }
         installBlockBridge();
         KodelBlockRenderer.init();
         KoperOverlayRenderTypes.install();
         installMovingGridBridge();
+        com.koper.koper_lib.api.core.KenderModelScene.install(new KodelModelSceneProvider());
         KodelHitboxDebug.init();
         com.koper.koper_lib.api.core.KoperBoneAnchors.install(KodelBoneAnchors.provider());
         // a script asked an entity to play a clip for a while
@@ -25,14 +30,25 @@ public final class KoperKodelClient implements ClientModInitializer {
                 if (level != null)
                     KodelForcedClips.set(payload.entityId(), payload.clip(), payload.holdTicks(), level.getGameTime());
             }));
+        // a server asked a player to play a clip of a player animation
+        net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking.registerGlobalReceiver(KodelPlayerAnimPayload.TYPE,
+            (payload, ctx) -> ctx.client().execute(() ->
+                KodelPlayerAnim.play(payload.entityId(), payload.model(), payload.clip(), payload.mode())));
+        KodelPlayerAnimCommand.register();
+        devSources();
+        KodelItemDisplayCommand.register();
         // entity ids start over in the next world
         net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
+            com.koper.koper_lib.api.core.KenderModelScene.clear();
             KodelBlockRenderer.clearIndex();
             KodelMobek.clearClocks();
+            KodelPlayerAnim.forgetAll();
             com.koper.koper_lib.api.core.KoperBoneAnchors.clear();
         });
-        net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLevelEvents.AFTER_CLIENT_LEVEL_CHANGE.register((client, level) ->
-            com.koper.koper_lib.api.core.KoperBoneAnchors.clear());
+        net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLevelEvents.AFTER_CLIENT_LEVEL_CHANGE.register((client, level) -> {
+            com.koper.koper_lib.api.core.KenderModelScene.clear();
+            com.koper.koper_lib.api.core.KoperBoneAnchors.clear();
+        });
         com.koper.koper_lib.kodel.bedrock.BrPodglad.wlacz();
         net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking.registerGlobalReceiver(
             com.koper.koper_lib.api.core.BedrockStanPayload.TYPE, (payload, ctx) -> ctx.client().execute(() ->
@@ -68,7 +84,11 @@ public final class KoperKodelClient implements ClientModInitializer {
 
                 @Override
                 public void onResourceManagerReload(ResourceManager manager) {
+                    com.koper.koper_lib.api.core.KenderModelScene.clear();
+                    com.koper.koper_lib.kender.KenderVk.forgetFailedTextures();
                     KodelBook.clear();
+                    KodelTextures.clear();
+                    KodelPlayerAnim.clear();
                     KodelKlocBook.clear();
                     KodelZbrojaBook.clear();
                     com.koper.koper_lib.kodel.bedrock.BrAktorzy.przeladuj();
@@ -120,6 +140,14 @@ public final class KoperKodelClient implements ClientModInitializer {
                 return KodelBlockRenderer.kontraSubmit(level, (KodelBlockBook.Binding) binding, state,
                     bodyX, bodyY, bodyZ, rotation, offsetX, offsetY, offsetZ, worldPos, packedLight);
             }
+            @Override public boolean submit(net.minecraft.client.multiplayer.ClientLevel level,
+                    Object binding, net.minecraft.world.level.block.state.BlockState state,
+                    float bodyX, float bodyY, float bodyZ, org.joml.Quaternionf rotation,
+                    float offsetX, float offsetY, float offsetZ,
+                    net.minecraft.core.BlockPos worldPos, int packedLight, long gridId, net.minecraft.core.BlockPos localPos) {
+                return KodelBlockRenderer.kontraSubmit(level, (KodelBlockBook.Binding) binding, state,
+                    bodyX, bodyY, bodyZ, rotation, offsetX, offsetY, offsetZ, worldPos, packedLight, gridId, localPos);
+            }
             @Override public void dropMovingGrid(long id) {
                 KodelTriggerBox.dropKontra(id);
             }
@@ -153,5 +181,22 @@ public final class KoperKodelClient implements ClientModInitializer {
                 return KodelBlockRenderer.submitGeoOnKontra(collector, pose, state, gridId, localPos);
             }
         });
+    }
+
+    // -Dkoperlib.kodelSources=<fullpacks dir>[:<another>]: a mod's own source checkout, searched before
+    // the installed copy, so a Blockbench export into src/ shows after /kodelanim reload
+    private static void devSources() {
+        String dirs = System.getProperty("koperlib.kodelSources");
+        if (dirs == null || dirs.isBlank()) return;
+        int n = 0;
+        for (String dir : dirs.split(java.io.File.pathSeparator)) {
+            java.nio.file.Path root = java.nio.file.Path.of(dir.trim());
+            if (!java.nio.file.Files.isDirectory(root)) {
+                com.koper.koper_lib.coremod.KoperCore.LOGGER.error("[Kodel] koperlib.kodelSources: {} is not a directory", root);
+                continue;
+            }
+            com.koper.koper_lib.api.core.KoperPackSources.registerFirst("kodel-dev-" + n++, root, pack -> true);
+            com.koper.koper_lib.coremod.KoperCore.LOGGER.info("[Kodel] reading .kodel files first from {}", root);
+        }
     }
 }

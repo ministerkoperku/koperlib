@@ -1,7 +1,10 @@
+#[cfg(feature = "alloc")]
 use crate::dynamics::RigidBodySet;
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", feature = "alloc"))]
 use crate::geometry::ContactForceEvent;
+#[cfg(feature = "alloc")]
 use crate::geometry::{ColliderSet, CollisionEvent, ContactPair};
+#[cfg(feature = "alloc")]
 use crate::math::Real;
 
 bitflags::bitflags! {
@@ -87,7 +90,8 @@ impl Default for ActiveEvents {
 /// #   fn handle_contact_force_event(&self, _dt: Real, _bodies: &RigidBodySet, _colliders: &ColliderSet, _contact_pair: &ContactPair, _total_force_magnitude: Real) {}
 /// }
 /// ```
-pub trait EventHandler: Send + Sync {
+#[cfg(feature = "alloc")]
+pub trait EventHandler: crate::utils::MaybeSync {
     /// Called when two colliders start or stop touching each other.
     ///
     /// Collision events are triggered when intersection state changes (Started/Stopped).
@@ -136,6 +140,7 @@ pub trait EventHandler: Send + Sync {
     );
 }
 
+#[cfg(feature = "alloc")]
 impl EventHandler for () {
     fn handle_collision_event(
         &self,

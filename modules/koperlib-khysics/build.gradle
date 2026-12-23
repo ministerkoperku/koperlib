@@ -4,6 +4,8 @@ plugins {
 }
 
 apply from: rootProject.file('gradle/module-common.gradle')
+apply from: rootProject.file('gradle/create-fly.gradle')
+apply from: rootProject.file('gradle/greenmarine.gradle')
 base { archivesName = 'koperlib-khysics' }
 loom { accessWidenerPath = file('src/main/resources/koperlib_khysics.classtweaker') }
 
@@ -20,12 +22,11 @@ dependencies {
     compileOnly project(':koperlib-fullpack')
     compileOnly project(':koperlib-kodel')
     implementation(annotationProcessor('io.github.llamalad7:mixinextras-fabric:0.5.4'))
-    // compile only. there is no create fly for 26.3 yet, but the compat sources still need
-    // its classes to compile, so the 26.2 build comes from modrinth's maven and is never
-    // loaded at runtime (it is not in run/mods, which fabric force loads)
-    compileOnly 'maven.modrinth:create-fly:26.2-rc-2-6.0.9-1'
+    compileOnly createFlyFiles
+    compileOnly greenmarineFiles
     testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+    testRuntimeOnly greenmarineFiles
 }
 
 // the elpe backend test drives the real elpe .so through panama, same trick kodel uses
@@ -53,5 +54,12 @@ tasks.register('probeKontraGridPerf', JavaExec) {
     dependsOn testClasses
     classpath = sourceSets.test.runtimeClasspath
     mainClass = 'com.koper.koper_lib.physics.KontraGridPerfProbe'
+    maxHeapSize = '2g'
+}
+
+tasks.register('probeTerrainSlurperPerf', JavaExec) {
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'com.koper.koper_lib.physics.terrain.TerrainSlurperPerfProbe'
     maxHeapSize = '2g'
 }

@@ -115,8 +115,11 @@ public final class KfxGraphCompiler {
         add(stage, "spin", sourceValues.get("spin"));
         add(stage, "wobble", sourceValues.get("wobble"));
         add(stage, "depth", sourceValues.get("depth"));
-        stage.addProperty("x", 0.0);
-        stage.addProperty("y", 0.0);
+        // a spiral reads x as its phase in degrees and y as how far along the axis its middle sits
+        if (sourceValues.containsKey("phase")) add(stage, "x", sourceValues.get("phase"));
+        else stage.addProperty("x", 0.0);
+        if (sourceValues.containsKey("along")) add(stage, "y", sourceValues.get("along"));
+        else stage.addProperty("y", 0.0);
         stage.addProperty("z", 0.0);
         stage.addProperty("seed", (KfxRandom.derivedSeed(castSeed, nodeId) >>> 40) & 0xFFFFFFL);
         add(stage, "speed", sourceValues.get("speed"));

@@ -502,6 +502,7 @@ public final class BedrockPytajnik {
         if (e instanceof Mob m && m.getTarget() != null) o.add("target", ref(m.getTarget()));
         if (e instanceof ItemEntity ie) o.add("item", itemJson(ie.getItem()));
         if (e instanceof ServerPlayer p) {
+            o.add("input", BedrockWejscie.snapshot(p.getLastClientInput()));
             o.addProperty("gm", p.gameMode().getName());
             o.addProperty("lvl", p.experienceLevel);
             o.addProperty("xpNext", p.getXpNeededForNextLevel());
@@ -926,7 +927,7 @@ public final class BedrockPytajnik {
         if (name != null) o.addProperty("nameTag", name.getString());
         ItemLore lore = st.get(DataComponents.LORE);
         JsonArray lines = new JsonArray();
-        if (lore != null) lore.lines().forEach(l -> lines.add(l.getString()));
+        if (lore != null) lore.lines().forEach(l -> lines.add(opisJson(l)));
         o.add("lore", lines);
         o.addProperty("damage", st.getDamageValue());
         JsonArray ench = new JsonArray();
@@ -947,6 +948,25 @@ public final class BedrockPytajnik {
         return o;
     }
 
+    static Component opis(String line) {
+        String json = line.stripLeading();
+        if (json.startsWith("{") || json.startsWith("[")) {
+            try {
+                return ComponentSerialization.CODEC.parse(JsonOps.INSTANCE, JsonParser.parseString(json))
+                    .result().orElseGet(() -> Component.literal(line));
+            } catch (com.google.gson.JsonParseException ignored) {
+                return Component.literal(line);
+            }
+        }
+        return Component.literal(line);
+    }
+
+    static String opisJson(Component line) {
+        return ComponentSerialization.CODEC.encodeStart(JsonOps.INSTANCE, line).result()
+            .map(json -> json.isJsonPrimitive() ? json.getAsString() : json.toString())
+            .orElseGet(line::getString);
+    }
+
     static ItemStack stackOf(JsonElement j) {
         if (j == null || j.isJsonNull()) return ItemStack.EMPTY;
         JsonObject o = j.getAsJsonObject();
@@ -956,7 +976,7 @@ public final class BedrockPytajnik {
         if (o.has("nameTag") && !o.get("nameTag").isJsonNull()) st.set(DataComponents.CUSTOM_NAME, Component.literal(s(o, "nameTag")));
         if (o.has("lore") && !o.getAsJsonArray("lore").isEmpty()) {
             List<Component> lines = new ArrayList<>();
-            o.getAsJsonArray("lore").forEach(l -> lines.add(Component.literal(l.getAsString())));
+            o.getAsJsonArray("lore").forEach(l -> lines.add(opis(l.getAsString())));
             st.set(DataComponents.LORE, new ItemLore(lines));
         }
         if (o.has("damage") && d(o, "damage") > 0 && st.isDamageableItem()) st.setDamageValue((int) d(o, "damage"));
@@ -1293,6 +1313,7 @@ public final class BedrockPytajnik {
         for (var e : STATE_NAMES.entrySet()) {
             if (o.has(e.getValue()) && !o.has(e.getKey()) && !e.getKey().endsWith("_bit")) o.add(e.getKey(), o.get(e.getValue()));
         }
+        BedrockStany.mirror(o, BedrockSkrypciarz.blockStates(blockId(st)));
         return o;
     }
 
@@ -1447,8 +1468,10 @@ public final class BedrockPytajnik {
             }
         }
         if (states == null) return base;
+        JsonObject aliases = BedrockSkrypciarz.blockStates(blockId(base));
         for (var e : states.entrySet()) {
-            String name = STATE_NAMES.getOrDefault(e.getKey(), e.getKey());
+            String name = BedrockStany.javaName(e.getKey(), aliases);
+            name = STATE_NAMES.getOrDefault(name, name);
             Property<?> prop = base.getBlock().getStateDefinition().getProperty(name);
             if (prop == null) continue;
             String val = e.getValue().getAsString();

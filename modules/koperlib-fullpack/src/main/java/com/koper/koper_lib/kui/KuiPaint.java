@@ -13,6 +13,24 @@ import net.minecraft.util.Mth;
 public final class KuiPaint {
     private KuiPaint() {}
 
+    // a tooltip "item:<id>" is that item's own game tooltip, on any element (a count under an icon)
+    static net.minecraft.world.item.ItemStack tooltipItem(String tooltip) {
+        if (tooltip == null || !tooltip.startsWith("item:")) return null;
+        var id = net.minecraft.resources.Identifier.tryParse(tooltip.substring(5));
+        var it = id == null ? null : net.minecraft.core.registries.BuiltInRegistries.ITEM.getValue(id);
+        return it == null || it == net.minecraft.world.item.Items.AIR ? null : new net.minecraft.world.item.ItemStack(it);
+    }
+
+    // an item shown without a tooltip of its own shows the game's: its name, and with advanced tooltips
+    // (F3+H) its id, the mod it comes from first (owner 2026-12-16, the lesson panel's parts list)
+    static net.minecraft.world.item.ItemStack hoveredItem(KuiElement e, int mx, int my) {
+        if (!"item".equals(e.type) || !e.hit(mx, my)) return null;
+        var id = net.minecraft.resources.Identifier.tryParse(e.text);
+        var it = id == null ? null : net.minecraft.core.registries.BuiltInRegistries.ITEM.getValue(id);
+        if (it == null || it == net.minecraft.world.item.Items.AIR) return null;
+        return new net.minecraft.world.item.ItemStack(it);
+    }
+
     public static int BLACK = 0xFF090B10, PANEL = 0xFF181D26, PANEL_TOP = 0xFF252C38,
         GRAY = 0xFF202631, LIGHT = 0xFF465164, DARK = 0xFF11151C,
         SLOT = 0xFF111720, TITLE = 0xFFE7EBF2, MUTED = 0xFF8E98AA, HOVER = 0xFF2C3543,
@@ -48,18 +66,29 @@ public final class KuiPaint {
         g.fill(x + w - 2, y + 1, x + w - 1, y + h - 1, DARK);
     }
 
+    static int labelColor(KuiElement element) {
+        if (element.tinted) return element.color;
+        return switch (element.role) {
+            case "muted" -> MUTED;
+            case "accent" -> BAR;
+            default -> TITLE;
+        };
+    }
+
     // json-mode: draw the full widget at its absolute box
     public static void widget(GuiGraphicsExtractor g, Font font, KuiElement e, int mx, int my) {
+        if (e.gone()) return;
         switch (e.type) {
             case "label"    -> {
-                if (e.absW <= 0) { g.text(font, e.text, e.absX, e.absY, e.color); break; }
+                int color = labelColor(e);
+                if (e.absW <= 0) { g.text(font, e.text, e.absX, e.absY, color); break; }
                 switch (e.align) {
-                    case "center" -> centeredClippedText(g, font, e.text, e.absX, e.absY, e.absW, e.color);
+                    case "center" -> centeredClippedText(g, font, e.text, e.absX, e.absY, e.absW, color);
                     case "right" -> {
                         int slack = Math.max(0, e.absW - font.width(Component.literal(e.text)));
-                        clippedText(g, font, e.text, e.absX + slack, e.absY, e.absW - slack, e.color);
+                        clippedText(g, font, e.text, e.absX + slack, e.absY, e.absW - slack, color);
                     }
-                    default -> clippedText(g, font, e.text, e.absX, e.absY, e.absW, e.color);
+                    default -> clippedText(g, font, e.text, e.absX, e.absY, e.absW, color);
                 }
             }
             case "panel"    -> raised(g, e.absX, e.absY, e.absW, e.absH, e.tinted ? e.color : GRAY);
@@ -86,9 +115,20 @@ public final class KuiPaint {
             }
             case "progress" -> {
                 inset(g, e.absX, e.absY, e.absW, e.absH, TRACK);
-                float v = e.anim.equals("auto") ? autoCycle(e) : e.value;
-                int fill = Math.round(Mth.clamp(v, 0f, 1f) * (e.absW - 2));
-                if (fill > 0) g.fill(e.absX + 1, e.absY + 1, e.absX + 1 + fill, e.absY + e.absH - 1, BAR);
+                float v = Mth.clamp(e.anim.equals("auto") ? autoCycle(e) : e.value, 0f, 1f);
+                int front = e.tinted ? e.color : BAR;
+                if (e.style.equals("battery")) {
+                    battery(g, e, v);
+                } else if (e.style.equals("fluid") && fluid(g, e, v)) {
+                    // drawn
+                } else if (e.absH > e.absW) {
+                    // taller than wide: a tank, filling from the bottom
+                    int fill = Math.round(v * (e.absH - 2));
+                    if (fill > 0) g.fill(e.absX + 1, e.absY + e.absH - 1 - fill, e.absX + e.absW - 1, e.absY + e.absH - 1, front);
+                } else {
+                    int fill = Math.round(v * (e.absW - 2));
+                    if (fill > 0) g.fill(e.absX + 1, e.absY + 1, e.absX + 1 + fill, e.absY + e.absH - 1, front);
+                }
             }
             case "toggle"   -> {
                 int box = Math.min(12, e.absH);
@@ -422,5 +462,88 @@ public final class KuiPaint {
         g.fill(x, y, x + 1, y + h, DARK);
         g.fill(x, y + h - 1, x + w, y + h, LIGHT);
         g.fill(x + w - 1, y, x + w, y + h, LIGHT);
+    }
+
+    // ── progress styles ─────────────────────────────────────────────────────────
+
+    private static final java.util.Set<String> MISSING_FLUIDS = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    // the bar filled with a fluid's own block texture, tiled at its real size from the bottom (or the left).
+    // the block atlas animates it like the fluid in the world. false when the texture is missing: plain bar
+    private static boolean fluid(GuiGraphicsExtractor g, KuiElement e, float v) {
+        net.minecraft.client.renderer.texture.TextureAtlasSprite sprite = fluidSprite(e.fluid);
+        if (sprite == null) return false;
+        boolean tall = e.absH > e.absW;
+        int x0 = e.absX + 1, y0 = e.absY + 1, x1 = e.absX + e.absW - 1, y1 = e.absY + e.absH - 1;
+        int fill = Math.round(v * ((tall ? y1 - y0 : x1 - x0)));
+        if (fill <= 0) return true;
+        if (tall) y0 = y1 - fill;
+        else x1 = x0 + fill;
+        int tile = 16;
+        // tiles are counted from the bottom left, so the texture stays put while the level moves
+        for (int ty = y1; ty > y0; ty -= tile) {
+            int top = Math.max(y0, ty - tile);
+            for (int tx = x0; tx < x1; tx += tile) {
+                int right = Math.min(x1, tx + tile);
+                g.blit(sprite.atlasLocation(), tx, top, right, ty,
+                    sprite.getU(0f), sprite.getU((right - tx) / (float) tile),
+                    sprite.getV(1f - (ty - top) / (float) tile), sprite.getV(1f));
+            }
+        }
+        // a glint on the surface that breathes a little
+        float breath = 0.5f + 0.5f * Mth.sin((System.currentTimeMillis() % 4000L) / 4000f * Mth.TWO_PI);
+        int glint = ((int) (0x30 + 0x40 * breath) << 24) | 0xFFFFFF;
+        if (tall) g.fill(x0, y0, x1, y0 + 1, glint);
+        else g.fill(x1 - 1, y0, x1, y1, glint);
+        return true;
+    }
+
+    private static net.minecraft.client.renderer.texture.TextureAtlasSprite fluidSprite(String id) {
+        if (id == null || id.isBlank()) return null;
+        Identifier texture = Identifier.tryParse(id.contains(":") ? id : "minecraft:" + id);
+        if (texture == null) return null;
+        var atlas = net.minecraft.client.Minecraft.getInstance().getAtlasManager()
+            .getAtlasOrThrow(net.minecraft.data.AtlasIds.BLOCKS);
+        var sprite = atlas.getSprite(texture);
+        if (sprite == atlas.missingSprite()) {
+            if (MISSING_FLUIDS.add(id))
+                com.koper.koper_lib.KoperLib.LOGGER.error("[Kui] fluid texture {} is not in the block atlas, the bar is drawn plain", id);
+            return null;
+        }
+        return sprite;
+    }
+
+    // a battery: a body with a nub, its charge in cells, green, then yellow, red and blinking when nearly flat
+    private static void battery(GuiGraphicsExtractor g, KuiElement e, float v) {
+        boolean tall = e.absH > e.absW;
+        int nub = 2;
+        int bx = e.absX, by = e.absY + (tall ? nub : 0), bw = e.absW - (tall ? 0 : nub), bh = e.absH - (tall ? nub : 0);
+        if (tall) g.fill(bx + bw / 4, e.absY, bx + bw - bw / 4, e.absY + nub, LIGHT);
+        else g.fill(bx + bw, by + bh / 4, bx + bw + nub, by + bh - bh / 4, LIGHT);
+        inset(g, bx, by, bw, bh, TRACK);
+        int length = (tall ? bh : bw) - 4;
+        if (length <= 0) return;
+        int cells = Math.max(3, Math.min(10, length / 6));
+        float per = length / (float) cells;
+        int color = v > 0.5f ? 0xFF4CD964 : v > 0.2f ? 0xFFE0C040 : 0xFFE04848;
+        if (v > 0f && v < 0.15f && (System.currentTimeMillis() / 400L) % 2 == 0) color = 0xFF7A2626;
+        float lit = v * cells;
+        for (int i = 0; i < cells; i++) {
+            int a = Math.round(i * per), b = Math.round((i + 1) * per) - 1;
+            if (b <= a) b = a + 1;
+            float part = Mth.clamp(lit - i, 0f, 1f);
+            int shade = part <= 0f ? 0xFF1A2028 : color;
+            if (tall) {
+                int bottom = by + bh - 2;
+                int cy1 = bottom - a, cy0 = bottom - b;
+                g.fill(bx + 2, cy0, bx + bw - 2, cy1, 0xFF1A2028);
+                if (part > 0f) g.fill(bx + 2, cy1 - Math.max(1, Math.round((cy1 - cy0) * part)), bx + bw - 2, cy1, shade);
+            } else {
+                int left = bx + 2;
+                int cx0 = left + a, cx1 = left + b;
+                g.fill(cx0, by + 2, cx1, by + bh - 2, 0xFF1A2028);
+                if (part > 0f) g.fill(cx0, by + 2, cx0 + Math.max(1, Math.round((cx1 - cx0) * part)), by + bh - 2, shade);
+            }
+        }
     }
 }

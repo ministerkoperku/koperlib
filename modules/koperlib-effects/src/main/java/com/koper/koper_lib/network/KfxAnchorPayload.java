@@ -39,6 +39,9 @@ public record KfxAnchorPayload(long id, KfxAnchor start, KfxAnchor end) implemen
         } else if (anchor instanceof KfxAnchor.Between between) {
             buf.writeByte(3); writePolicy(buf, between.missing()); buf.writeFloat(between.mix());
             write(buf, between.start(), depth + 1); write(buf, between.end(), depth + 1);
+        } else if (anchor instanceof KfxAnchor.Body body) {
+            buf.writeByte(4); writePolicy(buf, body.missing()); buf.writeLong(body.body());
+            writeVec(buf, body.local()); writeVec(buf, body.normal());
         } else {
             throw new IllegalArgumentException("unknown KFX anchor " + anchor);
         }
@@ -64,6 +67,7 @@ public record KfxAnchorPayload(long id, KfxAnchor start, KfxAnchor end) implemen
                 float mix = buf.readFloat();
                 yield new KfxAnchor.Between(read(buf, depth + 1), read(buf, depth + 1), mix, missing);
             }
+            case 4 -> new KfxAnchor.Body(buf.readLong(), readVec(buf), readVec(buf), missing);
             default -> throw new IllegalArgumentException("unknown KFX anchor wire kind " + kind);
         };
     }
@@ -96,6 +100,7 @@ public record KfxAnchorPayload(long id, KfxAnchor start, KfxAnchor end) implemen
         if (anchor instanceof KfxAnchor.Entity) return 20;
         if (anchor instanceof KfxAnchor.Bone bone) return 9 + bone.bone().length() * 3 + estimated(bone.fallback());
         if (anchor instanceof KfxAnchor.Between between) return 6 + estimated(between.start()) + estimated(between.end());
+        if (anchor instanceof KfxAnchor.Body) return 34;
         return Integer.MAX_VALUE / 4;
     }
 

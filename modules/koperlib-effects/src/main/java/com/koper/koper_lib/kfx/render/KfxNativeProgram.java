@@ -176,7 +176,8 @@ public final class KfxNativeProgram {
                 number(stage, "speed", 0), style(stage),
                 ((argb >> 16) & 255) / 255.0f, ((argb >> 8) & 255) / 255.0f,
                 (argb & 255) / 255.0f, ((argb >>> 24) & 255) / 255.0f,
-                number(stage, "points", 5), number(stage, "skip", 2)
+                number(stage, "points", 5), number(stage, "skip", 2),
+                number(stage, "x", 0), number(stage, "y", 0)
             };
             nodes.add(new Node(fnv32(id), opcode(op), decorative, count, properties));
         });
@@ -210,7 +211,8 @@ public final class KfxNativeProgram {
                 number(stage, "speed", fx.speed), style(stage),
                 ((argb >> 16) & 255) / 255.0f, ((argb >> 8) & 255) / 255.0f,
                 (argb & 255) / 255.0f, ((argb >>> 24) & 255) / 255.0f,
-                number(stage, "points", 5), number(stage, "skip", 2)
+                number(stage, "points", 5), number(stage, "skip", 2),
+                number(stage, "x", 0), number(stage, "y", 0)
             };
             nodes.add(new Node(fnv32(id), opcode(op), decorative, count, properties));
         });

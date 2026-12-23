@@ -10,6 +10,21 @@ members = [
     "koperlib-kender",
     "koperlib-elpe",
     "kodel",
+    "koperlib-cli",
+]
+# the cli is a tool for pack authors, not a native the jar ships. keeping it out of the default
+# set means the per platform cross builds never try to link an executable for a phone
+default-members = [
+    "rapier3d",
+    "koperlib-core",
+    "koperlib-scripting",
+    "koperlib-bedrock-js",
+    "koperlib-molang",
+    "koperlib-fullpack-native",
+    "koperlib-khysics",
+    "koperlib-kender",
+    "koperlib-elpe",
+    "kodel",
 ]
 resolver = "2"
 
@@ -17,7 +32,10 @@ resolver = "2"
 opt-level      = 3
 lto            = true
 codegen-units  = 1
-panic          = "abort"
+# unwind, not abort: the physics thread wraps every tick in catch_unwind so one bad step logs and the
+# server lives. under abort those nets were decoration and a rapier panic took the whole JVM down.
+# a panic reaching an extern "C" entry still aborts exactly like before
+panic          = "unwind"
 
 [profile.dev]
 opt-level = 1
@@ -25,5 +43,3 @@ opt-level = 1
 # rquickjs ships no android bindings. bionic aarch64 is LP64 like glibc so the gnu ones fit
 [patch.crates-io]
 rquickjs-sys = { path = "vendor/rquickjs-sys" }
-# parry 0.26.1 with the BVH remove fix from parry 0.30, see vendor/parry3d/MODIFICATIONS.md
-parry3d = { path = "vendor/parry3d" }

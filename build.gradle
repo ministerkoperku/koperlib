@@ -62,9 +62,12 @@ tasks.named('test') { failOnNoDiscoveredTests = false }
 // subprojects copy only their own library into their resources.
 def rustTarget = file('engine/target/release')
 def os = org.gradle.internal.os.OperatingSystem.current()
+// the arch matters: an arm64 linux host (proot on a phone, an arm server) used to file its own
+// aarch64 build under linux-x86_64, which no runtime ever asks for there and no x86 jvm can load
+def hostArm = System.getProperty('os.arch', '').toLowerCase().contains('aarch64')
 ext.koperNativePlatform = os.isWindows() ? 'windows-x86_64'
     : os.isMacOsX() ? 'macos-aarch64'
-    : 'linux-x86_64'
+    : hostArm ? 'linux-aarch64' : 'linux-x86_64'
 ext.koperRustTarget = rustTarget
 ext.koperPrebuiltNatives = providers.gradleProperty('koperlib.prebuiltNatives').getOrNull()
 
@@ -95,6 +98,27 @@ def rustupHas = { String triple ->
     }
 }
 def termuxClang = '/data/data/com.termux/files/usr/bin/clang'
+def hasTool = { String... names ->
+    names.every { n -> System.getenv('PATH').split(File.pathSeparator).any { d -> new File(d, n).canExecute() || new File(d, n + '.exe').canExecute() } }
+}
+// android api 26 = 8.0, oldest thing zalith/pojav still runs the game on
+def androidApi = 26
+def androidToolchain = {
+    if (file(termuxClang).exists()) {
+        def tb = '/data/data/com.termux/files/usr/bin'
+        return [cc: "${tb}/clang", cxx: "${tb}/clang++", ar: "${tb}/llvm-ar"]
+    }
+    def ndk = System.getenv('ANDROID_NDK_HOME') ?: System.getenv('ANDROID_NDK_ROOT')
+    if (ndk == null) return null
+    def host = org.gradle.internal.os.OperatingSystem.current()
+    def hostTag = host.isWindows() ? 'windows-x86_64' : host.isMacOsX() ? 'darwin-x86_64' : 'linux-x86_64'
+    def bin = new File(ndk, "toolchains/llvm/prebuilt/${hostTag}/bin")
+    def ext = host.isWindows() ? '.cmd' : ''
+    def cc = new File(bin, "aarch64-linux-android${androidApi}-clang${ext}")
+    if (!cc.exists()) return null
+    return [cc: cc.path, cxx: new File(bin, "aarch64-linux-android${androidApi}-clang++${ext}").path,
+            ar: new File(bin, "llvm-ar${host.isWindows() ? '.exe' : ''}").path]
+}
 
 tasks.register('buildRust', Exec) {
     workingDir 'engine'
@@ -123,24 +147,38 @@ koperCrossJobs.each { jobName, platform ->
         group = 'koperlib native'
         description = "Cross-compiles the KoperLib Rust libs for ${platform} (${triple})"
         workingDir 'engine'
-        commandLine 'cargo', 'build', '--release', '--target', triple
+        // macs build their own dylibs. off a mac, cargo-zigbuild + zig link them (pure rust, only
+        // libSystem, zig ad-hoc signs arm64 so apple silicon actually loads it)
+        // same trick for windows when there's no mingw around (ucrt only, nothing extra to ship)
+        def hostOs = org.gradle.internal.os.OperatingSystem.current()
+        def zigCross = (platform.startsWith('macos') && !hostOs.isMacOsX()) ||
+                (platform.startsWith('windows') && !hostOs.isWindows() && !hasTool('x86_64-w64-mingw32-gcc'))
+        commandLine(zigCross ? ['cargo', 'zigbuild', '--release', '--target', triple]
+                           : ['cargo', 'build', '--release', '--target', triple])
         if (platform == 'android-aarch64') {
-            // bionic build for phones (zalith). termux clang does the linking, cc-crate
-            // deps (mlua vendored lua etc.) need the android clang too or they quietly
+            // bionic build for phones (zalith). termux clang does the linking on the phone,
+            // anywhere else the android NDK does (ANDROID_NDK_HOME / ANDROID_NDK_ROOT).
+            // cc-crate deps (mlua vendored lua etc.) need the android clang too or they quietly
             // build glibc objects and you find out at runtime. fuck that
-            def tb = '/data/data/com.termux/files/usr/bin'
-            environment 'CC_aarch64_linux_android', "${tb}/clang"
-            environment 'CXX_aarch64_linux_android', "${tb}/clang++"
-            environment 'AR_aarch64_linux_android', "${tb}/llvm-ar"
-            environment 'CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER', "${tb}/clang"
+            def tc = androidToolchain()
+            if (tc != null) {
+                environment 'CC_aarch64_linux_android', tc.cc
+                environment 'CXX_aarch64_linux_android', tc.cxx
+                environment 'AR_aarch64_linux_android', tc.ar
+                environment 'CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER', tc.cc
+            }
         }
         onlyIf {
             if (!rustupHas(triple)) {
                 logger.warn('[KoperLib/native] skipping {} — no rust target, fix with `rustup target add {}`', platform, triple)
                 return false
             }
-            if (platform == 'android-aarch64' && !file(termuxClang).exists()) {
-                logger.warn('[KoperLib/native] skipping android — no termux clang, this one only cross-builds from the phone')
+            if (zigCross && !hasTool('cargo-zigbuild', 'zig')) {
+                logger.warn('[KoperLib/native] skipping {} — cross build needs `cargo install cargo-zigbuild` and zig on PATH', platform)
+                return false
+            }
+            if (platform == 'android-aarch64' && androidToolchain() == null) {
+                logger.warn('[KoperLib/native] skipping android — no termux clang and no ANDROID_NDK_HOME')
                 return false
             }
             return true
@@ -263,7 +301,7 @@ def releaseJars = releaseSets.collect { set ->
         dependsOn moduleJars
         moduleJars.each { jarTask -> from(jarTask) { into 'META-INF/jars' } }
         from(metaDir)
-        // placeholder art from branding/icons/generate_icons.py, replace the png to change it
+        // placeholder art, replace the png to change it
         from("branding/icons/${set.file}.png") { into "assets/${set.id}"; rename { 'icon.png' } }
         from(files('COPYING', 'COPYING.LESSER', 'THIRD_PARTY.md'))
         if (set.file == 'koperlib-khysics') from('engine/rapier3d/LICENSE') { rename { 'LICENSE-rapier.txt' } }

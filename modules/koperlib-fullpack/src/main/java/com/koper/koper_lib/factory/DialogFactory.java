@@ -25,6 +25,6 @@ public class DialogFactory {
                 dialog.id, dialog.start);
 
         DialogBook.put(dialog);
-        KoperLib.LOGGER.info("DialogFactory: Registered dialog: {} ({} nodes)", dialog.id, dialog.nodes.size());
+        com.koper.koper_lib.core.KoperLog.detail(KoperLib.LOGGER, "DialogFactory: Registered dialog: {} ({} nodes)", dialog.id, dialog.nodes.size());
     }
 }

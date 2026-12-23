@@ -59,6 +59,10 @@ public final class BrPodglad {
             }
             return;
         }
+        if (System.getenv("KOPER_PODGLAD_FP") != null) {
+            pierwszaOsoba(mc);
+            return;
+        }
         t++;
         var opts = mc.options;
         switch (t) {
@@ -105,6 +109,35 @@ public final class BrPodglad {
                 }
             }
         }
+    }
+
+    private static void pierwszaOsoba(Minecraft mc) {
+        t++;
+        String who = mc.player.getName().getString();
+        if (t == 0) {
+            mc.options.setCameraType(CameraType.FIRST_PERSON);
+            mc.options.chatVisibility().set(net.minecraft.world.entity.player.ChatVisiblity.HIDDEN);
+            for (String slot : new String[] {"weapon.mainhand", "weapon.offhand", "armor.head", "armor.chest", "armor.legs", "armor.feet"})
+                komenda(mc, "item replace entity " + who + " " + slot + " with air");
+            komenda(mc, "gamemode creative " + who);
+            komenda(mc, "tp " + who + " 0 -60 0 0 0");
+        }
+        if (t == 40 && (!mc.player.getMainHandItem().isEmpty() || !mc.player.getOffhandItem().isEmpty())) {
+            t--;
+            return;
+        }
+        if (t == 100 || t == 160 || t == 220 || t == 280 || t == 360 || t == 383) {
+            fotka(mc, "fp_acceptance_" + t);
+            zrzut(mc);
+        }
+        if (t == 120) mc.player.setXRot(70);
+        if (t == 180) mc.player.setXRot(-45);
+        if (t == 240) { mc.player.setXRot(0); mc.player.setYRot(90); }
+        if (t == 300) komenda(mc, "item replace entity " + who + " weapon.mainhand with diamond_sword");
+        if (t == 320 && !mc.player.getMainHandItem().is(net.minecraft.world.item.Items.DIAMOND_SWORD)) { t--; return; }
+        if (t == 380) mc.options.keyAttack.setDown(true);
+        if (t == 381) mc.options.keyAttack.setDown(false);
+        if (t == 410) mc.stop();
     }
 
     // swings, turning on the spot, the inventory paperdoll. d = ticks since the item shots ended

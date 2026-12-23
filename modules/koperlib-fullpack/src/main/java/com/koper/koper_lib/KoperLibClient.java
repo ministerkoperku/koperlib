@@ -24,6 +24,7 @@ public class KoperLibClient implements ClientModInitializer {
     @Override
     public void onInitializeClient() {
         com.koper.koper_lib.kui.KuiThemes.init();
+        com.koper.koper_lib.fullpack.download.FullpackDownloadsClient.init();
         net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents.CLIENT_STARTED.register(client ->
             com.koper.koper_lib.loader.FullpackTombstones.registerStartupTombstones());
         net.fabricmc.fabric.api.client.item.v1.ItemTooltipCallback.EVENT.register((stack, context, flag, lines) -> {
@@ -42,6 +43,23 @@ public class KoperLibClient implements ClientModInitializer {
                         java.util.stream.Collectors.toMap(
                             com.koper.koper_lib.network.FullPackSyncPayload.PackEntry::id,
                             java.util.function.Function.identity(), (a, b) -> a));
+                // the server runs these with files and os access. both sides have to opt in, since
+                // the client is the one trusting a stranger's server with that
+                java.util.List<String> outside = payload.packs().stream()
+                    .filter(com.koper.koper_lib.network.FullPackSyncPayload.PackEntry::outsideSandbox)
+                    .map(com.koper.koper_lib.network.FullPackSyncPayload.PackEntry::name).toList();
+                if (!outside.isEmpty()) {
+                    if (!com.koper.koper_lib.fullpack.config.FullpackConfig.get().trustFullpacks) {
+                        context.player().connection.getConnection().disconnect(
+                            Component.literal("§c[KoperLib] This server runs Fullpack scripts outside the Lua sandbox:"
+                                + "\n§e" + String.join(", ", outside)
+                                + "\n§7They can read and write files on the server. To join anyway, set"
+                                + "\n§ftrustFullpacks §7to §ftrue §7in §fconfig/koperlib/fullpack.json§7."));
+                        return;
+                    }
+                    context.player().sendSystemMessage(Component.literal(
+                        "§c[KoperLib] Running outside the Lua sandbox: §e" + String.join(", ", outside)));
+                }
                 for (var pack : payload.packs()) {
                     var local = localPacks.get(pack.id());
                     boolean missing = local == null;
@@ -102,9 +120,10 @@ public class KoperLibClient implements ClientModInitializer {
         ClientPlayNetworking.registerGlobalReceiver(com.koper.koper_lib.network.KuiWidgetUpdatePayload.TYPE, (payload, context) ->
             context.client().execute(() -> {
                 var s = context.client().gui.screen();
-                if (s instanceof com.koper.koper_lib.kui.KuiScreen ks) ks.updateWidget(payload.widget(), payload.value());
-                else if (s instanceof com.koper.koper_lib.kui.KuiMenuScreen ms) ms.updateWidget(payload.widget(), payload.value());
-                com.koper.koper_lib.kui.KuiHud.update(payload.widget(), payload.value());
+                String value = com.koper.koper_lib.text.KoperKeysClient.resolve(payload.value());
+                if (s instanceof com.koper.koper_lib.kui.KuiScreen ks) ks.updateWidget(payload.widget(), value);
+                else if (s instanceof com.koper.koper_lib.kui.KuiMenuScreen ms) ms.updateWidget(payload.widget(), value);
+                com.koper.koper_lib.kui.KuiHud.update(payload.widget(), value);
             })
         );
         // koper.gui.close — drop a plain kui screen (menus close server-side)
@@ -130,8 +149,11 @@ public class KoperLibClient implements ClientModInitializer {
                 com.koper.koper_lib.kui.KuiHud.clear();
                 com.koper.koper_lib.kui.KuiPreview.clear();
                 com.koper.koper_lib.state.KoperSoulClient.clear();
+                com.koper.koper_lib.bedrock.BedrockKamera.clear();
             }
         );
+
+        com.koper.koper_lib.loader.CreativeSubTabsClient.register();
 
         // processTabs registers new custom tabs then forceFullTabRebuild runs the full Fabric pipeline
         // so pages get assigned (fabric_getPage requires this) and shouldDisplay() returns true
@@ -144,8 +166,29 @@ public class KoperLibClient implements ClientModInitializer {
                     false,
                     client.player.level().registryAccess()
                 );
+                // the screen filled its grid from the remembered tab before this rebuild, so after a
+                // /koperlib reload that tab showed its old stacks (owner 2026-12-18: a sword kept its old
+                // damage) until another tab was clicked. select it again to show the rebuilt contents
+                reselectCurrentTab((CreativeModeInventoryScreen) screen);
             }
         });
+    }
+
+    private static java.lang.reflect.Method selectTab;
+
+    private static void reselectCurrentTab(CreativeModeInventoryScreen screen) {
+        net.minecraft.world.item.CreativeModeTab current = ((net.fabricmc.fabric.api.client.creativetab.v1.FabricCreativeModeInventoryScreen) (Object) screen).getSelectedTab();
+        if (current == null) return;
+        try {
+            if (selectTab == null) {
+                selectTab = CreativeModeInventoryScreen.class
+                    .getDeclaredMethod("selectTab", net.minecraft.world.item.CreativeModeTab.class);
+                selectTab.setAccessible(true);
+            }
+            selectTab.invoke(screen, current);
+        } catch (ReflectiveOperationException e) {
+            KoperLib.LOGGER.warn("[CreativeTabRegistry] could not refresh the open tab after a rebuild: {}", e.toString());
+        }
     }
 
     private void registerEntityRenderers() {

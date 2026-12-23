@@ -84,6 +84,7 @@ public final class BedrockZachowanie {
         JsonObject comps = new JsonObject();
         List<String> goals = List.of();
         final Map<String, int[]> timers = new HashMap<>();   // component -> [ticks left]
+        final BedrockZegar timer = new BedrockZegar();
         int envCooldown;
         // minecraft:projectile: the velocity BedrockPocisk flies it with
         double[] lot;
@@ -552,7 +553,7 @@ public final class BedrockZachowanie {
         Stan s = stan(m);
         if (s == null) return 1f;
         Entity by = src.getEntity();
-        String cause = BedrockUszy.cause(src);
+        String cause = BedrockObrazenia.componentCause(BedrockUszy.cause(src));
         float mult = 1f;
         JsonObject ds = BedrockTlumacz.obj(s.comps, "minecraft:damage_sensor");
         BedrockFiltr.OBRAZENIA.set(new Object[] {cause, amount >= m.getHealth()});
@@ -728,14 +729,8 @@ public final class BedrockZachowanie {
             if (t.isJsonPrimitive()) event(e, t.getAsString(), other);
             else if (t.isJsonObject() && e instanceof Mob m) fire(m, t.getAsJsonObject(), other);
         }
-        JsonObject qc = BedrockTlumacz.obj(o, "queue_command");
-        if (qc != null && qc.has("command")) {
-            List<String> cmds = new ArrayList<>();
-            JsonElement c = qc.get("command");
-            if (c.isJsonArray()) c.getAsJsonArray().forEach(x -> cmds.add(x.getAsString())); else cmds.add(c.getAsString());
-            Entity as = "other".equals(BedrockTlumacz.str(qc, "target", "self")) && other != null ? other : e;
-            for (String cmd : cmds) runCommand(as, cmd);
-        }
+        BedrockOdpowiedz.commands(o, (target, command) ->
+            runCommand("other".equals(target) && other != null ? other : e, command));
         if (o.has("reset_target") && e instanceof Mob m) m.setTarget(null);
         JsonObject ps = BedrockTlumacz.obj(o, "play_sound");
         if (ps != null) sound(e, BedrockTlumacz.str(ps, "sound", ""));
@@ -891,10 +886,17 @@ public final class BedrockZachowanie {
         }
         JsonObject before = s.comps;
         s.comps = comps;
+        s.timer.update(BedrockTlumacz.obj(comps, "minecraft:timer"));
         if (s.def.nakladka) {
             sync(m, s, null);
             return;
         }
+
+        BedrockFizyka.Gravity gravity = BedrockFizyka.gravity(comps, m.isNoGravity(), m.entityTags());
+        for (String tag : new ArrayList<>(m.entityTags()))
+            if (tag.startsWith(BedrockFizyka.ORIGINAL_GRAVITY)) m.removeTag(tag);
+        if (gravity.originalTag() != null) m.addTag(gravity.originalTag());
+        m.setNoGravity(gravity.noGravity());
 
         if (m instanceof com.koper.koper_lib.factory.EntityFactory.KoperMobEntity km) {
             JsonObject box = BedrockTlumacz.obj(comps, "minecraft:collision_box");
@@ -1079,17 +1081,7 @@ public final class BedrockZachowanie {
     }
 
     private static void timers(Mob m, Stan s) {
-        // minecraft:timer
-        JsonObject t = BedrockTlumacz.obj(s.comps, "minecraft:timer");
-        if (t != null) {
-            int[] left = s.timers.computeIfAbsent("timer", k -> new int[] {timerLength(t, m)});
-            if (--left[0] <= 0) {
-                JsonObject down = BedrockTlumacz.obj(t, "time_down_event");
-                if (down != null) fire(m, down, null);
-                if (!t.has("looping") || t.get("looping").getAsBoolean()) left[0] = timerLength(t, m);
-                else left[0] = Integer.MAX_VALUE;
-            }
-        } else s.timers.remove("timer");
+        timerOnly(m, s);
         // minecraft:behavior.emerge: coming up out of the ground for duration seconds, then on_done. the pose is
         // what the client reads as q.is_emerging. rlcraft's tree spirit spawns in this state with a 0x0 hitbox and
         // only gets its body, its moves and its damage after on_done: without this it stayed half buried forever,
@@ -1174,15 +1166,7 @@ public final class BedrockZachowanie {
     // overlay: minecraft:timer is the pack's own clock (a villager deciding to gossip), the rest of timers()
     // (growing up, laying eggs, fuses) java already does for its mobs
     private static void timerOnly(Mob m, Stan s) {
-        JsonObject t = BedrockTlumacz.obj(s.comps, "minecraft:timer");
-        if (t == null) { s.timers.remove("timer"); return; }
-        int[] left = s.timers.computeIfAbsent("timer", k -> new int[] {timerLength(t, m)});
-        if (--left[0] <= 0) {
-            JsonObject down = BedrockTlumacz.obj(t, "time_down_event");
-            if (down != null) fire(m, down, null);
-            if (!t.has("looping") || t.get("looping").getAsBoolean()) left[0] = timerLength(t, m);
-            else left[0] = Integer.MAX_VALUE;
-        }
+        s.timer.tick(t -> timerLength(t, m), down -> fire(m, down, null));
     }
 
     // java's own mob with a pack definition: the hooks KoperMobEntity calls itself, from the mixins

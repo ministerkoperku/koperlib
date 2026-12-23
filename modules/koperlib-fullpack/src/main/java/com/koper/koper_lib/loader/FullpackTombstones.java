@@ -43,8 +43,8 @@ import java.util.TreeMap;
 // "Unregistering" Fullpack content without losing anything. A registry entry is never removed:
 // pulling one out shifts numeric ids under connected clients and turns placed blocks into air.
 // Instead the id stays and its behaviour becomes a tombstone: no scripts, no menus, no use, no
-// placement, a "Missing: pack:id" name and the missing model, one creative tab of its own, and a
-// broken block drops itself plus whatever it held. Bringing the pack back brings the content back.
+// placement, a "Missing: pack:id" name and the missing model, no creative tab, and a broken block
+// drops itself plus whatever it held. Bringing the pack back brings the content back.
 //
 // Only content a JSON factory built is covered. Java mods register through ContentRegistry too, and
 // their blocks are not re-registered on reload, so "not seen this reload" means nothing for them.
@@ -53,8 +53,6 @@ import java.util.TreeMap;
 // block state properties; ids no pack provides any more are registered as tombstones late in startup,
 // after every mod has initialised and before a world loads.
 public final class FullpackTombstones {
-
-    public static final String TAB = "koper_lib:missing_content";
 
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static final Path MANIFEST = KoperLibDirectories.ROOT.resolve("registry_manifest.json");
@@ -76,6 +74,10 @@ public final class FullpackTombstones {
     private static final Set<Item> FACTORY_ITEMS = Collections.newSetFromMap(new IdentityHashMap<>());
 
     private static final Set<Identifier> CLAIMED_BLOCKS = new HashSet<>();
+    // namespaces of packs a server handed this client: their ids stay out of the manifest, or the next
+    // start would hold them with placeholders and the pack could not take them back on the next join
+    private static final Set<String> SESSION_ONLY = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private static final Set<Identifier> FROM_FILE = new HashSet<>();
     private static final Set<Identifier> CLAIMED_ITEMS = new HashSet<>();
 
     private static volatile Set<Block> missingBlocks = Set.of();
@@ -176,6 +178,7 @@ public final class FullpackTombstones {
 
     // ── queries ──────────────────────────────────────────────────────────────
 
+    public static synchronized boolean isFactoryBlock(Block block) { return FACTORY_BLOCKS.contains(block); }
     public static boolean isMissing(Block block) { return missingBlocks.contains(block); }
     public static boolean isMissing(Item item) { return missingItems.contains(item); }
     public static boolean isMissingBlockId(String id) { return id != null && missingBlockIds.contains(id); }
@@ -273,14 +276,10 @@ public final class FullpackTombstones {
         missingItems = items;
         missingBlockIds = blockIds;
 
-        if (!items.isEmpty()) {
-            CreativeTabRegistry.defineTab(TAB, "Missing content", null, 10_000);
-            for (Item item : items) {
-                Identifier id = BuiltInRegistries.ITEM.getKey(item);
-                KoperLib.VIRTUAL_PACK.addTranslation(item.getDescriptionId(), "Missing: " + id);
-                CreativeTabRegistry.addToTab(TAB, item);
-            }
-        }
+        // no creative tab: missing content only lives on as the stacks and blocks a world already has.
+        // the registry is per install, a tab of it showed every world what some other world lost
+        for (Item item : items)
+            KoperLib.VIRTUAL_PACK.addTranslation(item.getDescriptionId(), "Missing: " + BuiltInRegistries.ITEM.getKey(item));
         for (Block block : blocks)
             KoperLib.VIRTUAL_PACK.addTranslation(block.getDescriptionId(),
                 "Missing: " + BuiltInRegistries.BLOCK.getKey(block));
@@ -347,11 +346,14 @@ public final class FullpackTombstones {
                     record.slots = saved.has("slots") ? saved.get("slots").getAsInt() : 0;
                     record.item = saved.has("item") && saved.get("item").getAsBoolean();
                     BLOCKS.put(id, record);
+                    FROM_FILE.add(id);
                 }
             }
             if (root.has("items")) {
-                for (JsonElement id : root.getAsJsonArray("items"))
+                for (JsonElement id : root.getAsJsonArray("items")) {
                     ITEMS.add(Identifier.parse(id.getAsString()));
+                    FROM_FILE.add(Identifier.parse(id.getAsString()));
+                }
             }
         } catch (Exception error) {
             // never overwrite a manifest that could not be read: it is the only record of what
@@ -364,12 +366,21 @@ public final class FullpackTombstones {
         }
     }
 
+    public static void sessionOnly(String namespace) {
+        SESSION_ONLY.add(namespace);
+    }
+
+    private static boolean keep(Identifier id) {
+        return !SESSION_ONLY.contains(id.getNamespace()) || FROM_FILE.contains(id);
+    }
+
     private static void save() {
         if (!dirty || broken) return;
         JsonObject root = new JsonObject();
         root.addProperty("version", 1);
         JsonObject blocks = new JsonObject();
         BLOCKS.forEach((id, record) -> {
+            if (!keep(id)) return;
             JsonObject saved = new JsonObject();
             JsonObject properties = new JsonObject();
             record.properties.forEach((name, values) -> {
@@ -390,7 +401,7 @@ public final class FullpackTombstones {
         });
         root.add("blocks", blocks);
         JsonArray items = new JsonArray();
-        ITEMS.forEach(id -> items.add(id.toString()));
+        ITEMS.forEach(id -> { if (keep(id)) items.add(id.toString()); });
         root.add("items", items);
         Path temp = MANIFEST.resolveSibling(MANIFEST.getFileName() + ".tmp");
         try {

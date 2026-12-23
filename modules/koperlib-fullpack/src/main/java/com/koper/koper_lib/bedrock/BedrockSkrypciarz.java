@@ -54,6 +54,7 @@ public final class BedrockSkrypciarz {
     // custom component data for every converted addon, scripts or not, keyed by item/block id
     private static final Map<String, JsonElement> ITEM_COMPS = new HashMap<>();
     private static final Map<String, JsonElement> BLOCK_COMPS = new HashMap<>();
+    private static final Map<String, JsonElement> BLOCK_STATES = new HashMap<>();
     private static final Map<String, JsonElement> PROP_DEFAULTS = new HashMap<>();
     private static final Map<String, JsonElement> FAMILIES = new HashMap<>();
     // item id -> {entity, power, swing}: minecraft:throwable items
@@ -118,6 +119,7 @@ public final class BedrockSkrypciarz {
         BedrockRozsiewacz.reload();
         ITEM_COMPS.clear();
         BLOCK_COMPS.clear();
+        BLOCK_STATES.clear();
         PROP_DEFAULTS.clear();
         FAMILIES.clear();
         THROWABLES.clear();
@@ -127,6 +129,7 @@ public final class BedrockSkrypciarz {
             if (side == null) continue;
             copyInto(side, "items", ITEM_COMPS);
             copyInto(side, "blocks", BLOCK_COMPS);
+            copyInto(side, "block_states", BLOCK_STATES);
             copyInto(side, "properties", PROP_DEFAULTS);
             copyInto(side, "families", FAMILIES);
             copyInto(side, "throwables", THROWABLES);
@@ -248,6 +251,7 @@ public final class BedrockSkrypciarz {
         if (ADDONY.isEmpty()) return;
         BedrockUszy.joinTick(s);
         BedrockUszy.inventoryTick(s);
+        BedrockUszy.inputTick(s);
         BedrockUszy.weatherTick(s);
         // entities the world dropped since the last tick ride along, the scripts forget their wrappers
         String gone = "";
@@ -265,8 +269,8 @@ public final class BedrockSkrypciarz {
     // just never call back, which is how half an addon went dead without a single line in the log
     private static final Set<String> GRA_AFTER = Set.of("buttonPush", "chatSend", "dataDrivenEntityTrigger", "effectAdd",
         "entityDie", "entityHeal", "entityHealthChanged", "entityHitEntity", "entityHitBlock", "entityHurt", "entityItemDrop", "entityItemPickup",
-        "entityLoad", "entityRemove", "entitySpawn", "itemCompleteUse", "itemReleaseUse", "itemStartUse", "itemStartUseOn",
-        "itemStopUse", "itemUse", "itemUseOn", "playerBreakBlock", "playerDimensionChange", "playerGameModeChange",
+        "entityLoad", "entityRemove", "entitySpawn", "entityStartSneaking", "entityStopSneaking", "itemCompleteUse", "itemReleaseUse", "itemStartUse", "itemStartUseOn",
+        "itemStopUse", "itemUse", "itemUseOn", "playerBreakBlock", "playerButtonInput", "playerDimensionChange", "playerGameModeChange", "playerHotbarSelectedSlotChange",
         "playerInteractWithBlock", "playerInteractWithEntity", "playerInventoryItemChange", "playerJoin", "playerLeave",
         "playerPlaceBlock", "playerSpawn", "playerSwingStart", "projectileHitBlock", "projectileHitEntity", "scriptEventReceive",
         "weatherChange", "worldLoad", "worldInitialize");
@@ -375,6 +379,11 @@ public final class BedrockSkrypciarz {
     // ── custom components ────────────────────────────────────────────────────
 
     public static JsonElement itemComps(String id) { return ITEM_COMPS.get(id); }
+
+    static JsonObject blockStates(String id) {
+        JsonElement states = BLOCK_STATES.get(id);
+        return states != null && states.isJsonObject() ? states.getAsJsonObject() : null;
+    }
 
     public static JsonObject throwable(String id) {
         JsonElement t = THROWABLES.get(id);

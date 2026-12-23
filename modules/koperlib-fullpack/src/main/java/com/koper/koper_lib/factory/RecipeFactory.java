@@ -49,7 +49,7 @@ public class RecipeFactory {
 
             Identifier assetId = Identifier.fromNamespaceAndPath(id.getNamespace(), "recipe/" + id.getPath() + ".json");
             KoperLib.VIRTUAL_PACK.addServerAsset(assetId, mcRecipeJson);
-            KoperLib.LOGGER.info("RecipeFactory: Registered recipe: {} ({})", recipeId, subtype);
+            com.koper.koper_lib.core.KoperLog.detail(KoperLib.LOGGER, "RecipeFactory: Registered recipe: {} ({})", recipeId, subtype);
         } catch (Exception e) {
             KoperLib.LOGGER.warn("RecipeFactory: Failed to build recipe '{}': {}", recipeId, e.getMessage());
         }

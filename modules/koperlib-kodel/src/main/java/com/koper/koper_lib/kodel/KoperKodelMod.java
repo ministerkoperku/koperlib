@@ -17,6 +17,7 @@ public final class KoperKodelMod implements ModInitializer {
         com.koper.koper_lib.api.core.KodelBedrockBridge.install(new KodelBedrockKonwerter());
         // collision and outline of model blocks come from their bound bones
         com.koper.koper_lib.api.core.KoperBlockShapes.install(KodelBlockBook::shape);
+        com.koper.koper_lib.api.core.KoperBlockShapes.installBoxes(KodelBlockBook::modelBoxes);
         com.koper.koper_lib.api.core.KoperConfigs.register("kodel", KodelConfig::load, KodelConfig::save);
         KodelConfig.load();
         KodelNetworking.init();

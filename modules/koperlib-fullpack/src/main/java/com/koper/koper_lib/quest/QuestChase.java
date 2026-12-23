@@ -76,7 +76,7 @@ public final class QuestChase {
 
         player.sendSystemMessage(Component.literal("§6Quest §f" + label(quest)));
         for (KoperQuestData.Goal goal : quest.goals)
-            player.sendSystemMessage(Component.literal("  §7" + goalText(goal) + " §80/" + goal.count));
+            player.sendSystemMessage(com.koper.koper_lib.text.KoperKeyText.component("  §7" + goalText(goal) + " §80/" + goal.count));
 
         KoperSnitch.snitch(player, "quest:started", "id", questId);
         return true;
@@ -131,7 +131,7 @@ public final class QuestChase {
 
         int now = (int) KoperSoulVault.add(server, player.getUUID(), NS, goalKey(questId, goalId), by);
         int shown = Math.min(now, goal.count);
-        player.sendSystemMessage(Component.literal("§e" + goalText(goal) + " §7" + shown + "/" + goal.count), true);
+        player.sendSystemMessage(com.koper.koper_lib.text.KoperKeyText.component("§e" + goalText(goal) + " §7" + shown + "/" + goal.count), true);
 
         // this goal just filled, so anything hung off it fires before the quest is looked at
         if (before < goal.count && now >= goal.count) {

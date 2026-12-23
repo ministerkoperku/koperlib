@@ -1,0 +1,10 @@
+{
+  "pack_format": "K1",
+  "name": "Physics Testing",
+  "namespace": "physics_testing",
+  "description": "Tools for trying Khysics: the wands, a flight stick, a body list, debug mode and a gravity gun. Pure Fullpack, no Java.",
+  "author": "koper",
+  "version": "1.0.0",
+  "api_version": "1.0.0",
+  "experimental": ["grab", "kfx", "timers"]
+}

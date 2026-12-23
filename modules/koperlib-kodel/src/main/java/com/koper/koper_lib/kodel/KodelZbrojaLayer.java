@@ -59,7 +59,7 @@ public class KodelZbrojaLayer<S extends HumanoidRenderState, M extends HumanoidM
         // an armour piece may run its own clip (a pulsing chestplate); the body still moves it
         KodelAnimation anim = entry.clip(bind.animation());
         KodelSampler.ResolvedTracks tracks = anim == null ? null : KodelSampler.ResolvedTracks.of(worn, anim);
-        float t = anim == null ? 0f : KodelBook.fold(anim, (float) (System.nanoTime() / 1.0e9));
+        float t = anim == null ? 0f : KodelBook.fold(anim, (float) KodelClock.seconds());
         KodelSampler.samplePoseFollowing(worn, tracks, t,
             bone -> delta(bone, body, boneMap, placement), pose);
 
@@ -83,7 +83,7 @@ public class KodelZbrojaLayer<S extends HumanoidRenderState, M extends HumanoidM
         final int color = tint;
         final Set<String> visible = bind.renderBones();
 
-        RenderType type = RenderTypes.entityCutout(bind.texture());
+        RenderType type = RenderTypes.entityCutout(KodelTextures.of(bind.model(), bind.texture()));
         tasks.submitCustomGeometry(ps, type, (snap, consumer) ->
             draw(worn, pose, snap.pose(), consumer, light, color, visible));
 

@@ -108,12 +108,15 @@ public final class KoperPhysicalWorkstation {
 
     /** Removes displays whose backing workstation block entity no longer exists. */
     public static void clearOrphans(ServerLevel level) {
+        // discarding takes the entity out of the map getAllEntities walks, so it waits for the end
+        List<Display.ItemDisplay> orphans = new ArrayList<>();
         for (net.minecraft.world.entity.Entity entity : level.getAllEntities()) {
             if (!(entity instanceof Display.ItemDisplay display)) continue;
             BlockPos workstation = workstationPos(display);
             if (workstation == null || !level.isLoaded(workstation)) continue;
-            if (!(level.getBlockEntity(workstation) instanceof Container)) display.discard();
+            if (!(level.getBlockEntity(workstation) instanceof Container)) orphans.add(display);
         }
+        for (Display.ItemDisplay orphan : orphans) orphan.discard();
     }
 
     private static int nearestSlot(BlockPos pos, KoperWorkstationLayout layout, Vec3 hitLocation,

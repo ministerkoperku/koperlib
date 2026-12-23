@@ -2,6 +2,7 @@ package com.koper.koper_lib.mixin;
 
 import com.koper.koper_lib.kender.KontraPlayerVisualState;
 import com.koper.koper_lib.kender.KontraRideClient;
+import com.koper.koper_lib.kender.KenderClientState;
 import com.mojang.blaze3d.vertex.PoseStack;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
@@ -24,6 +25,12 @@ public abstract class KontraPlayerRendererMixin {
                                             float tickDelta, CallbackInfo ci) {
         KontraPlayerVisualState kontra = (KontraPlayerVisualState)state;
         kontra.koperlib$setKontraRot(null);
+        if (player.isSleeping()) {
+            var bed = player.getSleepingPos().orElse(null);
+            var grid = bed != null ? KenderClientState.getByLogical(bed) : null;
+            float[] rotation = grid != null ? KenderClientState.renderRot(grid, System.nanoTime()) : null;
+            if (rotation != null) kontra.koperlib$setKontraRot(rotation.clone());
+        }
         Vec3 off = KontraRideClient.renderRideOffset(player, tickDelta);
         if (off.lengthSqr() > 1.0e-8) {
             kontra.koperlib$setKontraOffset(new float[]{(float)off.x, (float)off.y, (float)off.z});
@@ -39,12 +46,5 @@ public abstract class KontraPlayerRendererMixin {
         KontraPlayerVisualState kontra = (KontraPlayerVisualState)state;
         float[] off = kontra.koperlib$getKontraOffset();
         if (off != null && off.length >= 3) poseStack.translate(off[0], off[1], off[2]);
-
-        float[] q = kontra.koperlib$getKontraRot();
-        if (q == null || q.length < 4) return;
-        if (Math.abs(q[0]) + Math.abs(q[1]) + Math.abs(q[2]) < 1.0e-5f && Math.abs(q[3] - 1.0f) < 1.0e-5f) return;
-        float pivotY = state.boundingBoxHeight * 0.5f / Math.max(scale, 1.0e-5f);
-        poseStack.translate(0.0f, pivotY, 0.0f);
-        poseStack.translate(0.0f, -pivotY, 0.0f);
     }
 }

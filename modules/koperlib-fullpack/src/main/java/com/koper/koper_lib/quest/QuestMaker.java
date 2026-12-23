@@ -405,6 +405,8 @@ public final class QuestMaker {
     // ── browser ─────────────────────────────────────────────────────────────
 
     public static void open(ServerPlayer player) {
+        // it writes files into the server's packs
+        if (!com.koper.koper_lib.api.core.KoperCommands.admin(player)) return;
         if (KuiBook.get(BROWSER) == null) bakeAndRegister();
         KuiOpen.open(player, BROWSER);
 
@@ -539,11 +541,11 @@ public final class QuestMaker {
     // ── wiring ──────────────────────────────────────────────────────────────
 
     public static void register() {
-        KuiPoke.on(BROWSER, poke -> browser(poke));
-        KuiPoke.on(STEP1, poke -> step1(poke));
-        KuiPoke.on(STEP2, poke -> step2(poke));
-        KuiPoke.on(STEP3, poke -> step3(poke));
-        KuiPoke.on(ACTIONS, poke -> actions(poke));
+        KuiPoke.on(BROWSER, KuiPoke.adminOnly(QuestMaker::browser));
+        KuiPoke.on(STEP1, KuiPoke.adminOnly(QuestMaker::step1));
+        KuiPoke.on(STEP2, KuiPoke.adminOnly(QuestMaker::step2));
+        KuiPoke.on(STEP3, KuiPoke.adminOnly(QuestMaker::step3));
+        KuiPoke.on(ACTIONS, KuiPoke.adminOnly(QuestMaker::actions));
         bakeAndRegister();
     }
 
@@ -859,7 +861,8 @@ public final class QuestMaker {
         try {
             Path questsDir = packDir.resolve("quests");
             Files.createDirectories(questsDir);
-            Path file = questsDir.resolve(fileName(d) + ".json");
+            Path file = KoperLibDirectories.inside(questsDir, fileName(d) + ".json");
+            if (file == null) { say(player, "§cthat id can't be a file name"); return; }
 
             Files.writeString(file, PRETTY.toJson(build(d)) + "\n");
             d.file = file;

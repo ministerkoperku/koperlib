@@ -14,6 +14,7 @@
     "KoperSnitchAdvancementMixin",
     "KoperSnitchGrabMixin",
     "KoperSnitchPlaceMixin",
+    "KoperSnitchBreakMixin",
     "FullpackTombstoneDropsMixin",
     "FullpackTombstoneStartupMixin",
     "BedrockGraczMixin",
@@ -29,9 +30,14 @@
     "BedrockPodnosiMixin",
     "BedrockMobekZbieraMixin",
     "BedrockWyrzutMixin",
-    "BedrockGuzikMixin"
+    "BedrockGuzikMixin",
+    "BrainlessBlockNbtMixin",
+    "BigBlockStateMixin",
+    "BigBlockItemMixin"
   ],
   "client": [
+    "ItemScrollMixin",
+    "CreativeScrollAccessor",
     "BedrockHudTitleMixin",
     "BedrockInputLockMixin",
     "BedrockMovementLockMixin",

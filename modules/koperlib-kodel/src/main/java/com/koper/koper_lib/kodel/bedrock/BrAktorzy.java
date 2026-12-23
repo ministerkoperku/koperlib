@@ -126,14 +126,19 @@ public final class BrAktorzy {
         return null;
     }
     private static final Map<Integer, Inst> INSTS = new HashMap<>();
+    private static final Map<Integer, Inst> FP_INSTS = new HashMap<>();
     private static volatile BrPaczki.Indeks forIndex;
     private static long frame;
 
     private BrAktorzy() {}
 
     public static void przeladuj() {
+        fpFrame = -1;
+        fpPlayer = null;
         for (Inst i : INSTS.values()) free(i);
         INSTS.clear();
+        for (Inst i : FP_INSTS.values()) free(i);
+        FP_INSTS.clear();
         for (Inst i : ATT.values()) free(i);
         ATT.clear();
         for (Object t : TYPY.values()) if (t instanceof BrTyp bt) bt.zwolnij();
@@ -161,9 +166,10 @@ public final class BrAktorzy {
         if (anim == null || anim.isBlank() || !BrNatywka.ready()) return;
         String st = stop == null || stop.isBlank() ? null : stop, ct = ctrl == null || ctrl.isBlank() ? null : ctrl;
         Inst inst = INSTS.get(entity);
-        boolean any = false;
-        if (inst != null) for (long h : inst.handles) if (h != 0) any |= BrNatywka.play(h, anim, blendOut, st, ct);
-        if (any || inst != null && inst.handles.length > 0 && inst.handles[0] != 0) return;
+        if (inst != null) for (long h : inst.handles) if (h != 0) BrNatywka.play(h, anim, blendOut, st, ct);
+        Inst fp = FP_INSTS.get(entity);
+        if (fp != null) for (long h : fp.handles) if (h != 0) BrNatywka.play(h, anim, blendOut, st, ct);
+        // A second view or geometry may spawn after this packet. Existing handles are never replayed.
         if (CZEKA.size() > 256) CZEKA.clear();
         CZEKA.computeIfAbsent(entity, k -> new java.util.ArrayList<>()).add(new Zagranie(anim, blendOut, st, ct, frame));
     }
@@ -171,8 +177,12 @@ public final class BrAktorzy {
     private static BrTyp typ(BrPaczki.Indeks idx, String id) {
         if (forIndex != idx) {
             // the index got rebuilt under us, drop everything built from the old one
+            fpFrame = -1;
+            fpPlayer = null;
             for (Inst i : INSTS.values()) free(i);
             INSTS.clear();
+            for (Inst i : FP_INSTS.values()) free(i);
+            FP_INSTS.clear();
             for (Inst i : ATT.values()) free(i);
             ATT.clear();
             for (Object t : TYPY.values()) if (t instanceof BrTyp bt) bt.zwolnij();
@@ -186,6 +196,17 @@ public final class BrAktorzy {
 
     // off = every mob draws its java self. omni flips it to shoot the same mob both ways side by side
     public static volatile boolean wylaczone;
+
+    private static Inst actor(BrTyp typ, int key, boolean firstPerson) {
+        Map<Integer, Inst> actors = firstPerson ? FP_INSTS : INSTS;
+        Inst inst = actors.get(key);
+        if (inst == null || inst.typ != typ) {
+            if (inst != null) free(inst);
+            inst = new Inst(typ);
+            actors.put(key, inst);
+        }
+        return inst;
+    }
 
     // how big java should think the mob is when deciding to draw it at all (hitbox size * 64 = distance).
     // packs give ui holograms and hidden bosses a 0 hitbox, java then draws them never, not even point blank.
@@ -211,12 +232,7 @@ public final class BrAktorzy {
         if (typ == null) return null;
 
         int klucz = wUi ? ~e.getId() : e.getId();
-        Inst inst = INSTS.get(klucz);
-        if (inst == null || inst.typ != typ) {
-            if (inst != null) free(inst);
-            inst = new Inst(typ);
-            INSTS.put(klucz, inst);
-        }
+        Inst inst = actor(typ, klucz, false);
         inst.seenFrame = frame;
         inst.firstPerson = false;
         inst.stan.ui = wUi;
@@ -291,6 +307,7 @@ public final class BrAktorzy {
         k.warstwy.clear();
         k.malowanie = null;
         int n = BrNatywka.layers(inst.handles[inst.geo], LAY);
+        Map<Integer, float[]> sampled = new HashMap<>();
         for (int i = 0; i < n; i++) {
             int rc = LAY[i * 3], tx = LAY[i * 3 + 1];
             int gi = LAY[i * 3 + 2] < 0 ? inst.geo : typ.geo(LAY[i * 3 + 2]);
@@ -305,10 +322,15 @@ public final class BrAktorzy {
             BrKlatka kk = k;
             float[] zrodlo;
             if (gi != inst.geo) {
-                kk = tick(inst, gi, dt);
-                if (kk == null) continue;
-                for (int b = 0; b < kk.bones; b++) mirror(kk.mats, b * 16);
-                zrodlo = kk.mats;
+                zrodlo = sampled.get(gi);
+                if (zrodlo == null) {
+                    kk = tick(inst, gi, dt);
+                    if (kk == null) continue;
+                    zrodlo = lustro(kk.mats, kk.bones);
+                    sampled.put(gi, zrodlo);
+                } else {
+                    kk = inst.frames[gi];
+                }
             } else {
                 zrodlo = k.surowe != null ? k.surowe : k.mats;
             }
@@ -363,7 +385,7 @@ public final class BrAktorzy {
         if (inst.handles[gi] == 0) {
             inst.handles[gi] = BrNatywka.spawn(g.def, inst.stan.e.getId() * 31 + 7);
             if (inst.handles[gi] == 0) return null;
-            List<Zagranie> czeka = CZEKA.remove(inst.stan.e.getId());
+            List<Zagranie> czeka = inst.stan.attached ? null : CZEKA.get(inst.stan.e.getId());
             if (czeka != null) for (Zagranie z : czeka)
                 if (frame - z.frame() < 200) BrNatywka.play(inst.handles[gi], z.anim(), z.blendOut(), z.stop(), z.ctrl());
         }
@@ -530,8 +552,14 @@ public final class BrAktorzy {
     }
 
     // q.bone_origin: the bone's resting pivot in its own geometry, bedrock pixels
-    static float[] boneOrigin(Entity e, String bone) {
-        Inst inst = e == null ? null : INSTS.get(e.getId());
+    private static Inst view(BrPytania.Stan state) {
+        if (state.e == null) return null;
+        return state.fp && !state.ui ? FP_INSTS.get(state.e.getId())
+            : INSTS.get(state.ui ? ~state.e.getId() : state.e.getId());
+    }
+
+    static float[] boneOrigin(BrPytania.Stan state, String bone) {
+        Inst inst = view(state);
         if (inst != null && !inst.typ.geos.isEmpty()) {
             BrTyp.Geo g = inst.typ.geos.get(inst.geo);
             int b = kosc(g, bone);
@@ -542,8 +570,8 @@ public final class BrAktorzy {
 
     // q.bone_orientation_trs: what the animations did to the bone last frame, in its parent's space.
     // t = moved by (pixels), r = euler degrees, s = scale. 9 floats t r s, null = no such bone
-    static float[] boneTrs(Entity e, String bone) {
-        Inst inst = e == null ? null : INSTS.get(e.getId());
+    static float[] boneTrs(BrPytania.Stan state, String bone) {
+        Inst inst = view(state);
         if (inst == null || inst.typ.geos.isEmpty()) return null;
         BrTyp.Geo g = inst.typ.geos.get(inst.geo);
         BrKlatka k = inst.frames[inst.geo];
@@ -641,7 +669,7 @@ public final class BrAktorzy {
         return base.add(wx, my, wz);
     }
 
-    // once per frame from the dispatcher: instances nobody drew for a few seconds get freed
+    // once per GameRenderer extraction: instances nobody drew for a few seconds get freed
     // KOPER_ZRZUT=<entity type>: every 200 frames the nearest such actor's queries, vars, bones and layers go to the log
     private static final String ZRZUT = System.getenv("KOPER_ZRZUT");
     // KOPER_ZRZUT_EVERY=30: dump more often than every 200 frames (the frees below ride the same beat, harmless)
@@ -674,6 +702,13 @@ public final class BrAktorzy {
             free(i);
             return true;
         });
+        FP_INSTS.values().removeIf(i -> {
+            if (frame - i.seenFrame <= 400) return false;
+            free(i);
+            return true;
+        });
+        CZEKA.values().forEach(list -> list.removeIf(z -> frame - z.frame() >= 200));
+        CZEKA.values().removeIf(List::isEmpty);
         Iterator<Inst> it = INSTS.values().iterator();
         while (it.hasNext()) {
             Inst i = it.next();
@@ -759,7 +794,8 @@ public final class BrAktorzy {
 
     // BrPodglad: what the last tick of this mob read and what its limbs came out as
     static String zrzut(Entity e) {
-        Inst inst = e == null ? null : INSTS.get(e.getId());
+        boolean fp = Minecraft.getInstance().options.getCameraType().isFirstPerson();
+        Inst inst = e == null ? null : (fp ? FP_INSTS : INSTS).get(e.getId());
         if (inst == null) return "no actor";
         BrTyp.Geo g = inst.typ.geos.get(inst.geo);
         var names = BrNatywka.describe(g.def).getAsJsonArray("queries");
@@ -1034,24 +1070,26 @@ public final class BrAktorzy {
 
     // ── first person ─────────────────────────────────────────────────────────
 
-    // the local player is not extracted in first person, so its actor ticks from here once a frame
+    // 26.3 also extracts the local world avatar in first person. Keep this controller independent
+    // and sample it once per frame, shared by both hands.
     private static long fpFrame = -1;
     private static BrKlatka fpPlayer;
 
     public static BrKlatka firstPersonPlayer(Entity player, float pt) {
-        if (fpFrame == frame && fpPlayer != null) return fpPlayer;
-        fpFrame = frame;
-        fpPlayer = null;
         BrPaczki.Indeks idx = BrPaczki.indeks();
+        if (fpFrame == frame && fpPlayer != null && forIndex == idx) return fpPlayer;
+        fpPlayer = null;
         if (idx == null || !BrNatywka.ready()) return null;
         String id = BuiltInRegistries.ENTITY_TYPE.getKey(player.getType()).toString();
         if (!idx.entityOwner.containsKey(id)) return null;
         BrTyp typ = typ(idx, id);
         if (typ == null) return null;
-        Inst inst = INSTS.computeIfAbsent(player.getId(), x -> new Inst(typ));
+        fpFrame = frame;
+        Inst inst = actor(typ, player.getId(), true);
         inst.seenFrame = frame;
         inst.firstPerson = true;
         BrPytania.Stan s = inst.stan;
+        s.ui = false;
         s.fp = true;
         s.e = player;
         s.le = player instanceof LivingEntity le ? le : null;
@@ -1059,11 +1097,28 @@ public final class BrAktorzy {
         s.lifeTime = (player.tickCount + pt) / 20.0;
         float dt = inst.lastLife < 0 ? 0f : (float) Math.max(0, Math.min(0.25, s.lifeTime - inst.lastLife));
         inst.lastLife = s.lifeTime;
+        BrKlatka k = firstPersonFrame(inst, dt);
+        if (k == null) return null;
+        k.bodyYaw = s.le != null ? Mth.rotLerp(pt, s.le.yBodyRotO, s.le.yBodyRot) : player.getYRot(pt);
+        withSkin(k, player);
+        effects(k, k.geo, player);
+        fpPlayer = k;
+        return k;
+    }
+
+    private static BrKlatka firstPersonFrame(Inst inst, float dt) {
+        BrTyp typ = inst.typ;
         BrKlatka k = tick(inst, inst.geo, dt);
         if (k == null) return null;
         k.geo = typ.geos.get(inst.geo);
         k.onVanillaModel = typ.onVanillaModel || k.geo.model == null;
-        fpPlayer = k;
+        int tex = k.info[0];
+        k.texture = tex >= 0 && tex < typ.textures.size() ? typ.textures.get(tex) : typ.textures.isEmpty() ? null : typ.textures.getFirst();
+        k.sx = Float.intBitsToFloat(k.info[2]);
+        k.sy = Float.intBitsToFloat(k.info[6]);
+        k.sz = Float.intBitsToFloat(k.info[7]);
+        k.surowe = k.mats.clone();
+        warstwy(inst, k, dt);
         return k;
     }
 
@@ -1092,8 +1147,10 @@ public final class BrAktorzy {
         inst.firstPerson = true;
         inst.slot = mainHand ? "main_hand" : "off_hand";
         inst.stack = stack;
-        inst.holder = INSTS.get(holder.getId());
+        inst.holder = FP_INSTS.get(holder.getId());
         BrPytania.Stan st = inst.stan;
+        st.fp = true;
+        st.ui = false;
         st.attached = true;
         st.e = holder;
         st.le = holder;
@@ -1137,26 +1194,20 @@ public final class BrAktorzy {
         }
     }
 
-    // first person the bedrock way. bedrock has no hand renderer: the player model stands in the
-    // world with the camera in its eyes, first person animations (arm at [95,-45,115], [13.5,-10,12])
-    // put the arms in view and the pack's first person render controller hides the rest. so the
-    // model goes to camera space with the eyes at 0,0,0 and draws what the pack left visible
+    // First-person animation poses already belong to the camera's viewmodel. Keep the eye origin,
+    // but do not apply the world body's camera pitch or relative yaw a second time.
     public static void pierwszaOsoba(BrKlatka k, BrKlatka att, net.minecraft.client.model.player.PlayerModel m, Identifier skin,
                                      boolean right, float eye, float pitch, float yawRel, boolean warstwy,
                                      PoseStack pose, SubmitNodeCollector tasks, int light) {
         pose.pushPose();
         boolean debug = System.getenv("KOPER_FP_DEBUG") != null;
         if (debug) pose.translate(0f, 0f, -2.5f); // whole body pushed out in front of the camera, see where it stands
-        // the hand pass is camera space, but bedrock draws the first person body in the world with the
-        // camera in its head: the pack's arms follow the view by turning with q.target_x_rotation. without
-        // the pitch here they turned twice, looking down spun the arms up past the face
-        pose.rotate(Axis.XP.rotationDegrees(pitch));
         pose.translate(0f, -eye, 0f);
         // every other render controller: A&S draws its first person arms (sleeve of whatever chestplate
         // you wear) as its own geometry and hides java's. drawn like a mob, feet at 0, facing away
         if (warstwy && !k.warstwy.isEmpty()) {
             pose.pushPose();
-            pose.rotate(Axis.YP.rotationDegrees(180f - yawRel));
+            pose.rotate(Axis.YP.rotationDegrees(180f));
             pose.scale(k.sx, k.sy, k.sz);
             for (BrKlatka.Warstwa w : k.warstwy) rysuj(w.geo(), w.mats(), w.tex(), w.m(), pose, tasks, light, OverlayTexture.NO_OVERLAY, k.tint, k.maskColor);
             pose.popPose();
@@ -1164,6 +1215,7 @@ public final class BrAktorzy {
         // bedrock's first person model faces the camera: its first person arm poses point the arms
         // backwards (+x rotation) and across (+13.5 on the right arm), which only lands in view like this
         pose.rotate(Axis.YP.rotationDegrees(180f));
+        pose.scale(k.sx, k.sy, k.sz);
         // the same flip entity rendering does, the model's own space from here on
         pose.scale(-1f, -1f, 1f);
         pose.translate(0f, -1.501f, 0f);

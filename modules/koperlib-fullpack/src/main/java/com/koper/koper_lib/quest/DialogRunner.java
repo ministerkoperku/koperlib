@@ -22,7 +22,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
-// runs one conversation for one player. the screen is fixed at six choice slots and blanks the
+// runs one conversation for one player. the screen is fixed at six choice slots and hides the
 // spare ones, which beats baking seven layouts for seven choice counts
 public final class DialogRunner {
     private DialogRunner() {}
@@ -79,7 +79,7 @@ public final class DialogRunner {
 
         y = 96;
         for (int slot = 0; slot < CHOICES; slot++) {
-            j.button("c" + slot, 8, y, 284, 16, "", null);
+            j.spareButton("c" + slot, 8, y, 284, 16);
             y += 18;
         }
         return j.done();
@@ -263,11 +263,33 @@ public final class DialogRunner {
         return out;
     }
 
+    // left mid talk, or the world closed: a kept talk made every speaker ignore them until a restart
+    public static void forget(UUID player) {
+        TALKING.remove(player);
+        AT_NODE.remove(player);
+        SHOWN.remove(player);
+    }
+
+    public static void clear() {
+        TALKING.clear();
+        AT_NODE.clear();
+        SHOWN.clear();
+    }
+
     // ── wiring ──────────────────────────────────────────────────────────────
 
     public static void register() {
         KuiPoke.on(PAGE, poke -> {
             ServerPlayer player = poke.player();
+            // escape walks away mid talk. without this TALKING kept the player "in" the conversation
+            // and every later right click on any speaker was ignored until relog. not a finish:
+            // the talk is not marked done and no dialog goal counts it
+            if ("close".equals(poke.action())) {
+                TALKING.remove(player.getUUID());
+                AT_NODE.remove(player.getUUID());
+                SHOWN.remove(player.getUUID());
+                return false;
+            }
             if (!"click".equals(poke.action()) || !poke.widget().startsWith("c")) return false;
 
             String dialogId = TALKING.get(player.getUUID());

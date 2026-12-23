@@ -114,7 +114,7 @@ public final class KoperWorldVault {
             Files.createDirectories(p.getParent());
             CompoundTag tag = new CompoundTag();
             STORE.forEach(tag::putString);
-            NbtIo.writeCompressed(tag, p);
+            KoperSafeNbt.writeCompressed(tag, p);
             dirty = false;
         } catch (Exception e) {
             KoperLib.LOGGER.error("[WorldVault] could not write {}: {}", p, e.getMessage());

@@ -1,11 +1,18 @@
 package com.koper.koper_lib.physics;
 
+import com.koper.koper_lib.api.core.KoperRec;
+import com.koper.koper_lib.physics.body.KhysBodyLedger;
+import com.koper.koper_lib.physics.cell.KhysCellIndex;
+import com.koper.koper_lib.physics.world.KhysWorlds;
+import com.koper.koper_lib.physics.cell.KhysCellIndex.GridCell;
+import com.koper.koper_lib.physics.scope.KhysScope;
 import com.koper.koper_lib.physics.weight.KhysWeightBook;
 import com.koper.koper_lib.network.KenderRemovePayload;
 import com.koper.koper_lib.network.KenderSpawnPayload;
 import com.koper.koper_lib.network.KenderUpdatePayload;
 import com.koper.koper_lib.network.KoperNetworking;
 import com.koper.koper_lib.panama.KoperPhysBridge;
+import com.koper.koper_lib.physics.joint.KhysJoints;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.Identifier;
@@ -29,19 +36,28 @@ import net.minecraft.world.phys.Vec3;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
-// big brain server-side physics manager — owns all live kontraktions
-// single source of truth: KONTRAS map + CACHED_POS/ROT from last Rust snapshot
+// Server side of Khysics: every live body (kontraktion), what it is made of, where it is and how the
+// world sees it. The native engine owns the simulation; this class turns Minecraft blocks into bodies
+// and back, and keeps the world consistent with what the engine says.
+//
+// State with invariants lives in its own class, this file owns the behaviour:
+//   KONTRAS          block lists, block entities and grids of every body (KontraEntry)
+//   BODIES           pose, previous pose, save transform, sleep, self-right   (body/KhysBodyLedger)
+//   WORLDS           level keys, native world handles, bodies per level       (world/KhysWorlds)
+//   CELLS            which body owns a logical or physical cell               (cell/KhysCellIndex)
+//   JOINTS           one record per joint                                     (joint/KhysJoints)
+//   KhysScope        per-thread lookup contexts (real world, grid placement…) (scope/KhysScope)
+//
+// Sections, in file order (search for "// ── name"):
+//   worlds · pose, transform and save transform · projection: physics blocks seen from the world ·
+//   riders and spawns on parked bodies · aligned bodies as plain blocks · spawn: world blocks become
+//   a body · per-block physics data sent to the engine · assemblies · joints · seats, aero mode and
+//   direct body controls · tick · break and remove blocks on a grid · logical grid · physical
+//   projection · grid events · grid use · block entity data for clients · cell indexes · client sync ·
+//   one grid cell changed · logic contacts · destroy, self-right and restore · session end · wand
+//   selections · frames · levels with bodies · splits · piloting · pose ledger
 public class KoperPhys {
 
-    // world-local prevent-reentry — set true during makeKontraktion block removal
-    public static final ThreadLocal<Boolean> ASSEMBLY_ACTIVE = ThreadLocal.withInitial(() -> false);
-    // set true during terrain scan so ServerLevelAccessMixin bypasses physics overlay
-    // without this: scan sees physics blocks as terrain → self-collision → levitation/sinking
-    public static final ThreadLocal<Boolean> TERRAIN_SCAN_ACTIVE = ThreadLocal.withInitial(() -> false);
-    // vanilla Entity.collide() must see real terrain only; kontra collision is injected separately
-    public static final ThreadLocal<Boolean> ENTITY_COLLISION_ACTIVE = ThreadLocal.withInitial(() -> false);
-    // client render probes like screen overlay must not see targeted phantom physics blocks
-    public static final ThreadLocal<Boolean> CLIENT_BLOCK_LOOKUP_BYPASS = ThreadLocal.withInitial(() -> false);
     // set while vanilla Level.setBlock is running. it re-reads the cell straight after writing and
     // compares: newState == state, and only THEN notifies clients. hand it the kontra projection
     // there and the compare fails, markAndNotifyBlock never runs, and the client is never told the
@@ -51,83 +67,23 @@ public class KoperPhys {
     public static void worldWriteIn()  { WORLD_WRITE_DEPTH.get()[0]++; }
     public static void worldWriteOut() { int[] d = WORLD_WRITE_DEPTH.get(); if (d[0] > 0) d[0]--; }
     public static boolean worldWriting() { return WORLD_WRITE_DEPTH.get()[0] > 0; }
-    public static final ThreadLocal<Boolean> REAL_WORLD_LOOKUP = ThreadLocal.withInitial(() -> false);
-    // set around ServerLevel.tickChunk — world random ticks (grass/crops/fire) must not read the
-    // physical projection overlay or grass under every parked kontra rots to dirt
-    public static final ThreadLocal<Boolean> WORLD_RANDOM_TICK = ThreadLocal.withInitial(() -> false);
-    // player is deliberately building ON the grid — unowned cells read as air and writes join the grid,
-    // never the world. without this, static clone litter next to the hull poisons canBeReplaced → Fail
-    public static final ThreadLocal<Boolean> GRID_PLACEMENT = ThreadLocal.withInitial(() -> false);
     private static final ThreadLocal<Boolean> LOGIC_REFRESH_ACTIVE = ThreadLocal.withInitial(() -> false);
     private static final ThreadLocal<java.util.ArrayDeque<Long>> DEFERRED_LOGIC_BOOTSTRAPS =
         ThreadLocal.withInitial(java.util.ArrayDeque::new);
     private static final ThreadLocal<Boolean> LOGIC_DRAIN_ACTIVE = ThreadLocal.withInitial(() -> false);
     // tracks previous chunk-load state per kontraktion — only send SetSleepAllowed when it changes
     // sending every 20 ticks resets Rapier activation struct → disrupts settling
-    private static final Map<Long, Boolean> KONTRA_SLEEP_STATE = new ConcurrentHashMap<>();
 
     // wing blocks — high lift, low drag. wool/leaves/glass/scaffolding etc.
     static final TagKey<Block> LIGHT_BLOCKS = TagKey.create(Registries.BLOCK, Identifier.fromNamespaceAndPath("koperlib", "light"));
     // hold an item in this tag (or the physics wand) while standing on a ship → you steer it
     static final TagKey<net.minecraft.world.item.Item> HELM = TagKey.create(Registries.ITEM, Identifier.fromNamespaceAndPath("koperlib", "helm"));
 
-    private static final Map<String, Long>          WORLD_HANDLES   = new ConcurrentHashMap<>();
-    private static final Map<ServerLevel, String>   LEVEL_KEYS      = new ConcurrentHashMap<>();
+    private static final KhysBodyLedger            BODIES          = new KhysBodyLedger();
+    private static final KhysWorlds                WORLDS          = new KhysWorlds();
     private static final Map<Long, KontraEntry>     KONTRAS         = new ConcurrentHashMap<>();
-    private static final Map<Long, float[]>         CACHED_POS      = new ConcurrentHashMap<>();
-    private static final Map<Long, float[]>         CACHED_ROT      = new ConcurrentHashMap<>();
     private static final Map<Object, ServerLevel>   LEVEL_TICKS     = Collections.synchronizedMap(new WeakHashMap<>());
-    private record GridCell(long kontraId, BlockPos local) {}
-    private static final Map<String, it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<GridCell>> LOGICAL_CELL_INDEX = new ConcurrentHashMap<>();
-    private static final Map<String, PhysicalIndex> PHYSICAL_CELL_INDEX = new ConcurrentHashMap<>();
-    static final class PhysicalIndex {
-        final it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap primary = new it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap();
-        final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<it.unimi.dsi.fastutil.longs.LongArrayList> overlaps =
-            new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
-        PhysicalIndex() { primary.defaultReturnValue(0L); }
-        boolean contains(long cell) { return primary.get(cell) != 0L; }
-        // authoritative: forget this kontra everywhere. removing by a recomputed cell set only
-        // works if the pose never moved since it was indexed, and a kontra that moved and then
-        // got destroyed (which is exactly what the lift does when it picks something up) left
-        // its old cells in here until the next restart
-        void removeAll(long kontraId) {
-            var dead = new it.unimi.dsi.fastutil.longs.LongArrayList();
-            for (var e : primary.long2LongEntrySet())
-                if (e.getLongValue() == kontraId) dead.add(e.getLongKey());
-            for (int i = 0; i < dead.size(); i++) remove(dead.getLong(i), kontraId);
-            dead.clear();
-            for (var e : overlaps.long2ObjectEntrySet())
-                if (e.getValue().contains(kontraId)) dead.add(e.getLongKey());
-            for (int i = 0; i < dead.size(); i++) remove(dead.getLong(i), kontraId);
-        }
-        boolean isEmpty() { return primary.isEmpty(); }
-        void add(long cell, long kontraId) {
-            long first=primary.get(cell);
-            if (first == 0L) { primary.put(cell,kontraId); return; }
-            if (first == kontraId) return;
-            var more=overlaps.computeIfAbsent(cell, ignored -> new it.unimi.dsi.fastutil.longs.LongArrayList(2));
-            if (!more.contains(kontraId)) more.add(kontraId);
-        }
-        void remove(long cell, long kontraId) {
-            long first=primary.get(cell);
-            if (first == kontraId) {
-                var more=overlaps.get(cell);
-                if (more == null || more.isEmpty()) {
-                    primary.remove(cell);
-                    overlaps.remove(cell);
-                } else {
-                    primary.put(cell,more.removeLong(more.size()-1));
-                    if (more.isEmpty()) overlaps.remove(cell);
-                }
-                return;
-            }
-            var more=overlaps.get(cell);
-            if (more == null) return;
-            more.rem(kontraId);
-            if (more.isEmpty()) overlaps.remove(cell);
-        }
-    }
-    private static final Map<Long, Long>            SELF_RIGHT_TICK = new ConcurrentHashMap<>();
+    private static final KhysCellIndex CELLS = new KhysCellIndex();
     private static final int                        SELF_RIGHT_COOLDOWN = 60; // ticks (3s at 20Hz)
     // NOT a speed limit (koper: kontra moze zapierdalac ile chce) — only a teleport/NaN net
     private static final double                     KONTRA_EMERGENCY_DELTA_BT = 50.0;
@@ -135,7 +91,6 @@ public class KoperPhys {
     // STOP_DESTROY completion can't double-break the same/neighbour cell or chew a real block there
     private static final Map<Long, Long>            RECENT_KONTRA_BREAKS = new ConcurrentHashMap<>();
     // debug only — one-shot settle log per kontra to tell physics-rest-Y apart from render offset (half-under-map)
-    private static final Set<Long>                  DIAG_SETTLED = ConcurrentHashMap.newKeySet();
     private static final Set<String>                BE_TICK_ERRORS = ConcurrentHashMap.newKeySet();
 
     private KoperPhys() {}
@@ -150,6 +105,18 @@ public class KoperPhys {
             tag.remove(k);
     }
 
+    /**
+     * Last word on a block entity's saved tag before it loads in its new cell. A mod whose block entity
+     * notices being moved by comparing a saved position needs that position to be there; one saved
+     * before its first tick has none, and then the move goes unnoticed.
+     */
+    @FunctionalInterface
+    public interface RelocationFixer {
+        void fix(BlockEntity oldBe, net.minecraft.nbt.CompoundTag tag);
+    }
+
+    public static final java.util.List<RelocationFixer> RELOCATION_FIXERS = new java.util.concurrent.CopyOnWriteArrayList<>();
+
     private static BlockEntity relocateBlockEntity(BlockEntity oldBe, BlockPos newPos, BlockState state, ServerLevel level) {
         if (oldBe == null) return null;
         // a be left behind by a block that since changed: loading it onto the new state only makes vanilla throw
@@ -161,6 +128,7 @@ public class KoperPhys {
         try {
             var tag = oldBe.saveWithFullMetadata(level.registryAccess());
             stripKineticNbt(tag);
+            for (var fixer : RELOCATION_FIXERS) fixer.fix(oldBe, tag);
             BlockEntity moved = BlockEntity.loadStatic(newPos, state, tag, level.registryAccess());
             if (moved != null) moved.setLevel(level);
             else com.koper.koper_lib.coremod.KoperCore.LOGGER.warn("[KoperPhys] couldn't relocate BE {} to {}", oldBe.getType(), newPos);
@@ -172,9 +140,7 @@ public class KoperPhys {
     }
 
     // set once at SERVER_STARTED — included in levelKey to isolate different world saves
-    private static volatile String currentWorldSave = "default";
-
-    public static void setWorldSave(String name) { currentWorldSave = name; }
+    public static void setWorldSave(String name) { WORLDS.save(name); }
 
     public static void bindLevelTicks(Object ticks, ServerLevel level) {
         if (ticks != null) LEVEL_TICKS.put(ticks, level);
@@ -184,47 +150,57 @@ public class KoperPhys {
         return LEVEL_TICKS.get(ticks);
     }
 
-    // ── world handle ──────────────────────────────────────────────────────────
+    // ── worlds ──────────────────────────────────────────────────────────────────────
+    // one native physics world per level, owned by KhysWorlds (keys include the save name so
+    // two saves never share a world). created on first use, destroyed in clearAll
 
     public static long getWorldHandle(ServerLevel level) {
-        return WORLD_HANDLES.computeIfAbsent(levelKey(level), k -> {
+        return WORLDS.handle(level, l -> {
             long wh = KoperPhysBridge.createWorld();
             if (wh > 0) {
                 try {
-                    com.koper.koper_lib.physics.dim.KhysDimensions.configure(wh, level);
+                    com.koper.koper_lib.physics.dim.KhysDimensions.configure(wh, l);
                 } catch (IllegalStateException failed) {
                     KoperPhysBridge.destroyWorld(wh);
                     throw failed;
                 }
+                KoperPhysBridge.setHullMinBlocks(wh, KhysicsConfig.get().kontraHullMinBlocks);
             }
-            if (wh <= 0) com.koper.koper_lib.coremod.KoperCore.LOGGER.error("[KoperPhys] createWorld() returned {} — Rust DLL missing koper_khysics_* exports! Run: cd engine && cargo build --release", wh);
-            else         com.koper.koper_lib.coremod.KoperCore.LOGGER.info("[KoperPhys] physics world {} created for {}", wh, k);
             return wh;
         });
     }
 
     // includes world save name so World A's "overworld" ≠ World B's "overworld"
     public static String levelKey(ServerLevel level) {
-        return LEVEL_KEYS.computeIfAbsent(level,
-            l -> currentWorldSave + "/" + l.dimension().identifier().toString());
+        return WORLDS.key(level);
     }
 
     public static ServerLevel levelFor(KontraEntry entry) {
-        if (entry == null) return null;
-        for (var level : LEVEL_KEYS.entrySet())
-            if (level.getValue().equals(entry.levelKey())) return level.getKey();
-        return null;
+        return entry == null ? null : WORLDS.level(entry.levelKey());
     }
 
-    // ── queries ───────────────────────────────────────────────────────────────
+    // ── pose, transform and save transform ──────────────────────────────────────────
+    // the server copy of each body's pose comes from the native snapshot (KhysBodyLedger). the save
+    // transform is the pose written to disk: a resting body keeps its last saved pose so jitter never
+    // accumulates across restarts. also the move-validation and fall-damage answers for riders
 
     public static Map<Long, KontraEntry> all() { return Collections.unmodifiableMap(KONTRAS); }
+    static float[] bodyPos(long id) { return BODIES.pos.get(id); }
 
-    public static float[] getCachedPos(long id) { return CACHED_POS.get(id); }
-    public static float[] getCachedRot(long id) { return CACHED_ROT.get(id); }
+    public static String giantsStatsLine(ServerLevel level) {
+        long handle = getWorldHandle(level);
+        float[] p = handle > 0 ? KoperPhysBridge.profile(handle) : null;
+        String physics = p == null ? "no profile" : String.format(java.util.Locale.ROOT,
+            "step %.2f ms (sections %.2f, fluid+aero %.2f, solver %.2f, joints %.2f, post %.2f)", p[0], p[1], p[2], p[3], p[4], p[5]);
+        return String.format(java.util.Locale.ROOT, "[giants] bodies=%d server tick %.1f ms, khysics tick %.2f ms, %s",
+            KONTRAS.size(), level.getServer().getAverageTickTimeNanos() / 1.0e6, serverTickMs, physics);
+    }
+
+    public static float[] getCachedPos(long id) { return BODIES.pos.get(id); }
+    public static float[] getCachedRot(long id) { return BODIES.rot.get(id); }
     static void installFrozenPose(long id,float[] raw) {
-        CACHED_POS.put(id,new float[]{raw[0],raw[1],raw[2]});
-        CACHED_ROT.put(id,new float[]{raw[3],raw[4],raw[5],raw[6]});
+        BODIES.pos.put(id,new float[]{raw[0],raw[1],raw[2]});
+        BODIES.rot.put(id,new float[]{raw[3],raw[4],raw[5],raw[6]});
     }
 
 
@@ -243,13 +219,14 @@ public class KoperPhys {
 
     public static boolean translateKontraktion(long id, float dx, float dy, float dz) {
         KontraEntry data = KONTRAS.get(id);
-        float[] pos = CACHED_POS.get(id);
-        float[] rot = CACHED_ROT.getOrDefault(id, new float[]{0f, 0f, 0f, 1f});
+        float[] pos = BODIES.pos.get(id);
+        float[] rot = BODIES.rot.getOrDefault(id, new float[]{0f, 0f, 0f, 1f});
         if (data == null || pos == null) return false;
         float[] moved = new float[]{pos[0] + dx, pos[1] + dy, pos[2] + dz};
         KoperPhysBridge.setTransform(data.worldHandle(), id,
             moved[0], moved[1], moved[2], rot[0], rot[1], rot[2], rot[3]);
-        CACHED_POS.put(id, moved);
+        BODIES.pos.put(id, moved);
+        BODIES.pendingPose.put(id, new com.koper.koper_lib.physics.body.KhysPendingPose(moved, rot, tickCounter));
         clearSaveTransform(id);
         return true;
     }
@@ -267,8 +244,10 @@ public class KoperPhys {
         rotation.normalize();
         KoperPhysBridge.setTransform(data.worldHandle(), id, px, py, pz,
             rotation.x, rotation.y, rotation.z, rotation.w);
-        CACHED_POS.put(id, new float[]{px, py, pz});
-        CACHED_ROT.put(id, new float[]{rotation.x, rotation.y, rotation.z, rotation.w});
+        BODIES.pos.put(id, new float[]{px, py, pz});
+        BODIES.rot.put(id, new float[]{rotation.x, rotation.y, rotation.z, rotation.w});
+        BODIES.pendingPose.put(id, new com.koper.koper_lib.physics.body.KhysPendingPose(
+            new float[]{px, py, pz}, new float[]{rotation.x, rotation.y, rotation.z, rotation.w}, tickCounter));
         clearSaveTransform(id);
         return true;
     }
@@ -280,8 +259,8 @@ public class KoperPhys {
     public static int rebaseJointAssembly(long rootId, long ignoredJointId,
                                           float px, float py, float pz,
                                           float qx, float qy, float qz, float qw) {
-        float[] rootPos = CACHED_POS.get(rootId);
-        float[] rootRot = CACHED_ROT.get(rootId);
+        float[] rootPos = BODIES.pos.get(rootId);
+        float[] rootRot = BODIES.rot.get(rootId);
         if (rootPos == null || rootRot == null || !KONTRAS.containsKey(rootId)) return 0;
 
         org.joml.Quaternionf target = new org.joml.Quaternionf(qx, qy, qz, qw);
@@ -298,9 +277,9 @@ public class KoperPhys {
         queue.add(rootId);
         while (!queue.isEmpty()) {
             long body = queue.removeFirst();
-            for (var entry : JOINT_ENDS.entrySet()) {
-                if (entry.getKey() == ignoredJointId) continue;
-                long[] ends = entry.getValue();
+            for (var joint : JOINTS.all()) {
+                if (joint.id() == ignoredJointId) continue;
+                long[] ends = joint.ends();
                 long other = ends[0] == body ? ends[1] : ends[1] == body ? ends[0] : 0L;
                 if (other > 0L && KONTRAS.containsKey(other) && island.add(other)) queue.add(other);
             }
@@ -308,8 +287,8 @@ public class KoperPhys {
 
         int moved = 0;
         for (long body : island) {
-            float[] oldPos = CACHED_POS.get(body);
-            float[] oldRot = CACHED_ROT.get(body);
+            float[] oldPos = BODIES.pos.get(body);
+            float[] oldRot = BODIES.rot.get(body);
             if (oldPos == null || oldRot == null) continue;
             org.joml.Vector3f relative = new org.joml.Vector3f(
                 oldPos[0] - rootPos[0], oldPos[1] - rootPos[1], oldPos[2] - rootPos[2]);
@@ -328,12 +307,11 @@ public class KoperPhys {
     // kontra is visibly off / its world collision goes haywire. so while a kontra stays within ~1 block of
     // its last-saved spot (i.e. it's resting, only drifting), we persist the LAST-SAVED transform, not the
     // drifted live one → restore is deterministic → no accumulation. a kontra that actually moves updates it.
-    private static final Map<Long, float[]> SAVE_TRANSFORM = new ConcurrentHashMap<>();
     public static float[] getSaveTransform(long id) {
-        float[] pos = CACHED_POS.get(id);
+        float[] pos = BODIES.pos.get(id);
         if (pos == null) return null;
-        float[] rot = CACHED_ROT.getOrDefault(id, new float[]{0f,0f,0f,1f});
-        float[] stable = SAVE_TRANSFORM.get(id);
+        float[] rot = BODIES.rot.getOrDefault(id, new float[]{0f,0f,0f,1f});
+        float[] stable = BODIES.saveTransform.get(id);
         if (stable != null) {
             double dx = pos[0]-stable[0], dy = pos[1]-stable[1], dz = pos[2]-stable[2];
             // resting jitter only. this used to keep anything that moved under a block, rotation not even
@@ -343,21 +321,21 @@ public class KoperPhys {
             if (dx*dx + dy*dy + dz*dz < 0.0025 && dot > 0.99995) return stable;
         }
         float[] live = { pos[0],pos[1],pos[2], rot[0],rot[1],rot[2],rot[3] };
-        SAVE_TRANSFORM.put(id, live);
+        BODIES.saveTransform.put(id, live);
         return live;
     }
-    public static void clearSaveTransform(long id) { SAVE_TRANSFORM.remove(id); }
+    public static void clearSaveTransform(long id) { BODIES.saveTransform.remove(id); }
     public static void pinSaveTransform(long id, float[] pos, float[] rot) {
         if (pos == null || rot == null) return;
-        SAVE_TRANSFORM.put(id, new float[]{ pos[0],pos[1],pos[2], rot[0],rot[1],rot[2],rot[3] });
+        BODIES.saveTransform.put(id, new float[]{ pos[0],pos[1],pos[2], rot[0],rot[1],rot[2],rot[3] });
     }
 
     // delta position from last poseLedger() call - 20Hz, used by steering/terrain lead
     public static float[] getKontraVelocity(long id) {
-        float[] last = LAST_KONTRA_DELTA.get(id);
+        float[] last = BODIES.lastDelta.get(id);
         if (last != null) return last.clone();
-        float[] pos  = CACHED_POS.get(id);
-        float[] prev = PREV_KONTRA_POS.get(id);
+        float[] pos  = BODIES.pos.get(id);
+        float[] prev = BODIES.prevPos.get(id);
         if (pos == null || prev == null) return null;
         return new float[]{ pos[0]-prev[0], pos[1]-prev[1], pos[2]-prev[2] };
     }
@@ -380,7 +358,7 @@ public class KoperPhys {
         for (var e : KONTRAS.entrySet()) {
             KontraEntry d = e.getValue();
             if (!d.levelKey().equals(key)) continue;
-            float[] p = CACHED_POS.get(e.getKey());
+            float[] p = BODIES.pos.get(e.getKey());
             if (p == null) continue;
             double dx = player.getX() - p[0], dy = player.getY() - p[1], dz = player.getZ() - p[2];
             double reach = d.cachedRadius + 4.0;
@@ -400,10 +378,38 @@ public class KoperPhys {
         return vel != null && Math.abs(vel[1]) > 0.02f;
     }
 
+    // ── projection: physics blocks seen from the world ──────────────────────────────
+    // a moving body covers world cells it is not stored in. reads at those cells answer with its block
+    // (collision, light, redstone, placement checks), writes there are routed into its grid. without
+    // this a body would be invisible to everything vanilla does around it
+
+    /**
+     * False when no body has a logical or physical cell at exactly this world position, so a world
+     * read there can go straight to vanilla. One index read and at most two primitive map lookups:
+     * the block access mixins ask this before their scope checks, on every world getBlockState.
+     */
+    public static boolean mayProjectAt(ServerLevel level, BlockPos worldPos) {
+        if (KONTRAS.isEmpty()) return false;
+        var index = CELLS.read(levelKey(level));
+        if (index == null) return false;
+        long packed = worldPos.asLong();
+        // logical cells are keyed by grid position (anchor + local), all of them inside the grid region.
+        // both callers come here only from outside it, where that lookup can never hit
+        if (!KontraGrid.inGridRegion(worldPos)) return index.ownerCount(packed) > 0;
+        return index.logical(packed) != null || index.ownerCount(packed) > 0;
+    }
+
+    /** {@link #mayProjectAt(ServerLevel, BlockPos)} for a cell outside the grid region, without a BlockPos. */
+    public static boolean mayProjectAt(ServerLevel level, int x, int y, int z) {
+        if (KONTRAS.isEmpty()) return false;
+        var index = CELLS.read(levelKey(level));
+        return index != null && index.ownerCount(BlockPos.asLong(x, y, z)) > 0;
+    }
+
     // null = no physics block here
     public static BlockState getBlockStateAt(ServerLevel level, BlockPos worldPos) {
         if (KONTRAS.isEmpty()) return null;
-        var index = PHYSICAL_CELL_INDEX.get(levelKey(level));
+        var index = CELLS.read(levelKey(level));
         GridCell cell = index != null ? nearestPhysicalCell(index, worldPos.asLong(),
             worldPos.getX() + 0.5, worldPos.getY() + 0.5, worldPos.getZ() + 0.5) : null;
         if (cell == null) return null;
@@ -415,7 +421,7 @@ public class KoperPhys {
 
     public static GridContact projectedBlockContact(ServerLevel level, BlockPos worldPos, BlockState projected) {
         if (KontraGridContext.active() != null || KONTRAS.isEmpty()) return null;
-        var index = PHYSICAL_CELL_INDEX.get(levelKey(level));
+        var index = CELLS.read(levelKey(level));
         GridCell cell = index != null ? nearestPhysicalCell(index, worldPos.asLong(),
             worldPos.getX() + 0.5, worldPos.getY() + 0.5, worldPos.getZ() + 0.5) : null;
         if (cell == null || !realBlockState(level, worldPos).isAir()) return null;
@@ -431,7 +437,7 @@ public class KoperPhys {
     // under a machine impossible. koper: "do pixela dwoch huj niech wypchnie lekko"
     public static float kontraFillAt(ServerLevel level, BlockPos worldPos) {
         if (KONTRAS.isEmpty()) return 0f;
-        var index = PHYSICAL_CELL_INDEX.get(levelKey(level));
+        var index = CELLS.read(levelKey(level));
         if (index == null) return 0f;
         long packed = worldPos.asLong();
         GridCell cell = nearestPhysicalCell(index, packed,
@@ -451,8 +457,8 @@ public class KoperPhys {
         // a moving one has no aligned shape — a wheel rolling along is never "aligned" — so work
         // it out from where the block actually is. this is the case that matters: a wheel dipping
         // a couple of pixels into the cell below used to read as a completely occupied cell
-        float[] pos = CACHED_POS.get(cell.kontraId());
-        float[] rot = CACHED_ROT.get(cell.kontraId());
+        float[] pos = BODIES.pos.get(cell.kontraId());
+        float[] rot = BODIES.rot.get(cell.kontraId());
         float[] off = data.blockOffsets.get(cell.local());
         if (pos == null || rot == null || off == null) return 1f;
         float[] c = localToWorld(off[0], off[1], off[2], pos, rot);
@@ -481,9 +487,20 @@ public class KoperPhys {
     }
 
     // true when a kontra block is properly IN this cell, not merely overlapping it
+    /** A body cell: which kontraption owns a world cell right now and the block's local position there. */
+    public record CellRef(long kontraId, BlockPos local) {}
+
+    public static CellRef cellAt(ServerLevel level, BlockPos worldPos) {
+        if (KONTRAS.isEmpty()) return null;
+        var index = CELLS.read(levelKey(level));
+        GridCell cell = index != null ? nearestPhysicalCell(index, worldPos.asLong(),
+            worldPos.getX() + 0.5, worldPos.getY() + 0.5, worldPos.getZ() + 0.5) : null;
+        return cell == null ? null : new CellRef(cell.kontraId(), cell.local());
+    }
+
     public static boolean kontraOwnsCell(ServerLevel level, BlockPos worldPos) {
         if (KONTRAS.isEmpty()) return false;
-        var index = PHYSICAL_CELL_INDEX.get(levelKey(level));
+        var index = CELLS.read(levelKey(level));
         if (index == null) return false;
         long packed = worldPos.asLong();
         GridCell cell = nearestPhysicalCell(index, packed,
@@ -504,7 +521,7 @@ public class KoperPhys {
     public static Boolean routeProjectionWrite(ServerLevel level, BlockPos worldPos, BlockState state,
                                                int flags, int recursionLeft) {
         if (KONTRAS.isEmpty()) return null;
-        var index = PHYSICAL_CELL_INDEX.get(levelKey(level));
+        var index = CELLS.read(levelKey(level));
         GridCell cell = index != null ? nearestPhysicalCell(index, worldPos.asLong(),
             worldPos.getX() + 0.5, worldPos.getY() + 0.5, worldPos.getZ() + 0.5) : null;
         if (cell == null) return null;
@@ -518,13 +535,15 @@ public class KoperPhys {
         // water on the seam did exactly that and then ground the server into 0 tps.
         BlockState owned = data.blocks.get(local);
         if (owned == null || state.getBlock() != owned.getBlock()) {
+            KoperRec.log("projection-denied", () -> "body=" + cell.kontraId() + " local=" + local.toShortString()
+                + " world=" + worldPos.toShortString() + " owns=" + owned + " attempted=" + state);
             // the client may have already predicted this placement — push the real (air) state back
             // or it lingers as a static ghost until reload
             BlockState real = realBlockState(level, worldPos);
             level.sendBlockUpdated(worldPos, real, real, Block.UPDATE_CLIENTS);
             return false;
         }
-        float[] rot = CACHED_ROT.get(cell.kontraId());
+        float[] rot = BODIES.rot.get(cell.kontraId());
         BlockState gridState = rot != null ? stateToGrid(state, rot) : state;
         KontraGrid grid = data.grid(cell.kontraId());
         if (com.koper.koper_lib.config.KoperLibConfig.get().debugMode)
@@ -541,7 +560,7 @@ public class KoperPhys {
         if (REROUTE_TICK_STAMP.getOrDefault(stampKey, Long.MIN_VALUE) == tickCounter) return true;
         REROUTE_TICK_STAMP.put(stampKey, tickCounter);
         if (REROUTE_TICK_STAMP.size() > 4096) REROUTE_TICK_STAMP.clear();
-        var index = PHYSICAL_CELL_INDEX.get(levelKey(level));
+        var index = CELLS.read(levelKey(level));
         if (index == null) return false;
         GridCell cell = nearestPhysicalCell(index, worldPos.asLong(),
             worldPos.getX() + 0.5, worldPos.getY() + 0.5, worldPos.getZ() + 0.5);
@@ -567,15 +586,18 @@ public class KoperPhys {
         int minZ = (int)Math.floor(eyeZ - f), maxZ = (int)Math.floor(eyeZ + f);
         // 0.06 covers both the isInWall plane (1e-6) and the screen-overlay sampling (eye ± 0.05*scale)
         int minY = (int)Math.floor(eyeY - 0.06), maxY = (int)Math.floor(eyeY + 0.06);
-        var index = PHYSICAL_CELL_INDEX.get(levelKey(level));
+        var index = CELLS.read(levelKey(level));
         if (index == null) return false;
         for (int x = minX; x <= maxX; x++)
             for (int y = minY; y <= maxY; y++)
                 for (int z = minZ; z <= maxZ; z++) {
-                    if (index.contains(BlockPos.asLong(x, y, z))) return true;
+                    if (index.hasPhysical(BlockPos.asLong(x, y, z))) return true;
                 }
         return false;
     }
+
+    // ── riders and spawns on parked bodies ──────────────────────────────────────────
+    // a body that parks becomes plain solid blocks: riders are set down on it and mobs may spawn on it
 
     // a kontra just parked on the grid: collision went from SAT-slop to exact solid cells, and
     // anything standing on the deck can be a hair INSIDE the new floor — then the neighbouring
@@ -610,13 +632,14 @@ public class KoperPhys {
     // deck plane instead; keep vanilla's spot only when there is genuinely no deck here.
     public static void fitSpawnOnKontra(ServerLevel level, Entity e, BlockPos spawnPos) {
         if (e == null || KONTRAS.isEmpty() || e.isPassenger()) return;
+        if (KontraGrid.inGridRegion(spawnPos)) { fitSpawnInGrid(level, e, spawnPos); return; }
         String key = levelKey(level);
         double cx = spawnPos.getX() + 0.5, cy = spawnPos.getY() + 0.5, cz = spawnPos.getZ() + 0.5;
         boolean near = false;
         for (var en : KONTRAS.entrySet()) {
             KontraEntry d = en.getValue();
             if (d.aligned || !d.levelKey().equals(key)) continue;
-            float[] p = CACHED_POS.get(en.getKey());
+            float[] p = BODIES.pos.get(en.getKey());
             if (p == null) continue;
             double dx = cx - p[0], dy = cy - p[1], dz = cz - p[2];
             double reach = d.cachedRadius + 3.0;
@@ -646,29 +669,67 @@ public class KoperPhys {
         }
     }
 
+    // an egg used ON a body spawns in the body's grid. vanilla fits the mob with chunk collisions
+    // there too, and a grid address has no chunk: it always found nothing under the mob and moved it
+    // a block down, into the block that was clicked. the grid's own block under the spawn cell is the floor
+    private static void fitSpawnInGrid(ServerLevel level, Entity e, BlockPos spawnPos) {
+        KontraGrid grid = KontraGridContext.active();
+        if (grid == null) grid = gridAtLogical(level, spawnPos);
+        if (grid == null) return;
+        KontraGrid owner = grid;
+        BlockPos below = spawnPos.below();
+        double floor = KontraGridContext.call(owner, () -> {
+            var here = level.getBlockState(spawnPos).getCollisionShape(level, spawnPos);
+            if (!here.isEmpty()) return spawnPos.getY() + here.max(net.minecraft.core.Direction.Axis.Y);
+            var under = level.getBlockState(below).getCollisionShape(level, below);
+            return under.isEmpty() ? Double.NaN : below.getY() + under.max(net.minecraft.core.Direction.Axis.Y);
+        });
+        if (Double.isNaN(floor)) return; // open air under the spawn cell: vanilla's spot stands
+        float[] world = gridPointToWorld(owner, spawnPos.getX() + 0.5, floor, spawnPos.getZ() + 0.5);
+        if (world == null) return;
+        e.setPos(world[0], world[1] + 0.01, world[2]);
+        e.setDeltaMovement(Vec3.ZERO);
+    }
+
+    // ── aligned bodies as plain blocks ──────────────────────────────────────────────
+    // a parked, axis-aligned body answers vanilla collision with real block states and shapes. hot path:
+    // one map hit per collision cell. plus small cell lookups used by break and endpoint code
+
     // solid-block oracle for BlockCollisions: which ALIGNED kontra owns this world cell.
     // per-kontra world-cell caches make this a hashmap hit — hot path, runs per collision query cell
+    /** False when no body owns a cell in this level: alignedSolidAt answers null for every cell there. */
+    public static boolean mayHaveAlignedIn(ServerLevel level) {
+        if (KONTRAS.isEmpty()) return false;
+        var index = CELLS.read(levelKey(level));
+        return index != null && index.hasAnyPhysical();
+    }
+
     public static BlockState alignedSolidAt(ServerLevel level, BlockPos pos) {
         if (KONTRAS.isEmpty()) return null;
-        var index = PHYSICAL_CELL_INDEX.get(levelKey(level));
+        var index = CELLS.read(levelKey(level));
         long packed=pos.asLong();
         if (index == null) return null;
-        long first=index.primary.get(packed);
-        if (first != 0L) {
-            KontraEntry data = KONTRAS.get(first);
-            if (data != null && data.aligned) {
-                BlockState state = data.logicCells().get(packed);
-                if (state != null) return state;
-            }
-        }
-        var more=index.overlaps.get(packed);
-        if (more != null) for (int i=0;i<more.size();i++) {
-            KontraEntry data=KONTRAS.get(more.getLong(i));
+        for (int i = 0, n = index.ownerCount(packed); i < n; i++) {
+            KontraEntry data = KONTRAS.get(index.owner(packed, i));
             if (data == null || !data.aligned) continue;
-            BlockState state=data.logicCells().get(packed);
+            BlockState state = data.logicCells().get(packed);
             if (state != null) return state;
         }
         return null;
+    }
+
+    /** Id of the parked, grid-aligned body that fills this world cell, 0 when none does. */
+    public static long alignedOwnerAt(ServerLevel level, BlockPos pos) {
+        if (KONTRAS.isEmpty()) return 0L;
+        var index = CELLS.read(levelKey(level));
+        if (index == null) return 0L;
+        long packed = pos.asLong();
+        for (int i = 0, n = index.ownerCount(packed); i < n; i++) {
+            long id = index.owner(packed, i);
+            KontraEntry data = KONTRAS.get(id);
+            if (data != null && data.aligned && data.logicCells().get(packed) != null) return id;
+        }
+        return 0L;
     }
 
     // same scan as alignedSolidAt but hands back the SHAPE. parked kontras go through vanilla
@@ -677,18 +738,11 @@ public class KoperPhys {
     public static java.util.List<net.minecraft.world.phys.AABB> alignedShapeAt(
             ServerLevel level, BlockPos pos) {
         if (KONTRAS.isEmpty()) return null;
-        var index = PHYSICAL_CELL_INDEX.get(levelKey(level));
+        var index = CELLS.read(levelKey(level));
         if (index == null) return null;
         long packed = pos.asLong();
-        long first = index.primary.get(packed);
-        if (first != 0L) {
-            java.util.List<net.minecraft.world.phys.AABB> hit = alignedShapeIn(KONTRAS.get(first), packed);
-            if (hit != null) return hit;
-        }
-        var more = index.overlaps.get(packed);
-        if (more != null) for (int i = 0; i < more.size(); i++) {
-            java.util.List<net.minecraft.world.phys.AABB> hit =
-                alignedShapeIn(KONTRAS.get(more.getLong(i)), packed);
+        for (int i = 0, n = index.ownerCount(packed); i < n; i++) {
+            java.util.List<net.minecraft.world.phys.AABB> hit = alignedShapeIn(KONTRAS.get(index.owner(packed, i)), packed);
             if (hit != null) return hit;
         }
         return null;
@@ -699,7 +753,7 @@ public class KoperPhys {
         if (data == null || !data.aligned) return null;
         if (data.logicCells().get(packed) == null) return null;
         BlockPos owner = data.logicOwner(packed);
-        return owner == null ? null : data.shapeAt(owner);
+        return owner == null ? null : data.alignedShapeAt(owner);
     }
 
     // true if this world cell was just removed via the kontra break path — lets ServerBreakMixin
@@ -715,11 +769,11 @@ public class KoperPhys {
         for (var e : KONTRAS.entrySet()) {
             KontraEntry data = e.getValue();
             if (!data.levelKey().equals(key)) continue;
-            float[] pos = CACHED_POS.get(e.getKey());
-            float[] rot = CACHED_ROT.get(e.getKey());
+            float[] pos = BODIES.pos.get(e.getKey());
+            float[] rot = BODIES.rot.get(e.getKey());
             if (pos == null || rot == null) continue;
-            BlockPos local = worldPosToLocal(worldPos, pos, rot);
-            if (!data.blocks.containsKey(local)) continue;
+            BlockPos local = data.localAt(worldPos, pos, rot);
+            if (local == null) continue;
             // a state update, not a removal: breaking goes through breakBlock, which drops the collider too
             if (newState.isAir()) continue;
             data.blocks.put(local, newState);
@@ -757,11 +811,11 @@ public class KoperPhys {
         for (var e : KONTRAS.entrySet()) {
             KontraEntry data = e.getValue();
             if (!data.levelKey().equals(key)) continue;
-            float[] pos = CACHED_POS.get(e.getKey());
-            float[] rot = CACHED_ROT.get(e.getKey());
+            float[] pos = BODIES.pos.get(e.getKey());
+            float[] rot = BODIES.rot.get(e.getKey());
             if (pos == null || rot == null) continue;
-            BlockPos local = worldPosToLocal(worldPos, pos, rot);
-            if (data.blocks.containsKey(local)) return new long[]{ e.getKey(), local.asLong() };
+            BlockPos local = data.localAt(worldPos, pos, rot);
+            if (local != null) return new long[]{ e.getKey(), local.asLong() };
         }
         return null;
     }
@@ -779,7 +833,7 @@ public class KoperPhys {
             if (local != null && data.blocks.containsKey(local))
                 return new GridEndpoint(e.getKey(), local.immutable());
         }
-        var index = PHYSICAL_CELL_INDEX.get(key);
+        var index = CELLS.read(key);
         GridCell cell = index != null ? nearestPhysicalCell(index, worldPos.asLong(),
             worldPos.getX() + 0.5, worldPos.getY() + 0.5, worldPos.getZ() + 0.5) : null;
         if (cell != null)
@@ -789,15 +843,24 @@ public class KoperPhys {
             : new GridEndpoint(fallback[0], BlockPos.of(fallback[1]).immutable());
     }
 
-    // ── spawn ─────────────────────────────────────────────────────────────────
+    // ── spawn: world blocks become a body ───────────────────────────────────────────
+    // makeKontraktion lifts blocks out of the world into a new grid and native body. spawnGridPart
+    // builds a body from blocks that never were in the world (parts, tests)
 
     // yanks the given blocks from the world and spawns a Rapier body
     // returns kontraktion ID, or -1 on failure
     public static long makeKontraktion(ServerLevel level, List<BlockPos> positions) {
+        return makeKontraktion(level, positions, BlockPos.ZERO);
+    }
+
+    /** The origin offset maps temporary placement cells back to the cells captured by the assembler. */
+    public static long makeKontraktion(ServerLevel level, List<BlockPos> positions, BlockPos originOffset) {
         if (!KoperPhysBridge.isLoaded() || !com.koper.koper_lib.physics.KhysicsConfig.get().enablePhysics) {
             com.koper.koper_lib.coremod.KoperCore.LOGGER.warn("[KoperPhys] makeKontraktion blocked — physics disabled (set enablePhysics=true in config)");
             return -1L;
         }
+        // A world cell owns one native collider even if overlapping selections name it twice.
+        positions = positions.stream().map(BlockPos::immutable).distinct().toList();
         if (positions.isEmpty()) return -1L;
         // an empty cell is not a block of the body. one that went air between being picked and being
         // made (an explosion, a piston, water) was stored as an "air" block with a collider of its own,
@@ -844,20 +907,23 @@ public class KoperPhys {
         for (int i = 0; i < positions.size(); i++) {
             BlockEntity be = bes.get(i);
             if (be == null) continue;
-            level.removeBlockEntity(positions.get(i));
+            try (var detaching = com.koper.koper_lib.compat.create.KoperCreateRelocation.enter(level, positions.get(i))) {
+                level.removeBlockEntity(positions.get(i));
+            }
         }
 
         // remove blocks from real world — NO neighbor updates (KNOWN_SHAPE, no UPDATE_NEIGHBORS)!
         // with them on, pulling the support out from under a torch/lever made vanilla pop the
         // attached block as a DROP while the same block also joined the kontra = duplication
-        ASSEMBLY_ACTIVE.set(true);
+        var assembly = KhysScope.ASSEMBLY.enter();
         try {
             for (BlockPos p : positions) {
+                KhysSaveHold.moved(level, p);
                 level.setBlock(p, Blocks.AIR.defaultBlockState(),
                     Block.UPDATE_CLIENTS | Block.UPDATE_SUPPRESS_DROPS | Block.UPDATE_KNOWN_SHAPE);
             }
         } finally {
-            ASSEMBLY_ACTIVE.set(false);
+            assembly.close();
         }
 
         // build Rapier input: offsets as ints from centroid
@@ -919,7 +985,7 @@ public class KoperPhys {
         // fireSpawn so connection graphs (mechanics_dream etc.) can re-key in the spawn event
         for (int i = 0; i < n; i++) {
             BlockPos local = new BlockPos(Math.round(offsets[i*3]), Math.round(offsets[i*3+1]), Math.round(offsets[i*3+2]));
-            data.assembledFrom.put(local, positions.get(i).immutable());
+            data.assembledFrom.put(local, positions.get(i).offset(originOffset));
         }
 
         // attach BEs into data
@@ -936,8 +1002,9 @@ public class KoperPhys {
 
         KONTRAS.put(kontraId, data);
         indexLogicalEntry(kontraId, data);
-        CACHED_POS.put(kontraId, new float[]{cx, cy, cz});
-        CACHED_ROT.put(kontraId, new float[]{0f, 0f, 0f, 1f});
+        WORLDS.bodyAdded(data.levelKey(), kontraId);
+        BODIES.pos.put(kontraId, new float[]{cx, cy, cz});
+        BODIES.rot.put(kontraId, new float[]{0f, 0f, 0f, 1f});
         bootstrapGrid(level, kontraId, data);
 
         if (level.getServer() != null) {
@@ -949,6 +1016,7 @@ public class KoperPhys {
 
         pushAero(kontraId, data);
         KoperPhysicsEvents.fireSpawn(kontraId, data);
+        KoperPhysicsEvents.fireLiftFromWorld(level, kontraId, data);
         com.koper.koper_lib.coremod.KoperCore.LOGGER.info("[KoperPhys] spawned kontra {} ({} blocks) at {},{},{}", kontraId, n, cx, cy, cz);
         return kontraId;
     }
@@ -983,8 +1051,8 @@ public class KoperPhys {
 			java.util.function.Consumer<BlockEntity> blockEntitySetup,
 			net.minecraft.nbt.CompoundTag localData) {
         KontraEntry parent = KONTRAS.get(parentId);
-        float[] parentPos = CACHED_POS.get(parentId);
-        float[] parentRot = CACHED_ROT.get(parentId);
+        float[] parentPos = BODIES.pos.get(parentId);
+        float[] parentRot = BODIES.rot.get(parentId);
         float[] parentOffset = parent != null ? parent.blockOffsets.get(parentLocal) : null;
         if (parent == null || parentPos == null || parentRot == null || parentOffset == null || state == null) return -1L;
 
@@ -1021,8 +1089,9 @@ public class KoperPhys {
         }
         KONTRAS.put(id, entry);
         indexLogicalEntry(id, entry);
-        CACHED_POS.put(id, world);
-        CACHED_ROT.put(id, parentRot.clone());
+        WORLDS.bodyAdded(entry.levelKey(), id);
+        BODIES.pos.put(id, world);
+        BODIES.rot.put(id, parentRot.clone());
         bootstrapGrid(level, id, entry);
         pushMaterials(id, entry);
         pushAero(id, entry);
@@ -1032,6 +1101,10 @@ public class KoperPhys {
         KoperPhysicsEvents.fireSpawn(id, entry);
         return id;
     }
+
+    // ── per-block physics data sent to the engine ───────────────────────────────────
+    // materials (friction, restitution), aero pieces and buoyancy volumes per block. resent whenever the
+    // block list changes, so the engine never works on stale data
 
     // build the aero surface list from ONLY the aero-tagged blocks and hand it to Rust. plain blocks
     // contribute nothing. each surface = local offset, lift normal (local up), 1 m² area, Cd, Cl (WING
@@ -1106,6 +1179,56 @@ public class KoperPhys {
         return new float[] {0f, 0f, 1f, ex * ey, cx, cy, cz};
     }
 
+    // one block in, out or swapped on a giant. the whole-body sends below are what a small body does, and
+    // on a titan they are tens of milliseconds per mined block. a wheel changes how the whole body grips,
+    // aero and water go through their full send only when this block has any of either to say
+    public static void pushCellChange(long kontraId, KontraEntry data, BlockPos local, BlockState before, BlockState now) {
+        if (!data.isGiant()) {
+            pushMaterials(kontraId, data);
+            pushAero(kontraId, data);
+            return;
+        }
+        boolean aero = before != null && KhysWeightBook.get(before).aero() || now != null && KhysWeightBook.get(now).aero()
+            || now != null && com.koper.koper_lib.api.local.KoperLocalData.aeroPieces(now, data.localData.get(local)) != null;
+        boolean wheel = before != null && KhysWeightBook.get(before).wheel() || now != null && KhysWeightBook.get(now).wheel();
+        if (wheel) pushMaterials(kontraId, data);
+        else if (now != null) pushCellMaterial(kontraId, data, local);
+        if (aero) pushAero(kontraId, data);
+        else if (now != null) {
+            // always: the cell may have held a block with another volume, and the engine keeps what it was told
+            float[] off = data.blockOffsets.get(local);
+            if (off != null) KoperPhysBridge.setCellBuoyancy(data.worldHandle(), kontraId, off[0], off[1], off[2],
+                cellBuoyancy(data, local, now));
+        }
+    }
+
+    public static void pushCellMaterial(long kontraId, KontraEntry data, BlockPos local) {
+        BlockState state = data.blocks.get(local);
+        if (state == null) return;
+        if (KhysWeightBook.get(state).wheel()) { pushMaterials(kontraId, data); return; }
+        float[] material = new float[15];
+        writeMaterial(material, 0, data, local, state);
+        var shapes = KhysicsShapeAdapters.forState(state);
+        float[] boxes = new float[shapes.size() * 11];
+        for (int box = 0; box < shapes.size(); box++) writeShapeBox(boxes, box, 0, shapes.get(box));
+        KoperPhysBridge.setCellMaterial(data.worldHandle(), kontraId, material, boxes);
+    }
+
+    private static void writeShapeBox(float[] shapes, int out, int blockIndex, com.koper.koper_lib.api.core.KoperShapeBox box) {
+        int at = out * 11;
+        shapes[at] = blockIndex;
+        shapes[at + 1] = box.cx();
+        shapes[at + 2] = box.cy();
+        shapes[at + 3] = box.cz();
+        shapes[at + 4] = box.hx();
+        shapes[at + 5] = box.hy();
+        shapes[at + 6] = box.hz();
+        shapes[at + 7] = box.qx();
+        shapes[at + 8] = box.qy();
+        shapes[at + 9] = box.qz();
+        shapes[at + 10] = box.qw();
+    }
+
     public static void pushMaterials(long kontraId, KontraEntry data) {
         float[][] built = buildMaterials(data);
         KoperPhysBridge.setBlockMaterials(data.worldHandle(), kontraId, built[0]);
@@ -1124,43 +1247,7 @@ public class KoperPhys {
         for (var entry : data.blocks.entrySet()) {
             BlockState state = entry.getValue();
             var props = KhysWeightBook.get(state);
-            int at = i * 15;
-            materials[at] = props.friction();
-            materials[at + 1] = props.restitution();
-            materials[at + 2] = props.wheel() ? 1f : 0f;
-            net.minecraft.core.Direction axis = state.hasProperty(BlockStateProperties.FACING)
-                ? state.getValue(BlockStateProperties.FACING) : net.minecraft.core.Direction.UP;
-            materials[at + 3] = axis.getStepX();
-            materials[at + 4] = axis.getStepY();
-            materials[at + 5] = axis.getStepZ();
-            BlockEntity blockEntity = data.blockEntities.get(entry.getKey());
-            if (state.getBlock() instanceof net.minecraft.world.level.block.LiquidBlock) {
-                materials[at + 6] = -1f;
-            } else if (blockEntity instanceof KhysicsShapeProvider shape) {
-                long cells = shape.khysicsCells();
-                materials[at + 6] = shape.khysicsResolution();
-                materials[at + 7] = Float.intBitsToFloat((int)cells);
-                materials[at + 8] = Float.intBitsToFloat((int)(cells >>> 32));
-            } else {
-                var localPhysics = com.koper.koper_lib.api.local.KoperLocalData.physics(
-                    state, data.localData.get(entry.getKey()), props.mass());
-                if (localPhysics != null) {
-                    materials[at + 6] = localPhysics.resolution();
-                    materials[at + 7] = Float.intBitsToFloat((int)localPhysics.occupiedCells());
-                    materials[at + 8] = Float.intBitsToFloat((int)(localPhysics.occupiedCells() >>> 32));
-                }
-            }
-            float[] blockOffset = data.blockOffsets.get(entry.getKey());
-            float ox = blockOffset != null ? blockOffset[0] : entry.getKey().getX();
-            float oy = blockOffset != null ? blockOffset[1] : entry.getKey().getY();
-            float oz = blockOffset != null ? blockOffset[2] : entry.getKey().getZ();
-            net.minecraft.world.phys.Vec3 modelOffset = KhysicsShapeAdapters.colliderOffset(state);
-            materials[at + 9] = ox + (float)modelOffset.x;
-            materials[at + 10] = oy + (float)modelOffset.y;
-            materials[at + 11] = oz + (float)modelOffset.z;
-            materials[at + 12] = ox;
-            materials[at + 13] = oy;
-            materials[at + 14] = oz;
+            writeMaterial(materials, i * 15, data, entry.getKey(), state);
             if (props.wheel()) {
                 blockShapes.add(java.util.List.of());
             } else {
@@ -1173,47 +1260,94 @@ public class KoperPhys {
         float[] shapes = new float[shapeCount * 11];
         int out = 0;
         for (int blockIndex = 0; blockIndex < blockShapes.size(); blockIndex++) {
-            for (com.koper.koper_lib.api.core.KoperShapeBox box : blockShapes.get(blockIndex)) {
-                int at = out++ * 11;
-                shapes[at] = blockIndex;
-                shapes[at + 1] = box.cx();
-                shapes[at + 2] = box.cy();
-                shapes[at + 3] = box.cz();
-                shapes[at + 4] = box.hx();
-                shapes[at + 5] = box.hy();
-                shapes[at + 6] = box.hz();
-                shapes[at + 7] = box.qx();
-                shapes[at + 8] = box.qy();
-                shapes[at + 9] = box.qz();
-                shapes[at + 10] = box.qw();
-            }
+            for (com.koper.koper_lib.api.core.KoperShapeBox box : blockShapes.get(blockIndex))
+                writeShapeBox(shapes, out++, blockIndex, box);
         }
         return new float[][] { materials, shapes };
+    }
+
+    private static void writeMaterial(float[] materials, int at, KontraEntry data, BlockPos local, BlockState state) {
+        var props = KhysWeightBook.get(state);
+            materials[at] = props.friction();
+            materials[at + 1] = props.restitution();
+            // 1 is the standard wheel natively, any other positive value its radius in blocks
+            materials[at + 2] = !props.wheel() ? 0f : props.wheelRadius() <= 0f ? 1f
+                    : props.wheelRadius() == 1f ? 1.0001f : props.wheelRadius();
+            net.minecraft.core.Direction axis = state.hasProperty(BlockStateProperties.FACING)
+                ? state.getValue(BlockStateProperties.FACING) : net.minecraft.core.Direction.UP;
+            materials[at + 3] = axis.getStepX();
+            materials[at + 4] = axis.getStepY();
+            materials[at + 5] = axis.getStepZ();
+            BlockEntity blockEntity = data.blockEntities.get(local);
+            if (state.getBlock() instanceof net.minecraft.world.level.block.LiquidBlock
+                    || com.koper.koper_lib.api.local.KoperLocalData.passable(data.localData.get(local))) {
+                materials[at + 6] = -1f;
+            } else if (blockEntity instanceof KhysicsShapeProvider shape) {
+                long cells = shape.khysicsCells();
+                materials[at + 6] = shape.khysicsResolution();
+                materials[at + 7] = Float.intBitsToFloat((int)cells);
+                materials[at + 8] = Float.intBitsToFloat((int)(cells >>> 32));
+            } else {
+                var localPhysics = com.koper.koper_lib.api.local.KoperLocalData.physics(
+                    state, data.localData.get(local), props.mass());
+                if (localPhysics != null) {
+                    materials[at + 6] = localPhysics.resolution();
+                    materials[at + 7] = Float.intBitsToFloat((int)localPhysics.occupiedCells());
+                    materials[at + 8] = Float.intBitsToFloat((int)(localPhysics.occupiedCells() >>> 32));
+                }
+            }
+            float[] blockOffset = data.blockOffsets.get(local);
+            float ox = blockOffset != null ? blockOffset[0] : local.getX();
+            float oy = blockOffset != null ? blockOffset[1] : local.getY();
+            float oz = blockOffset != null ? blockOffset[2] : local.getZ();
+            // only a wheel's cylinder needs the model offset: it is built from a radius, not from boxes.
+            // every box shape (authored, Kodel bones, sunk parts) already stands where the block draws,
+            // and shifting it again put a steering bearing's turning disc a whole cell under the knuckle,
+            // below the tyres, so the front of a car stood on that invisible disc and never steered
+            net.minecraft.world.phys.Vec3 modelOffset = props.wheel()
+                ? KhysicsShapeAdapters.colliderOffset(state) : net.minecraft.world.phys.Vec3.ZERO;
+            materials[at + 9] = ox + (float)modelOffset.x;
+            materials[at + 10] = oy + (float)modelOffset.y;
+            materials[at + 11] = oz + (float)modelOffset.z;
+            materials[at + 12] = ox;
+            materials[at + 13] = oy;
+            materials[at + 14] = oz;
     }
 
     // water displacement per block — rides the same resend points as aero, so it never goes stale.
     // Rust defaults missing keys to 1.0, we only ship blocks whose weight-book volume differs
     public static void pushBuoy(long kontraId, KontraEntry data) {
-        int diff = 0;
-        for (BlockState bs : data.blocks.values()) if (KhysWeightBook.get(bs).buoyancyVolume() != 1.0f) diff++;
-        if (diff == 0) { KoperPhysBridge.setBuoyancy(data.worldHandle(), kontraId, new float[0]); return; }
-        float[] buf = new float[diff * 4];
+        float[] buf = new float[data.blocks.size() * 4];
         int i = 0;
         for (var e : data.blocks.entrySet()) {
-            var p = KhysWeightBook.get(e.getValue());
-            if (p.buoyancyVolume() == 1.0f) continue;
+            float volume = cellBuoyancy(data, e.getKey(), e.getValue());
+            if (volume == 1.0f) continue;
             float[] off = data.blockOffsets.get(e.getKey());
             int b = i * 4;
             buf[b]   = off != null ? off[0] : e.getKey().getX();
             buf[b+1] = off != null ? off[1] : e.getKey().getY();
             buf[b+2] = off != null ? off[2] : e.getKey().getZ();
-            buf[b+3] = p.buoyancyVolume();
+            buf[b+3] = volume;
             i++;
         }
-        KoperPhysBridge.setBuoyancy(data.worldHandle(), kontraId, buf);
+        KoperPhysBridge.setBuoyancy(data.worldHandle(), kontraId, java.util.Arrays.copyOf(buf, i * 4));
+        KhysHullAir.push(kontraId, data);
     }
 
-    // ── assemblies: a whole machine as one thing ─────────────────────────────
+    // water one cell displaces: the weight book's, unless the cell's own data knows better (a micro grid
+    // holding two small pieces does not displace what a full container block would)
+    private static float cellBuoyancy(KontraEntry data, BlockPos local, BlockState state) {
+        var props = KhysWeightBook.get(state);
+        var localData = data.localData.get(local);
+        if (localData == null) return props.buoyancyVolume();
+        var physics = com.koper.koper_lib.api.local.KoperLocalData.physics(state, localData, props.mass());
+        return physics == null || Float.isNaN(physics.buoyancyVolume()) ? props.buoyancyVolume()
+            : Math.max(0f, physics.buoyancyVolume());
+    }
+
+    // ── assemblies: a whole machine as one thing ────────────────────────────────────
+    // a vehicle is a graph of bodies held by joints. capture/freeze/spawn/transfer move the whole
+    // graph at once (lift pickup, dimension change, saves) so no joint is ever rebuilt against half of it
     // A vehicle is not one body — it is a graph of bodies held by joints. Anything that rebuilds it
     // from world blocks quantises every part onto integer cells and the wheels come back in the wrong
     // place. Capture and respawn it with the EXACT poses instead: nothing is rounded, nothing is lost.
@@ -1234,7 +1368,19 @@ public class KoperPhys {
                             float motorVelocity, float motorForce,
                             float motorTarget, float motorStiffness,
                             float motorDamping, float motorMaxForce,
-                            boolean forceBasedPositionMotor, float bladeHand) {
+                            boolean forceBasedPositionMotor, float bladeHand, float[] turn) {
+        // turn: body b's frame against body a's (see setJointTurn), null = alike
+        public JointSnap(int a, int b, float[] anchorA, float[] anchorB, float[] axis,
+                         boolean prismatic, float limitMin, float limitMax,
+                         float motorVelocity, float motorForce,
+                         float motorTarget, float motorStiffness,
+                         float motorDamping, float motorMaxForce,
+                         boolean forceBasedPositionMotor, float bladeHand) {
+            this(a, b, anchorA, anchorB, axis, prismatic, limitMin, limitMax,
+                motorVelocity, motorForce, motorTarget, motorStiffness,
+                motorDamping, motorMaxForce, forceBasedPositionMotor, bladeHand, null);
+        }
+
         public JointSnap(int a, int b, float[] anchorA, float[] anchorB, float[] axis,
                          boolean prismatic, float limitMin, float limitMax,
                          float motorVelocity, float motorForce,
@@ -1286,7 +1432,7 @@ public class KoperPhys {
         for (var entry : KONTRAS.entrySet()) if (key.equals(entry.getValue().levelKey())) parent.put(entry.getKey(), entry.getKey());
         if (parent.isEmpty()) return List.of();
         Set<Long> anchored = new HashSet<>();
-        for (JointSpec spec : JOINT_SPECS.values()) {
+        for (JointSpec spec : JOINTS.specs().values()) {
             boolean a = parent.containsKey(spec.a()), b = parent.containsKey(spec.b());
             if (spec.b() == 0L) { if (a) anchored.add(spec.a()); continue; }
             if (a && b) {
@@ -1316,16 +1462,20 @@ public class KoperPhys {
         List<Long> out = new ArrayList<>();
         if (!KONTRAS.containsKey(rootId)) return out;
         out.add(rootId);
+        // per-body joint index + a set: this walked every joint for every body and checked a list
+        Set<Long> seen = new HashSet<>();
+        seen.add(rootId);
         java.util.ArrayDeque<Long> queue = new java.util.ArrayDeque<>();
         queue.add(rootId);
         while (!queue.isEmpty()) {
             long current = queue.removeFirst();
-            for (var joint : jointSpecs().entrySet()) {
-                if (joint.getKey() == ignoredJointId) continue;
-                JointSpec spec = joint.getValue();
+            for (var joint : JOINTS.touching(current)) {
+                if (joint.id() == ignoredJointId) continue;
+                JointSpec spec = joint.spec();
                 if (spec.b() == 0L) continue;           // world anchors are not part of the machine
                 long other = spec.a() == current ? spec.b() : spec.b() == current ? spec.a() : -1L;
-                if (other <= 0 || out.contains(other) || !KONTRAS.containsKey(other)) continue;
+                if (other <= 0 || seen.contains(other) || !KONTRAS.containsKey(other)) continue;
+                seen.add(other);
                 out.add(other);
                 queue.add(other);
             }
@@ -1333,15 +1483,28 @@ public class KoperPhys {
         return out;
     }
 
+    /**
+     * Folds attachments that hold blocks outside the body's grid (Create contraptions on a bearing,
+     * piston, pulley...) back into it. Call before capturing a body you are about to destroy, or
+     * those blocks are left behind as floating, unbreakable leftovers.
+     */
+    public static void settleAttachments(MinecraftServer server, long kontraId) {
+        if (server != null && KONTRAS.containsKey(kontraId)) KoperPhysicsEvents.fireSettle(server, kontraId);
+    }
+
     public static AssemblySnap captureAssembly(long rootId) {
         return captureAssembly(rootId, -1L);
     }
 
     public static AssemblySnap captureAssembly(long rootId, long ignoredJointId) {
-        List<Long> bodies = assemblyOf(rootId, ignoredJointId);
+        return captureAssembly(assemblyOf(rootId, ignoredJointId), ignoredJointId);
+    }
+
+    /** Capture a group with addon-managed connections in the caller's body order. */
+    public static AssemblySnap captureAssembly(List<Long> bodies, long ignoredJointId) {
         if (bodies.isEmpty()) return null;
-        float[] rootPos = CACHED_POS.get(bodies.get(0));
-        float[] rootRot = CACHED_ROT.get(bodies.get(0));
+        float[] rootPos = BODIES.pos.get(bodies.get(0));
+        float[] rootRot = BODIES.rot.get(bodies.get(0));
         if (rootPos == null || rootRot == null) return null;
         org.joml.Quaternionf rootInverse =
             new org.joml.Quaternionf(rootRot[0], rootRot[1], rootRot[2], rootRot[3]).normalize().conjugate();
@@ -1349,8 +1512,8 @@ public class KoperPhys {
         List<BodySnap> snaps = new ArrayList<>();
         for (long body : bodies) {
             KontraEntry entry = KONTRAS.get(body);
-            float[] pos = CACHED_POS.get(body);
-            float[] rot = CACHED_ROT.get(body);
+            float[] pos = BODIES.pos.get(body);
+            float[] rot = BODIES.rot.get(body);
             if (entry == null || pos == null || rot == null) return null;
             var render = entry.renderArrays();
             ServerLevel bodyLevel = levelFor(entry);
@@ -1374,7 +1537,8 @@ public class KoperPhys {
             int a = bodies.indexOf(spec.a());
             int b = bodies.indexOf(spec.b());
             if (a < 0 || b < 0) continue;
-            PositionMotor position = JOINT_POSITION_MOTORS.get(savedJoint.getKey());
+            var savedRecord = JOINTS.get(savedJoint.getKey());
+            KhysJoints.PositionMotor position = savedRecord != null ? savedRecord.position() : null;
             joints.add(new JointSnap(a, b, spec.anchorA().clone(), spec.anchorB().clone(),
                 spec.axis().clone(), spec.prismatic(), spec.limitMin(), spec.limitMax(),
                 spec.motorVel(), spec.motorForce(),
@@ -1383,7 +1547,7 @@ public class KoperPhys {
                 position != null ? position.damping() : 0f,
                 position != null ? position.maxForce() : 0f,
                 position != null && position.forceBased(),
-                jointBladeHand(savedJoint.getKey())));
+                jointBladeHand(savedJoint.getKey()), jointTurn(savedJoint.getKey())));
         }
         return new AssemblySnap(List.copyOf(snaps), List.copyOf(joints), rootRot.clone());
     }
@@ -1441,8 +1605,16 @@ public class KoperPhys {
                     continue;
                 }
 
+                // a turned joint (setJointTurn, v_b = turn * v_a) holds its child turned, not like the parent.
+                // laying it out like the parent put a welded machine's part back mirrored, and the joint
+                // tore when the lift set it down (owner 2026-12-04)
                 org.joml.Quaternionf childRotation =
                     new org.joml.Quaternionf(rotations[parent]);
+                if (!identityTurn(joint.turn())) {
+                    org.joml.Quaternionf turn = new org.joml.Quaternionf(
+                        joint.turn()[0], joint.turn()[1], joint.turn()[2], joint.turn()[3]).normalize();
+                    childRotation.mul(child == joint.b() ? turn.conjugate() : turn).normalize();
+                }
                 org.joml.Vector3f jointCenter = rotations[parent].transform(
                     new org.joml.Vector3f(parentAnchor[0], parentAnchor[1], parentAnchor[2]))
                     .add(positions[parent]);
@@ -1533,8 +1705,13 @@ public class KoperPhys {
                     joint.motorDamping(), joint.motorMaxForce(), joint.forceBasedPositionMotor());
             // the hand is part of the prop, not of whoever drives it. a parked or lifted mirrored rotor
             // must not run its first steps with normal blades
-            if (id > 0 && joint.bladeHand() == -1f && !joint.prismatic())
-                setJointBladeHandedness(id, -1f);
+            if (id > 0 && joint.bladeHand() != 1f && !joint.prismatic())
+                setJointBladeCode(id, joint.bladeHand());
+            // bodies come back turned as one group, the turn between two of them stays what it was
+            if (id > 0 && !setJointTurn(id, joint.turn())) {
+                for (long bodyId : ids) destroyKontraktion(level.getServer(), bodyId);
+                return null;
+            }
         }
         return ids;
     }
@@ -1644,36 +1821,38 @@ public class KoperPhys {
 
         KONTRAS.put(id, data);
         indexLogicalEntry(id, data);
-        CACHED_POS.put(id, new float[]{cx, cy, cz});
-        CACHED_ROT.put(id, rot.clone());
-        if (blockEntityTags != null) {
-            for (int i = 0; i < states.size() && i < blockEntityTags.length; i++) {
-                net.minecraft.nbt.CompoundTag tag = blockEntityTags[i];
-                if (tag == null) continue;
-                BlockPos local = new BlockPos(
-                    locals == null ? Math.round(offsets[i * 3]) : locals[i * 3],
-                    locals == null ? Math.round(offsets[i * 3 + 1]) : locals[i * 3 + 1],
-                    locals == null ? Math.round(offsets[i * 3 + 2]) : locals[i * 3 + 2]);
-                try {
-                    net.minecraft.nbt.CompoundTag movedTag = tag.copy();
-                    net.minecraft.nbt.CompoundTag localPayload =
-                        com.koper.koper_lib.api.local.KoperLocalData.unpack(movedTag);
-                    if (localPayload != null) data.localData.put(local, localPayload);
-                    // A carrier may contain only koper_local_data. It is not a block-entity snapshot
-                    // and has no id; feeding it to loadStatic prints "invalid type: null" once per
-                    // ordinary car block and can abort callers that restore a whole assembly.
-                    if (!states.get(i).hasBlockEntity() || !movedTag.contains("id")) continue;
+        WORLDS.bodyAdded(data.levelKey(), id);
+        BODIES.pos.put(id, new float[]{cx, cy, cz});
+        BODIES.rot.put(id, rot.clone());
+        KontraGrid grid = data.grid(id);
+        for (int i = 0; i < states.size(); i++) {
+            BlockState state = states.get(i);
+            var tag = blockEntityTags != null && i < blockEntityTags.length ? blockEntityTags[i] : null;
+            if (tag == null && !state.hasBlockEntity()) continue;
+            BlockPos local = new BlockPos(
+                locals == null ? Math.round(offsets[i * 3]) : locals[i * 3],
+                locals == null ? Math.round(offsets[i * 3 + 1]) : locals[i * 3 + 1],
+                locals == null ? Math.round(offsets[i * 3 + 2]) : locals[i * 3 + 2]);
+            try {
+                var localPayload = com.koper.koper_lib.api.local.KoperLocalData.unpack(tag);
+                if (localPayload != null) data.localData.put(local, localPayload);
+                if (!(state.getBlock() instanceof net.minecraft.world.level.block.EntityBlock factory)) continue;
+                BlockEntity moved;
+                BlockPos gridPos = grid.toGrid(local);
+                if (tag != null && tag.contains("id")) {
+                    var movedTag = tag.copy();
                     stripKineticNbt(movedTag);
-                    BlockEntity moved = BlockEntity.loadStatic(
-                        data.grid(id).toGrid(local), states.get(i), movedTag, level.registryAccess());
-                    if (moved != null) {
-                        moved.setLevel(level);
-                        data.blockEntities.put(local, moved);
-                    }
-                } catch (Throwable ex) {
-                    com.koper.koper_lib.coremod.KoperCore.LOGGER.warn("[KoperPhys] couldn't restore BE snapshot at {}: {}",
-                        local, ex.getMessage());
+                    moved = BlockEntity.loadStatic(gridPos, state, movedTag, level.registryAccess());
+                } else {
+                    moved = factory.newBlockEntity(gridPos, state);
                 }
+                if (moved != null) {
+                    moved.setLevel(level);
+                    data.blockEntities.put(local, moved);
+                }
+            } catch (Throwable ex) {
+                com.koper.koper_lib.coremod.KoperCore.LOGGER.warn("[KoperPhys] couldn't restore BE snapshot at {}: {}",
+                    local, ex.getMessage());
             }
         }
         bootstrapGrid(level, id, data);
@@ -1683,12 +1862,14 @@ public class KoperPhys {
         return id;
     }
 
-    // ── joints — bearing = revolute + motor, piston = prismatic + motor ──────
+    // ── joints: bearing = revolute + motor, piston = prismatic + motor ──────────────
+    // the public joint API. state lives in KhysJoints, one record per joint, so removing a joint
+    // can never leave part of it behind. impulses at a point live here too
     // ids come back instantly, the joint itself materialises next physics step. anchors are
     // LOCAL block-offset coords of each kontra (same space as KontraEntry.blockOffsets values)
 
-    private static final Map<Long, Long> JOINT_WORLDS = new ConcurrentHashMap<>(); // jointId → world handle
-    private static final Map<Long, long[]> JOINT_ENDS = new ConcurrentHashMap<>(); // jointId → [kontraA, kontraB]
+    // every live joint, one record each: world, ends, spec, servo, blade hand, stretch flag
+    private static final KhysJoints JOINTS = new KhysJoints();
 
     // full creation params + last motor command — this is what survives a restart (kontras.bin v6)
     public record JointSpec(long a, long b, float[] anchorA, float[] anchorB, float[] axis,
@@ -1698,24 +1879,19 @@ public class KoperPhys {
             return Float.isFinite(limitMin) && Float.isFinite(limitMax);
         }
     }
-    private static final Map<Long, JointSpec> JOINT_SPECS = new ConcurrentHashMap<>();
-    // last blade hand the engine accepted per revolute joint. absent = +1
-    private static final Map<Long, Float> JOINT_BLADE_HANDS = new ConcurrentHashMap<>();
     // A joint whose two anchors have drifted this far apart is not holding anything any more. Normal
     // solver error on a settled bearing is under 0.005 blocks, so this only trips on real breakage.
     private static final float JOINT_STRETCH_WARN = 0.25f;
-    private static final java.util.Set<Long> JOINT_STRETCHED = ConcurrentHashMap.newKeySet();
-    private record PositionMotor(float target, float stiffness, float damping, float maxForce,
-                                 boolean forceBased) {}
-    private static final Map<Long, PositionMotor> JOINT_POSITION_MOTORS = new ConcurrentHashMap<>();
 
-    public static Map<Long, JointSpec> jointSpecs() { return Collections.unmodifiableMap(JOINT_SPECS); }
+    public static Map<Long, JointSpec> jointSpecs() { return JOINTS.specs(); }
+    /** Joints with this body on either end: indexed, so it costs what the body has, not every joint in the world. */
+    public static List<com.koper.koper_lib.physics.joint.KhysJoints.Joint> jointsTouching(long body) { return JOINTS.touching(body); }
 
     public static float jointAnchorError(long jointId) {
-        JointSpec spec = JOINT_SPECS.get(jointId);
+        JointSpec spec = JOINTS.spec(jointId);
         if (spec == null) return Float.NaN;
-        float[] posA = CACHED_POS.get(spec.a());
-        float[] rotA = CACHED_ROT.get(spec.a());
+        float[] posA = BODIES.pos.get(spec.a());
+        float[] rotA = BODIES.rot.get(spec.a());
         if (posA == null || rotA == null) return Float.NaN;
         float[] a = localToWorld(
             spec.anchorA()[0], spec.anchorA()[1], spec.anchorA()[2], posA, rotA);
@@ -1723,16 +1899,39 @@ public class KoperPhys {
         if (spec.b() == 0L) {
             b = spec.anchorB();
         } else {
-            float[] posB = CACHED_POS.get(spec.b());
-            float[] rotB = CACHED_ROT.get(spec.b());
+            float[] posB = BODIES.pos.get(spec.b());
+            float[] rotB = BODIES.rot.get(spec.b());
             if (posB == null || rotB == null) return Float.NaN;
             b = localToWorld(
                 spec.anchorB()[0], spec.anchorB()[1], spec.anchorB()[2], posB, rotB);
         }
-        float dx = a[0] - b[0];
-        float dy = a[1] - b[1];
-        float dz = a[2] - b[2];
+        float dx = b[0] - a[0];
+        float dy = b[1] - a[1];
+        float dz = b[2] - a[2];
+        if (spec.prismatic()) {
+            // a slider's anchors part along its axis by design. wrong is only what goes aside, or past an end
+            float[] axis = spec.axis();
+            org.joml.Vector3f along = new org.joml.Quaternionf(rotA[0], rotA[1], rotA[2], rotA[3])
+                .transform(new org.joml.Vector3f(axis[0], axis[1], axis[2]));
+            if (along.lengthSquared() > 1.0e-6f) {
+                along.normalize();
+                float slide = dx * along.x + dy * along.y + dz * along.z;
+                float past = 0f;
+                if (Float.isFinite(spec.limitMin()) && Float.isFinite(spec.limitMax())) {
+                    // limits count from a to b or the other way round, depending on who made the joint
+                    past = Math.min(pastEnds(slide, spec.limitMin(), spec.limitMax()), pastEnds(-slide, spec.limitMin(), spec.limitMax()));
+                }
+                dx -= slide * along.x;
+                dy -= slide * along.y;
+                dz -= slide * along.z;
+                return (float)Math.sqrt(dx * dx + dy * dy + dz * dz + past * past);
+            }
+        }
         return (float)Math.sqrt(dx * dx + dy * dy + dz * dz);
+    }
+
+    private static float pastEnds(float slide, float min, float max) {
+        return slide < min ? min - slide : slide > max ? slide - max : 0f;
     }
 
     public static long createRevoluteJoint(long kontraA, long kontraB,
@@ -1768,6 +1967,40 @@ public class KoperPhys {
             axisX, axisY, axisZ, true);
     }
 
+    // body b's frame against body a's at a joint, v_b = turn * v_a, for joints made between bodies that do
+    // not stand the same way round (a welder turned a machine onto a body turned otherwise). a joint is
+    // born with both frames alike; without the turn the solver tore such a joint across its axis on the
+    // first step (owner 2026-12-04, a wishbone went 4000 blocks a tick). no entry = frames alike
+    private static final Map<Long, float[]> JOINT_TURNS = new java.util.concurrent.ConcurrentHashMap<>();
+
+    public static float[] jointTurn(long jointId) {
+        float[] turn = JOINT_TURNS.get(jointId);
+        return turn == null ? null : turn.clone();
+    }
+
+    static boolean identityTurn(float[] turn) {
+        return turn == null || Math.abs(turn[3]) > 0.99999f;
+    }
+
+    // false: the backend cannot turn a joint, and the joint must not be left like that (it would tear)
+    public static boolean setJointTurn(long jointId, float[] turn) {
+        var joint = JOINTS.get(jointId);
+        if (joint == null) return false;
+        if (identityTurn(turn)) {
+            if (JOINT_TURNS.remove(jointId) != null)
+                KoperPhysBridge.jointSetTurn(joint.world(), jointId, 0f, 0f, 0f, 1f);
+            return true;
+        }
+        org.joml.Quaternionf q = new org.joml.Quaternionf(turn[0], turn[1], turn[2], turn[3]).normalize();
+        if (!KoperPhysBridge.jointSetTurn(joint.world(), jointId, q.x, q.y, q.z, q.w)) {
+            com.koper.koper_lib.coremod.KoperCore.LOGGER.error(
+                "[KoperPhys] joint {} needs a turned frame and this physics backend cannot make one: turned joints do not work", jointId);
+            return false;
+        }
+        JOINT_TURNS.put(jointId, new float[]{q.x, q.y, q.z, q.w});
+        return true;
+    }
+
     private static long makeJoint(long kontraA, long kontraB,
                                   float ax, float ay, float az, float bx, float by, float bz,
                                   float axisX, float axisY, float axisZ, boolean prismatic) {
@@ -1782,32 +2015,54 @@ public class KoperPhys {
             ? KoperPhysBridge.createPrismaticJoint(a.worldHandle(), kontraA, kontraB, ax, ay, az, bx, by, bz, axisX, axisY, axisZ)
             : KoperPhysBridge.createRevoluteJoint(a.worldHandle(), kontraA, kontraB, ax, ay, az, bx, by, bz, axisX, axisY, axisZ);
         if (jid > 0) {
-            JOINT_WORLDS.put(jid, a.worldHandle());
-            JOINT_ENDS.put(jid, new long[]{kontraA, kontraB});
-            JOINT_SPECS.put(jid, new JointSpec(kontraA, kontraB,
+            JOINTS.add(jid, a.worldHandle(), new JointSpec(kontraA, kontraB,
                 new float[]{ax, ay, az}, new float[]{bx, by, bz}, new float[]{axisX, axisY, axisZ},
                 prismatic, 0f, 0f, Float.NaN, Float.NaN));
         }
         return jid;
     }
 
-    /** Selects normal (+1) or mirrored (-1) blade pitch without changing motor direction. */
+    /** Selects normal (+1) or mirrored (-1) blade pitch without changing motor direction. Keeps the blades' medium. */
     public static boolean setJointBladeHandedness(long jointId, float hand) {
         if (hand != 1f && hand != -1f) return false;
-        Long world = JOINT_WORLDS.get(jointId);
-        JointSpec joint = JOINT_SPECS.get(jointId);
-        if (world == null || joint == null || joint.prismatic()) return false;
-        // same hand again is a no-op. sending it every drive tick queued a command and woke the joint
-        Float current = JOINT_BLADE_HANDS.get(jointId);
-        if (current != null && current == hand) return true;
-        if (!KoperPhysBridge.jointSetBladeHandedness(world, jointId, hand)) return false;
-        JOINT_BLADE_HANDS.put(jointId, hand);
+        return setJointBladeCode(jointId, hand * (jointBladesInWater(jointId) ? 2f : 1f));
+    }
+
+    /**
+     * Air blades (false, the default) pull out of the water and fade as they go under; water blades
+     * (true) pull only under water, a boat screw. Keeps the hand.
+     */
+    public static boolean setJointBladeMedium(long jointId, boolean water) {
+        return setJointBladeCode(jointId, jointBladeHand(jointId) * (water ? 2f : 1f));
+    }
+
+    /**
+     * The native blade code: the sign is the hand, 1 air blades, 2 water blades. This is what a joint
+     * saves and restores; mods use the two setters above.
+     */
+    public static boolean setJointBladeCode(long jointId, float code) {
+        if (code != 1f && code != -1f && code != 2f && code != -2f) return false;
+        var joint = JOINTS.get(jointId);
+        if (joint == null || joint.spec().prismatic()) return false;
+        // same code again is a no-op. sending it every drive tick queued a command and woke the joint
+        Float current = joint.bladeHand();
+        if (current != null && current == code) return true;
+        if (current == null && code == 1f) return true;
+        if (!KoperPhysBridge.jointSetBladeHandedness(joint.world(), jointId, code)) return false;
+        JOINTS.update(jointId, j -> j.withBladeHand(code));
         return true;
     }
 
     /** +1 normal, -1 mirrored. A joint nobody set reads +1, the native default. */
     public static float jointBladeHand(long jointId) {
-        return JOINT_BLADE_HANDS.getOrDefault(jointId, 1f);
+        var joint = JOINTS.get(jointId);
+        return joint == null || joint.bladeHand() == null ? 1f : Math.signum(joint.bladeHand());
+    }
+
+    /** Whether the joint's blades are water blades. */
+    public static boolean jointBladesInWater(long jointId) {
+        var joint = JOINTS.get(jointId);
+        return joint != null && joint.bladeHand() != null && Math.abs(joint.bladeHand()) > 1.5f;
     }
 
     // revolute: rad/s + max torque. prismatic: blocks/s + max force. vel 0 + big torque = handbrake
@@ -1817,18 +2072,17 @@ public class KoperPhys {
                 jointId, targetVel, maxForce);
             return false;
         }
-        Long wh = JOINT_WORLDS.get(jointId);
-        if (wh == null) return false;
-        JointSpec current = JOINT_SPECS.get(jointId);
-        if (!JOINT_POSITION_MOTORS.containsKey(jointId) && current != null
+        var joint = JOINTS.get(jointId);
+        if (joint == null) return false;
+        JointSpec current = joint.spec();
+        if (joint.position() == null
                 && Float.floatToIntBits(current.motorVel()) == Float.floatToIntBits(targetVel)
                 && Float.floatToIntBits(current.motorForce()) == Float.floatToIntBits(maxForce))
             return true;
-        KoperPhysBridge.jointSetMotor(wh, jointId, targetVel, maxForce);
-        JOINT_POSITION_MOTORS.remove(jointId);
-        JOINT_SPECS.computeIfPresent(jointId, (k, s) -> new JointSpec(
+        KoperPhysBridge.jointSetMotor(joint.world(), jointId, targetVel, maxForce);
+        JOINTS.update(jointId, j -> { JointSpec s = j.spec(); return j.withPosition(null).withSpec(new JointSpec(
             s.a(), s.b(), s.anchorA(), s.anchorB(), s.axis(), s.prismatic(), targetVel, maxForce,
-            s.limitMin(), s.limitMax()));
+            s.limitMin(), s.limitMax())); });
         return true;
     }
 
@@ -1854,18 +2108,18 @@ public class KoperPhys {
                 jointId, target, stiffness, damping, maxForce);
             return false;
         }
-        Long wh = JOINT_WORLDS.get(jointId);
-        if (wh == null) return false;
-        PositionMotor current = JOINT_POSITION_MOTORS.get(jointId);
-        PositionMotor wanted = new PositionMotor(target, stiffness, damping, maxForce, forceBased);
-        if (wanted.equals(current)) return true;
+        var joint = JOINTS.get(jointId);
+        if (joint == null) return false;
+        long wh = joint.world();
+        var wanted = new KhysJoints.PositionMotor(target, stiffness, damping, maxForce, forceBased);
+        if (wanted.equals(joint.position())) return true;
         if (forceBased)
             KoperPhysBridge.jointSetMotorPositionForceBased(
                 wh, jointId, target, stiffness, damping, maxForce);
         else
             KoperPhysBridge.jointSetMotorPosition(
                 wh, jointId, target, stiffness, damping, maxForce);
-        JOINT_POSITION_MOTORS.put(jointId, wanted);
+        JOINTS.update(jointId, j -> j.withPosition(wanted));
         return true;
     }
 
@@ -1876,56 +2130,402 @@ public class KoperPhys {
                 jointId, min, max);
             return false;
         }
-        Long wh = JOINT_WORLDS.get(jointId);
-        if (wh == null) return false;
-        JointSpec current = JOINT_SPECS.get(jointId);
-        if (current != null
-                && Float.floatToIntBits(current.limitMin()) == Float.floatToIntBits(min)
+        var joint = JOINTS.get(jointId);
+        if (joint == null) return false;
+        JointSpec current = joint.spec();
+        if (Float.floatToIntBits(current.limitMin()) == Float.floatToIntBits(min)
                 && Float.floatToIntBits(current.limitMax()) == Float.floatToIntBits(max))
             return true;
-        KoperPhysBridge.jointSetLimits(wh, jointId, min, max);
-        JOINT_SPECS.computeIfPresent(jointId, (k, s) -> new JointSpec(
+        KoperPhysBridge.jointSetLimits(joint.world(), jointId, min, max);
+        JOINTS.update(jointId, j -> { JointSpec s = j.spec(); return j.withSpec(new JointSpec(
             s.a(), s.b(), s.anchorA(), s.anchorB(), s.axis(), s.prismatic(),
-            s.motorVel(), s.motorForce(), min, max));
+            s.motorVel(), s.motorForce(), min, max)); });
         return true;
     }
 
     public static boolean clearJointLimits(long jointId) {
-        Long wh = JOINT_WORLDS.get(jointId);
-        if (wh == null) return false;
-        KoperPhysBridge.jointClearLimits(wh, jointId);
-        JOINT_SPECS.computeIfPresent(jointId, (k, s) -> new JointSpec(
+        var joint = JOINTS.get(jointId);
+        if (joint == null) return false;
+        KoperPhysBridge.jointClearLimits(joint.world(), jointId);
+        JOINTS.update(jointId, j -> { JointSpec s = j.spec(); return j.withSpec(new JointSpec(
             s.a(), s.b(), s.anchorA(), s.anchorB(), s.axis(), s.prismatic(),
-            s.motorVel(), s.motorForce(), Float.NaN, Float.NaN));
+            s.motorVel(), s.motorForce(), Float.NaN, Float.NaN)); });
         return true;
     }
 
+    // ── merge: pour one whole kontra into another (a weld) ─────────────────────────────────────
+    // the reverse of a split. every block of the absorbed body moves into the kept one with its block
+    // entity and local data, every joint of the absorbed body is made again on the kept one, ON_MERGE
+    // tells addons what moved where, then the empty absorbed body goes. the absorbed body is snapped onto
+    // the kept body's grid: absorbedPivot lands on keptTarget and the rest follows the nearest quarter turn
+    // between the two (a rotor stopped 20 degrees off is turned those 20 degrees). a block landing on a cell
+    // the kept body holds goes through ON_MERGE_FOLD: two half filled cells may become one
+
+    // what a merge moved: absorbed-local -> kept-local, old joint id -> its replacement
+    // a block lands where it physically stands only when every block is at most this far off the kept grid
+    public static final float EXACT_LANDING = 0.15f;
+
+    public record MergeResult(Map<BlockPos, BlockPos> blocks, Map<Long, Long> joints) {}
+
+    // null = refused, the reason is logged as an ERROR and nothing changed
+    public static MergeResult mergeKontraktion(MinecraftServer server, long keptId, long absorbedId,
+                                               BlockPos absorbedPivot, BlockPos keptTarget) {
+        return mergeKontraktion(server, keptId, absorbedId, absorbedPivot, keptTarget, false);
+    }
+
+    // keepRealPlace: every block stays where it physically is, however far off the kept grid
+    public static MergeResult mergeKontraktion(MinecraftServer server, long keptId, long absorbedId,
+                                               BlockPos absorbedPivot, BlockPos keptTarget, boolean keepRealPlace) {
+        return mergeKontraktion(server, keptId, absorbedId, absorbedPivot, keptTarget, keepRealPlace, null);
+    }
+
+    // extraTurn: quarter turns in the kept frame on top of the snapped one (a welder turning the piece
+    // it sticks on with R). null = none
+    public static MergeResult mergeKontraktion(MinecraftServer server, long keptId, long absorbedId,
+                                               BlockPos absorbedPivot, BlockPos keptTarget, boolean keepRealPlace,
+                                               int[][] extraTurn) {
+        KontraEntry kept = KONTRAS.get(keptId), absorbed = KONTRAS.get(absorbedId);
+        if (kept == null || absorbed == null || keptId == absorbedId) return refuseMerge(keptId, absorbedId, "no such pair of bodies");
+        if (kept.worldHandle() != absorbed.worldHandle()) return refuseMerge(keptId, absorbedId, "different physics worlds");
+        ServerLevel level = findLevel(server, kept.levelKey());
+        float[] keptPos = BODIES.pos.get(keptId), keptRot = BODIES.rot.get(keptId);
+        float[] absorbedRot = BODIES.rot.get(absorbedId);
+        float[] pivotOffset = absorbed.blockOffsets.get(absorbedPivot);
+        if (level == null || keptPos == null || keptRot == null || absorbedRot == null || pivotOffset == null)
+            return refuseMerge(keptId, absorbedId, "a body has no pose yet or the pivot is not one of its blocks");
+        int[][] turn = snappedRelativeTurn(keptRot, absorbedRot);
+        if (turn == null) return refuseMerge(keptId, absorbedId, "could not find a quarter turn between the bodies");
+        if (extraTurn != null) turn = multiplyTurns(extraTurn, turn);
+        for (var spec : jointSpecs().values())
+            if ((spec.a() == keptId && spec.b() == absorbedId) || (spec.a() == absorbedId && spec.b() == keptId))
+                return refuseMerge(keptId, absorbedId, "they are the two halves of one joint");
+
+        KontraGrid keptGrid = kept.grid(keptId);
+        float[] targetOffset = keptGrid.offsetFor(keptTarget);
+        Map<BlockPos, BlockPos> remap = new LinkedHashMap<>();
+        List<BlockPos> taken = new ArrayList<>();
+        for (BlockPos local : absorbed.blocks.keySet()) {
+            int[] d = turnVector(turn, local.getX() - absorbedPivot.getX(), local.getY() - absorbedPivot.getY(),
+                local.getZ() - absorbedPivot.getZ());
+            BlockPos into = keptTarget.offset(d[0], d[1], d[2]);
+            if (kept.blocks.containsKey(into)) taken.add(local.immutable());
+            remap.put(local.immutable(), into);
+        }
+        float[] absorbedPos = BODIES.pos.get(absorbedId);
+        if (absorbedPos == null) return refuseMerge(keptId, absorbedId, "the absorbed body has no pose yet");
+
+        // where each block lands. snapped onto the kept grid unless every block is within EXACT_LANDING of
+        // where it physically is: two heads on facing bearings sit a plate apart off the grid (2 px), and
+        // snapping jumped one of them those pixels away from its own bearing. then they keep their real
+        // place. a quarter block let two springs sagged to different heights land off the grid too, and
+        // everything built on them later sat that far off (owner 2026-11-18)
+        Map<BlockPos, float[]> landing = new LinkedHashMap<>();
+        boolean exact = true;
+        for (var move : remap.entrySet()) {
+            BlockPos into = move.getValue();
+            float[] grid = {targetOffset[0] + into.getX() - keptTarget.getX(), targetOffset[1] + into.getY() - keptTarget.getY(),
+                targetOffset[2] + into.getZ() - keptTarget.getZ()};
+            float[] own = absorbed.blockOffsets.get(move.getKey());
+            float[] real = grid;
+            if (own != null) {
+                float[] world = localToWorld(own[0], own[1], own[2], absorbedPos, absorbedRot);
+                real = worldToLocalPoint(world[0], world[1], world[2], keptPos, keptRot);
+            }
+            if (!keepRealPlace && (Math.abs(real[0] - grid[0]) > EXACT_LANDING || Math.abs(real[1] - grid[1]) > EXACT_LANDING
+                    || Math.abs(real[2] - grid[2]) > EXACT_LANDING))
+                exact = false;
+            landing.put(move.getKey(), exact ? real : grid);
+            if (!exact) break;
+        }
+        if (!exact) for (var move : remap.entrySet()) {
+            BlockPos into = move.getValue();
+            landing.put(move.getKey(), new float[]{targetOffset[0] + into.getX() - keptTarget.getX(),
+                targetOffset[1] + into.getY() - keptTarget.getY(), targetOffset[2] + into.getZ() - keptTarget.getZ()});
+        }
+
+        // a cell both bodies hold: only a cell an addon can fold the other one into (two half filled cells
+        // meeting between two plates). anything else really would sit inside the other body
+        Map<BlockPos, net.minecraft.nbt.CompoundTag> folded = new LinkedHashMap<>();
+        for (BlockPos local : taken) {
+            BlockPos into = remap.get(local);
+            float[] here = kept.blockOffsets.get(into), there = landing.get(local);
+            net.minecraft.nbt.CompoundTag data = null;
+            // a cell with a block entity is offered too: a hook that folds it away takes over its contents
+            // (the welder gives a block put on a bearing head back as an item)
+            if (here != null && there != null)
+                data = KoperPhysicsEvents.fireMergeFold(kept, into, absorbed, local, turn,
+                    new float[]{there[0] - here[0], there[1] - here[1], there[2] - here[2]});
+            if (data == null)
+                return refuseMerge(keptId, absorbedId, "block " + local.toShortString() + " would land on "
+                    + into.toShortString() + ", which is taken, and nothing could fold the two cells into one");
+            folded.put(local, data);
+        }
+
+        // joints first, in the kept body's frame: adding blocks does not move that frame
+        record Remade(KoperPhys.JointSpec spec, long oldId, boolean absorbedIsA) {}
+        List<Remade> remake = new ArrayList<>();
+        for (var entry : jointSpecs().entrySet())
+            if (entry.getValue().a() == absorbedId || entry.getValue().b() == absorbedId)
+                remake.add(new Remade(entry.getValue(), entry.getKey(), entry.getValue().a() == absorbedId));
+        Map<Long, Long> jointRemap = new LinkedHashMap<>();
+        for (Remade r : remake) {
+            // anchors and axes go over where they physically are, NOT snapped with the blocks. two heads on
+            // facing bearings sit a plate apart off the grid; a snapped anchor puts that bearing's hinge a
+            // few pixels from where the other bearing holds the same body, and the two joints fight forever
+            float[] old = r.absorbedIsA() ? r.spec().anchorA() : r.spec().anchorB();
+            float[] world = localToWorld(old[0], old[1], old[2], absorbedPos, absorbedRot);
+            float[] anchor = worldToLocalPoint(world[0], world[1], world[2], keptPos, keptRot);
+            // the axis is written in end a's frame: it only changes frame when the absorbed body was end a
+            float[] axis = r.spec().axis().clone();
+            if (r.absorbedIsA()) {
+                float[] worldAxis = localToWorld(axis[0], axis[1], axis[2], new float[]{0, 0, 0}, absorbedRot);
+                axis = worldVectorToLocal(worldAxis[0], worldAxis[1], worldAxis[2], keptRot);
+            }
+            long made;
+            if (r.absorbedIsA()) {
+                float[] other = r.spec().anchorB();
+                made = makeJoint(keptId, r.spec().b(), anchor[0], anchor[1], anchor[2], other[0], other[1], other[2],
+                    axis[0], axis[1], axis[2], r.spec().prismatic());
+            } else {
+                float[] other = r.spec().anchorA();
+                made = makeJoint(r.spec().a(), keptId, other[0], other[1], other[2], anchor[0], anchor[1], anchor[2],
+                    axis[0], axis[1], axis[2], r.spec().prismatic());
+            }
+            if (made <= 0) {
+                for (long undo : jointRemap.values()) destroyJoint(undo);
+                return refuseMerge(keptId, absorbedId, "joint " + r.oldId() + " could not be made again on the kept body");
+            }
+            if (r.spec().limited()) setJointLimits(made, r.spec().limitMin(), r.spec().limitMax());
+            if (r.spec().motorForce() > 0f) setJointMotor(made, r.spec().motorVel(), r.spec().motorForce());
+            // kept-local = turn * absorbed-local. the far end did not turn, so the joint is born turned by
+            // whatever the absorbed body was turned against the kept one
+            org.joml.Quaternionf turnQ = turnQuaternion(turn);
+            float[] oldTurn = jointTurn(r.oldId());
+            org.joml.Quaternionf rel = oldTurn == null ? new org.joml.Quaternionf()
+                : new org.joml.Quaternionf(oldTurn[0], oldTurn[1], oldTurn[2], oldTurn[3]);
+            org.joml.Quaternionf born = r.absorbedIsA()
+                ? new org.joml.Quaternionf(rel).mul(new org.joml.Quaternionf(turnQ).conjugate())
+                : new org.joml.Quaternionf(turnQ).mul(rel);
+            if (!setJointTurn(made, new float[]{born.x, born.y, born.z, born.w})) {
+                for (long undo : jointRemap.values()) destroyJoint(undo);
+                destroyJoint(made);
+                return refuseMerge(keptId, absorbedId, "joint " + r.oldId() + " needs a turned frame the physics backend cannot make");
+            }
+            jointRemap.put(r.oldId(), made);
+        }
+
+        var cells = CELLS.write(kept.levelKey());
+        for (var move : remap.entrySet()) {
+            BlockPos from = move.getKey(), into = move.getValue();
+            var fold = folded.get(from);
+            if (fold != null) {
+                kept.localData.put(into, fold);
+                continue;
+            }
+            BlockState state = turnState(absorbed.blocks.get(from), turn);
+            float[] off = landing.get(from);
+            kept.addBlock(into, state, off[0], off[1], off[2]);
+            KoperPhysBridge.addBlockAtOffset(kept.worldHandle(), keptId, off[0], off[1], off[2],
+                KhysWeightBook.get(state).mass());
+            BlockEntity be = relocateBlockEntity(absorbed.blockEntities.get(from), keptGrid.toGrid(into), state, level);
+            if (be != null) kept.blockEntities.put(into, be);
+            var data = absorbed.localData.get(from);
+            // the pieces inside a cell turn with it: the block turned and its micro pieces stayed put, so a
+            // welded half stood a micro block off where the welder showed it (owner 2026-12-04)
+            if (data != null) kept.localData.put(into, turnLocalData(absorbed.blocks.get(from), data, turn));
+            cells.putLogical(keptGrid.toGrid(into).asLong(), keptId, into);
+        }
+        kept.invalidateSolidCells();
+        kept.invalidateLogicCells();
+        keptGrid.invalidateBoundaryContacts();
+        keptGrid.invalidateExternalCache();
+        pushMaterials(keptId, kept);
+        pushAero(keptId, kept);
+        respawnWithNewBlocks(server, keptId, kept, keptPos, keptRot);
+        if (!folded.isEmpty()) localDataChanged(level, keptId, folded.keySet().stream().map(remap::get).toList());
+
+        Map<BlockPos, BlockPos> blocks = Collections.unmodifiableMap(remap);
+        Map<Long, Long> joints = Collections.unmodifiableMap(jointRemap);
+        KoperPhysicsEvents.fireMerge(keptId, absorbedId, blocks, joints);
+        destroyKontraktion(server, absorbedId);
+        com.koper.koper_lib.coremod.KoperCore.LOGGER.info("[KoperPhys] merged {} into {} ({} blocks, {} folded into kept cells, {} joints made again)",
+            absorbedId, keptId, remap.size(), folded.size(), jointRemap.size());
+        return new MergeResult(blocks, joints);
+    }
+
+    // ── slide blocks inside their body ────────────────────────────────────────────────────────────────
+    // moves some blocks of one body by a vector in the body's own frame, their cells unchanged: an addon
+    // centring a wheel between the two bearings that hold it. collider, mass and clients follow; the body
+    // itself does not move. false when refused, the reason is logged as an ERROR and nothing changed
+
+    public static boolean shiftBlocks(MinecraftServer server, long kontraId, Collection<BlockPos> which,
+                                      float dx, float dy, float dz) {
+        KontraEntry data = KONTRAS.get(kontraId);
+        float[] pos = BODIES.pos.get(kontraId), rot = BODIES.rot.get(kontraId);
+        if (data == null || pos == null || rot == null) {
+            com.koper.koper_lib.coremod.KoperCore.LOGGER.error("[KoperPhys] shift of blocks in {} refused: no such body or no pose yet", kontraId);
+            return false;
+        }
+        for (BlockPos local : which)
+            if (data.blockOffsets.get(local) == null || data.blocks.get(local) == null) {
+                com.koper.koper_lib.coremod.KoperCore.LOGGER.error("[KoperPhys] shift of blocks in {} refused: {} is not one of its blocks",
+                    kontraId, local.toShortString());
+                return false;
+            }
+        for (BlockPos local : which) {
+            float[] old = data.blockOffsets.get(local);
+            BlockState state = data.blocks.get(local);
+            KoperPhysBridge.removeBlockAtExactOffset(data.worldHandle(), kontraId, old[0], old[1], old[2]);
+            float[] moved = {old[0] + dx, old[1] + dy, old[2] + dz};
+            data.blockOffsets.put(local, moved);
+            KoperPhysBridge.addBlockAtOffset(data.worldHandle(), kontraId, moved[0], moved[1], moved[2],
+                KhysWeightBook.get(state).mass());
+        }
+        data.invalidateSolidCells();
+        data.invalidateLogicCells();
+        KontraGrid grid = data.grid(kontraId);
+        grid.invalidateBoundaryContacts();
+        grid.invalidateExternalCache();
+        pushMaterials(kontraId, data);
+        pushAero(kontraId, data);
+        respawnWithNewBlocks(server, kontraId, data, pos, rot);
+        com.koper.koper_lib.coremod.KoperCore.LOGGER.info("[KoperPhys] shifted {} blocks of {} by {} {} {}", which.size(), kontraId,
+            String.format(java.util.Locale.ROOT, "%.3f", dx), String.format(java.util.Locale.ROOT, "%.3f", dy),
+            String.format(java.util.Locale.ROOT, "%.3f", dz));
+        return true;
+    }
+
+    private static MergeResult refuseMerge(long keptId, long absorbedId, String why) {
+        com.koper.koper_lib.coremod.KoperCore.LOGGER.error("[KoperPhys] merge of {} into {} refused: {}", absorbedId, keptId, why);
+        return null;
+    }
+
+    // the absorbed body's frame seen from the kept one, rounded to the nearest of the 24 quarter turns.
+    // column j is where the absorbed body's axis j points in the kept body's frame
+    public static int[][] multiplyTurns(int[][] first, int[][] then) {
+        int[][] out = new int[3][3];
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 3; j++)
+                for (int k = 0; k < 3; k++) out[i][j] += first[i][k] * then[k][j];
+        return out;
+    }
+
+    public static int[][] snappedRelativeTurn(float[] keptRot, float[] absorbedRot) {
+        int[][] turn = new int[3][3];
+        boolean[] used = new boolean[3];
+        float[][] columns = new float[3][];
+        for (int j = 0; j < 3; j++) {
+            float[] unit = new float[3];
+            unit[j] = 1f;
+            float[] world = localToWorld(unit[0], unit[1], unit[2], new float[]{0, 0, 0}, absorbedRot);
+            columns[j] = worldVectorToLocal(world[0], world[1], world[2], keptRot);
+        }
+        // strongest components first, so a 45 degree tie cannot hand two columns the same row
+        for (int pick = 0; pick < 3; pick++) {
+            int bestColumn = -1, bestRow = -1;
+            float best = -1f;
+            for (int j = 0; j < 3; j++) {
+                boolean taken = false;
+                for (int i = 0; i < 3; i++) if (turn[i][j] != 0) taken = true;
+                if (taken) continue;
+                for (int i = 0; i < 3; i++)
+                    if (!used[i] && Math.abs(columns[j][i]) > best) { best = Math.abs(columns[j][i]); bestColumn = j; bestRow = i; }
+            }
+            if (bestColumn < 0) return null;
+            used[bestRow] = true;
+            turn[bestRow][bestColumn] = columns[bestColumn][bestRow] >= 0f ? 1 : -1;
+        }
+        int det = turn[0][0] * (turn[1][1] * turn[2][2] - turn[1][2] * turn[2][1])
+            - turn[0][1] * (turn[1][0] * turn[2][2] - turn[1][2] * turn[2][0])
+            + turn[0][2] * (turn[1][0] * turn[2][1] - turn[1][1] * turn[2][0]);
+        return det == 1 ? turn : null;
+    }
+
+    public static int[] turnVector(int[][] turn, int x, int y, int z) {
+        return new int[]{turn[0][0] * x + turn[0][1] * y + turn[0][2] * z,
+            turn[1][0] * x + turn[1][1] * y + turn[1][2] * z,
+            turn[2][0] * x + turn[2][1] * y + turn[2][2] * z};
+    }
+
+    static float[] turnVector(int[][] turn, float x, float y, float z) {
+        return new float[]{turn[0][0] * x + turn[0][1] * y + turn[0][2] * z,
+            turn[1][0] * x + turn[1][1] * y + turn[1][2] * z,
+            turn[2][0] * x + turn[2][1] * y + turn[2][2] * z};
+    }
+
+    // facing and axis properties follow the turn; anything else stays as it was
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    // a quarter turn matrix (v' = turn * v) as a quaternion
+    public static org.joml.Quaternionf turnQuaternion(int[][] turn) {
+        org.joml.Matrix3f matrix = new org.joml.Matrix3f();
+        for (int row = 0; row < 3; row++) for (int col = 0; col < 3; col++) matrix.set(col, row, turn[row][col]);
+        return new org.joml.Quaternionf().setFromNormalized(matrix);
+    }
+
+    public static net.minecraft.nbt.CompoundTag turnLocalData(BlockState state, net.minecraft.nbt.CompoundTag data, int[][] turn) {
+        if (data == null || turn[0][0] == 1 && turn[1][1] == 1 && turn[2][2] == 1) return data == null ? null : data.copy();
+        for (var hook : KoperPhysicsEvents.ON_TURN_DATA) {
+            try {
+                var turned = hook.turn(state, data, turn);
+                if (turned != null) return turned;
+            } catch (RuntimeException error) {
+                com.koper.koper_lib.coremod.KoperCore.LOGGER.error("[KoperPhys] turning the local data of {} failed, its pieces stay unturned: {}",
+                    state, error.toString(), error);
+            }
+        }
+        return data.copy();
+    }
+
+    public static BlockState turnState(BlockState state, int[][] turn) {
+        if (turn[0][0] == 1 && turn[1][1] == 1 && turn[2][2] == 1) return state;
+        BlockState out = state;
+        for (var property : state.getProperties()) {
+            Object value = state.getValue(property);
+            if (value instanceof net.minecraft.core.Direction direction) {
+                int[] v = turnVector(turn, direction.getStepX(), direction.getStepY(), direction.getStepZ());
+                net.minecraft.core.Direction turned = net.minecraft.core.Direction.getNearest(v[0], v[1], v[2], null);
+                if (turned != null && property.getPossibleValues().contains(turned))
+                    out = out.setValue((net.minecraft.world.level.block.state.properties.Property) property, (Comparable) turned);
+            } else if (value instanceof net.minecraft.core.Direction.Axis axis) {
+                net.minecraft.core.Direction along = net.minecraft.core.Direction.fromAxisAndDirection(axis,
+                    net.minecraft.core.Direction.AxisDirection.POSITIVE);
+                int[] v = turnVector(turn, along.getStepX(), along.getStepY(), along.getStepZ());
+                net.minecraft.core.Direction turned = net.minecraft.core.Direction.getNearest(v[0], v[1], v[2], null);
+                if (turned != null && property.getPossibleValues().contains(turned.getAxis()))
+                    out = out.setValue((net.minecraft.world.level.block.state.properties.Property) property, (Comparable) turned.getAxis());
+            }
+        }
+        for (var hook : KoperPhysicsEvents.ON_TURN_STATE) {
+            BlockState next = hook.turn(state, out, turn);
+            if (next != null) out = next;
+        }
+        return out;
+    }
+
     public static void destroyJoint(long jointId) {
-        if (JOINT_SPECS.containsKey(jointId))
+        if (JOINTS.contains(jointId))
             for (var hook : KoperPhysicsEvents.ON_JOINT_DESTROY) {
                 try { hook.accept(jointId); }
                 catch (Throwable error) { com.koper.koper_lib.coremod.KoperCore.LOGGER.warn("[KoperPhys] joint destroy hook failed", error); }
             }
-        Long wh = JOINT_WORLDS.remove(jointId);
-        JOINT_ENDS.remove(jointId);
-        JOINT_SPECS.remove(jointId);
-        JOINT_POSITION_MOTORS.remove(jointId);
-        JOINT_BLADE_HANDS.remove(jointId);
-        if (wh != null) KoperPhysBridge.destroyJoint(wh, jointId);
+        // a hook may have destroyed it already, only whoever removes the record frees the native joint
+        var removed = JOINTS.remove(jointId);
+        JOINT_TURNS.remove(jointId);
+        if (removed != null) KoperPhysBridge.destroyJoint(removed.world(), jointId);
     }
 
     // [angle rad | slide blocks, velocity along axis, angle counted past +-pi] — wheels read their spin
     // speed off this. the third one is missing on backends that don't count turns (elpe)
     // null while the async create hasn't landed yet (poll next tick) or after the joint died
     public static float[] jointState(long jointId) {
-        Long wh = JOINT_WORLDS.get(jointId);
-        return wh == null ? null : KoperPhysBridge.jointState(wh, jointId);
+        var joint = JOINTS.get(jointId);
+        return joint == null ? null : KoperPhysBridge.jointState(joint.world(), jointId);
     }
 
     // both kontra ids of a live joint, [a, b] — addons rebuild their graphs from this after splits
     public static long[] jointEnds(long jointId) {
-        long[] e = JOINT_ENDS.get(jointId);
-        return e == null ? null : e.clone();
+        var joint = JOINTS.get(jointId);
+        return joint == null ? null : joint.ends();
     }
 
     // world-space point. off-centre hits get the spin Rapier calculates from the real mass properties.
@@ -1938,12 +2538,22 @@ public class KoperPhys {
         return true;
     }
 
+    // Body-local impulse and point, resolved together on the physics thread. False means unsupported.
+    public static boolean applyLocalImpulseAtPoint(long kontraId,
+                                                   float ix, float iy, float iz,
+                                                   float px, float py, float pz) {
+        KontraEntry data = KONTRAS.get(kontraId);
+        if (data == null || !Float.isFinite(ix) || !Float.isFinite(iy) || !Float.isFinite(iz)
+                || !Float.isFinite(px) || !Float.isFinite(py) || !Float.isFinite(pz)) return false;
+        return KoperPhysBridge.applyLocalImpulseAtPoint(data.worldHandle(), kontraId, ix, iy, iz, px, py, pz);
+    }
+
     public static boolean applyAttackImpulse(ServerPlayer player, long kontraId,
                                              int lx, int ly, int lz,
                                              float hitX, float hitY, float hitZ) {
         KontraEntry data = KONTRAS.get(kontraId);
-        float[] pos = CACHED_POS.get(kontraId);
-        float[] rot = CACHED_ROT.get(kontraId);
+        float[] pos = BODIES.pos.get(kontraId);
+        float[] rot = BODIES.rot.get(kontraId);
         if (data == null || pos == null || rot == null || player == null) return false;
         // creative does NOT shove. you are building in there, and a machine that jumps every time
         // you tap it is unusable. punching things around is a survival thing
@@ -1963,18 +2573,13 @@ public class KoperPhys {
 
     // Rust drops the joints with the body; here we just forget the records + tell addons via ON_DESTROY
     private static void dropJointsOf(long kontraId) {
-        JOINT_ENDS.entrySet().removeIf(en -> {
-            if (en.getValue()[0] != kontraId && en.getValue()[1] != kontraId) return false;
+        for (var joint : JOINTS.touching(kontraId)) {
             for (var hook : KoperPhysicsEvents.ON_JOINT_DESTROY) {
-                try { hook.accept(en.getKey()); }
+                try { hook.accept(joint.id()); }
                 catch (Throwable error) { com.koper.koper_lib.coremod.KoperCore.LOGGER.warn("[KoperPhys] joint destroy hook failed", error); }
             }
-            JOINT_WORLDS.remove(en.getKey());
-            JOINT_SPECS.remove(en.getKey());
-            JOINT_POSITION_MOTORS.remove(en.getKey());
-            JOINT_BLADE_HANDS.remove(en.getKey());
-            return true;
-        });
+            JOINTS.remove(joint.id());
+        }
     }
 
     // one knob for how hard water pushes up (displaced mass per full block). 1.0 default
@@ -1983,7 +2588,8 @@ public class KoperPhys {
         if (wh > 0) KoperPhysBridge.setWaterDensity(wh, density);
     }
 
-    // ── seats ────────────────────────────────────────────────────────────────
+    // ── seats, aero mode and direct body controls ───────────────────────────────────
+    // small setters addons call on a body: seat entity, aerodynamics mode, damping, velocity, parking
 
     // spawn the official mount at LOCAL kontra coords (same space as KontraEntry.blockOffsets).
     // returns null if the kontra doesn't live here. addon then player.startRiding(seat, true)
@@ -1992,8 +2598,8 @@ public class KoperPhys {
         if (staged != null) return staged;
         KontraEntry data = KONTRAS.get(kontraId);
         if (data == null || !data.levelKey().equals(levelKey(level))) return null;
-        float[] pos = CACHED_POS.get(kontraId);
-        float[] rot = CACHED_ROT.getOrDefault(kontraId, new float[]{0f, 0f, 0f, 1f});
+        float[] pos = BODIES.pos.get(kontraId);
+        float[] rot = BODIES.rot.getOrDefault(kontraId, new float[]{0f, 0f, 0f, 1f});
         if (pos == null) return null;
         KontraSeat seat = new KontraSeat(KontraSeat.TYPE, level);
         seat.bindTo(kontraId, lx, ly, lz);
@@ -2070,9 +2676,12 @@ public class KoperPhys {
         return true;
     }
 
-    // ── tick ─────────────────────────────────────────────────────────────────
+    // ── tick: one server tick of every body ─────────────────────────────────────────
+    // pull native snapshots, stream terrain, keep sleep state, run grid block entities, pilot ships,
+    // process splits and record the pose ledger. order matters: poses first, everything else reads them
 
     private static long tickCounter = 0L;
+    private static final KhysPoseSchedule POSE_SCHEDULE = new KhysPoseSchedule();
     private static volatile boolean physicsPaused = false;
     // when paused + step requested, run exactly one tick then re-pause
     private static volatile boolean doOneStep = false;
@@ -2094,7 +2703,31 @@ public class KoperPhys {
         return String.format(java.util.Locale.ROOT, "%.2f", value);
     }
 
+    // slow motion, said out loud. The physics thread steps 60 times a second on its own clock; when a
+    // step costs more than the time it simulates, bodies move in slow motion while the game runs on.
+    // The engine measures those stretches and names the part of the worst step that ate the time
+    private static final Map<Long, Float> SLOW_MOTION_SEEN = new HashMap<>();
+
+    private static void reportSlowMotion(long worldHandle) {
+        float[] lag = KoperPhysBridge.lag(worldHandle);
+        if (lag == null || lag[0] == 0f) return;
+        Float seen = SLOW_MOTION_SEEN.put(worldHandle, lag[0]);
+        if (seen != null && seen == lag[0]) return;
+        com.koper.koper_lib.coremod.KoperCore.LOGGER.warn(
+            "[Khysics] SLOW MOTION in physics world {}: bodies ran at {}% of real time for {} s. "
+                + "Worst step {} ms = commands {} ({} of them) + terrain sections {} + water/aero/pushes {} + solver {} "
+                + "+ joint projection {} + post passes {} + snapshot {}. {} bodies ({} awake), {} joints, {} pairs in contact. "
+                + "Server-thread physics bookkeeping averages {} ms a tick",
+            worldHandle, Math.round(lag[1]), fmtMs(lag[2]),
+            fmtMs(lag[3]), fmtMs(lag[4]), (int) lag[11], fmtMs(lag[5]), fmtMs(lag[6]), fmtMs(lag[7]),
+            fmtMs(lag[8]), fmtMs(lag[9]), fmtMs(lag[10]), (int) lag[12], (int) lag[13], (int) lag[14], (int) lag[15],
+            fmtMs(serverTickMs));
+    }
+
     public static void tickAll(MinecraftServer server) {
+        // a new server (or a new world in singleplayer) is a new thread. two compares when it isn't
+        com.koper.koper_lib.physics.scope.KhysScope.bindCurrentThread();
+        KontraGridContext.bindCurrentThread();
         if (KONTRAS.isEmpty()) return;
         if (physicsPaused && !doOneStep) return;
         long tickStart = System.nanoTime();
@@ -2158,6 +2791,11 @@ public class KoperPhys {
         // so a pause (or manual physics-pause above) stops the pings → the threads freeze → nothing drifts
         for (long wh : handles) if (wh > 0) KoperPhysBridge.heartbeat(wh);
 
+        if (tickCounter % 20 == 0) for (long wh : handles) if (wh > 0) reportSlowMotion(wh);
+        if (PoseSlack.STATS && tickCounter % 1200 == 0)
+            com.koper.koper_lib.coremod.KoperCore.LOGGER.info("[PoseSlack] logic reuses={} boundary scans={} wrong={}",
+                KontraEntry.logicSlackReuses, KontraGrid.boundaryScans, PoseSlack.mismatches);
+
         // where the physics second actually goes. debugMode only — two array reads a second
         if (tickCounter % 100 == 0 && com.koper.koper_lib.config.KoperLibConfig.get().debugMode) {
             for (long wh : handles) {
@@ -2165,10 +2803,11 @@ public class KoperPhys {
                 float[] p = KoperPhysBridge.profile(wh);
                 if (p == null) continue;
                 com.koper.koper_lib.coremod.KoperCore.LOGGER.info(
-                    "[KhysProfile] world={} kontras={} step={}ms (sections {} | fluid+aero {} | solver {} | joints {} | post {}) serverTick={}ms",
+                    "[KhysProfile] world={} kontras={} step={}ms (sections {} | fluid+aero {} | solver {} | joints {} | post {}) serverTick={}ms contactScans={}/100t",
                     wh, KONTRAS.size(), fmtMs(p[0]), fmtMs(p[1]), fmtMs(p[2]), fmtMs(p[3]), fmtMs(p[4]), fmtMs(p[5]),
-                    fmtMs(serverTickMs));
+                    fmtMs(serverTickMs), KontraGrid.boundaryScans);
             }
+            KontraGrid.boundaryScans = 0;
         }
 
         // feed whatever terrain sections the physics is missing — budgeted inside
@@ -2176,10 +2815,16 @@ public class KoperPhys {
             if (he.getKey() > 0) com.koper.koper_lib.physics.terrain.TerrainSlurper.pump(he.getValue(), he.getKey());
         }
 
+        KhysSimulationDistance.tick(server, tickCounter);
+
         // group by level key so updates only go to players in the right dimension
         Map<String, List<Long>>    idsByLevel  = new HashMap<>();
         Map<String, List<float[]>> tfsByLevel  = new HashMap<>();
         List<Long> lost = null; // kontras that escaped to NaN/inf or way below the world → cull after
+        // clients get each body where it was when this tick was due, not when it ran (KhysPoseSchedule)
+        long poseNow = System.nanoTime();
+        POSE_SCHEDULE.tick(poseNow);
+        if (tickCounter % 100 == 3) POSE_SCHEDULE.retain(KONTRAS.keySet());
 
         for (long wh : handles) {
             if (wh <= 0) continue;
@@ -2187,6 +2832,11 @@ public class KoperPhys {
             float[] buf = new float[maxK * KoperPhysBridge.TRANSFORM_STRIDE];
             int count   = KoperPhysBridge.getAllTransforms(wh, buf, maxK);
             if (count == 0 && tickCounter % 100 == 1) com.koper.koper_lib.coremod.KoperCore.LOGGER.warn("[KoperPhys] getAllTransforms handle={} returned 0 — physics thread dead or snapshot empty", wh);
+            // one world, one flight policy: looked up once here, not per body per tick
+            ServerLevel policyLevel = handleLevels.get(wh);
+            var flight = policyLevel == null ? KontraFlightPolicy.DEFAULT
+                : com.koper.koper_lib.physics.dim.KhysDimensions.getFor(
+                    policyLevel.dimension().identifier().toString()).flight();
 
             for (int i = 0; i < count; i++) {
                 int b = i * KoperPhysBridge.TRANSFORM_STRIDE;
@@ -2194,14 +2844,11 @@ public class KoperPhys {
                         | (((long) Float.floatToRawIntBits(buf[b+1]) & 0xFFFFFFFFL) << 32);
                 float[] pos = { buf[b+2], buf[b+3], buf[b+4] };
                 float[] rot = { buf[b+5], buf[b+6], buf[b+7], buf[b+8] };
-                boolean aligned = buf[b+9] > 0.5f;
+                int transformFlags = (int)buf[b+9];
+                boolean aligned = (transformFlags & KenderUpdatePayload.ALIGNED) != 0;
 
                 // escaped to NaN/inf or fell miles out of the world → it's lost. don't cache it (a broken
                 // pos feeds getEntities a NaN AABB and overflows MC's section longs → server crash); cull it.
-                ServerLevel policyLevel = handleLevels.get(wh);
-                var flight = policyLevel == null ? KontraFlightPolicy.DEFAULT
-                    : com.koper.koper_lib.physics.dim.KhysDimensions.getFor(
-                        policyLevel.dimension().identifier().toString()).flight();
                 if (!Float.isFinite(pos[0]) || !Float.isFinite(pos[1]) || !Float.isFinite(pos[2])
                         || !Float.isFinite(rot[0]) || !Float.isFinite(rot[1]) || !Float.isFinite(rot[2]) || !Float.isFinite(rot[3])
                         || pos[1] < flight.minBodyY() || pos[1] > flight.maxBodyY()) {
@@ -2210,20 +2857,33 @@ public class KoperPhys {
                     continue;
                 }
 
-                float[] oldPos = CACHED_POS.get(id);
-                float[] oldRot = CACHED_ROT.get(id);
+                // setTransform is only queued: a snapshot from before it is stale, not a jump back
+                var pending = BODIES.pendingPose.get(id);
+                boolean teleported = pending != null;
+                if (pending != null) {
+                    if (pending.isStale(pos, tickCounter)) {
+                        pos = pending.pos();
+                        rot = pending.rot();
+                    } else {
+                        BODIES.pendingPose.remove(id);
+                    }
+                }
+
+                float[] oldPos = BODIES.pos.get(id);
+                float[] oldRot = BODIES.rot.get(id);
                 if (oldPos != null) {
                     double jx = pos[0] - oldPos[0], jy = pos[1] - oldPos[1], jz = pos[2] - oldPos[2];
                     double jump = Math.sqrt(jx * jx + jy * jy + jz * jz);
                     if (!flight.fastFlight() && jump > KONTRA_EMERGENCY_DELTA_BT) {
                         com.koper.koper_lib.coremod.KoperCore.LOGGER.warn("[KoperPhys] kontra {} overspeed delta/tick={} - zeroing velocity", id, String.format("%.2f", jump));
                         KoperPhysBridge.setTransform(wh, id, pos[0], pos[1], pos[2], rot[0], rot[1], rot[2], rot[3]);
-                        LAST_KONTRA_DELTA.put(id, new float[]{0f, 0f, 0f});
+                        BODIES.lastDelta.put(id, new float[]{0f, 0f, 0f});
+                        teleported = true;
                     }
                 }
 
-                CACHED_POS.put(id, pos);
-                CACHED_ROT.put(id, rot);
+                BODIES.pos.put(id, pos);
+                BODIES.rot.put(id, rot);
 
                 KontraEntry kd = KONTRAS.get(id);
                 if (kd != null) {
@@ -2247,8 +2907,12 @@ public class KoperPhys {
                 String lk = kd != null ? kd.levelKey() : null;
                 if (lk != null) {
                     idsByLevel .computeIfAbsent(lk, k -> new ArrayList<>()).add(id);
+                    float[] sent = POSE_SCHEDULE.pulled(id, poseNow, pos, rot, teleported);
+                    float networkFlags = aligned ? 1f : 0f;
+                    if (!teleported && (transformFlags & KenderUpdatePayload.SLEEPING) != 0)
+                        networkFlags += KenderUpdatePayload.SLEEP_MARK;
                     tfsByLevel .computeIfAbsent(lk, k -> new ArrayList<>())
-                               .add(new float[]{ pos[0],pos[1],pos[2], rot[0],rot[1],rot[2],rot[3], aligned ? 1f : 0f });
+                               .add(new float[]{ sent[0],sent[1],sent[2], sent[3],sent[4],sent[5],sent[6], networkFlags });
                 }
                 if (!KoperPhysicsEvents.ON_TICK.isEmpty())
                     KoperPhysicsEvents.fireTick(id, pos, rot, new float[]{0f, 0f, 0f});
@@ -2268,19 +2932,20 @@ public class KoperPhys {
         // broken build on a lift repairs it: layoutAssembly rebuilds every child position from the
         // joint anchors instead of trusting the drifted pose. So say something the moment a joint
         // starts stretching — the tick it happens on is the tick that broke the machine.
-        for (var stretchEntry : JOINT_SPECS.entrySet()) {
-            long jointId = stretchEntry.getKey();
+        for (var stretchJoint : JOINTS.all()) {
+            long jointId = stretchJoint.id();
             float error = jointAnchorError(jointId);
             if (!Float.isFinite(error)) continue;
             if (error > JOINT_STRETCH_WARN) {
-                if (JOINT_STRETCHED.add(jointId)) {
-                    JointSpec spec = stretchEntry.getValue();
+                if (!stretchJoint.stretched()) {
+                    JOINTS.update(jointId, j -> j.withStretched(true));
+                    JointSpec spec = stretchJoint.spec();
                     com.koper.koper_lib.coremod.KoperCore.LOGGER.warn(
                         "[KoperPhys] joint {} stretched to {} blocks (a={} b={} prismatic={}) — the bearing stopped holding",
                         jointId, String.format("%.3f", error), spec.a(), spec.b(), spec.prismatic());
                 }
-            } else if (error < JOINT_STRETCH_WARN * 0.5f) {
-                JOINT_STRETCHED.remove(jointId);
+            } else if (error < JOINT_STRETCH_WARN * 0.5f && stretchJoint.stretched()) {
+                JOINTS.update(jointId, j -> j.withStretched(false));
             }
         }
 
@@ -2289,20 +2954,20 @@ public class KoperPhys {
         if (com.koper.koper_lib.config.KoperLibConfig.get().debugMode) {
             for (var e : KONTRAS.entrySet()) {
                 long id = e.getKey();
-                if (DIAG_SETTLED.contains(id)) continue;
-                float[] pos = CACHED_POS.get(id);
+                if (BODIES.settled.has(id)) continue;
+                float[] pos = BODIES.pos.get(id);
                 float[] vel = getKontraVelocity(id);
                 if (pos == null || vel == null) continue;
                 if (Math.sqrt(vel[0]*vel[0]+vel[1]*vel[1]+vel[2]*vel[2]) > 0.01) continue; // still moving
                 float minOy = Float.MAX_VALUE;
                 for (float[] o : e.getValue().blockOffsets.values()) if (o[1] < minOy) minOy = o[1];
-                DIAG_SETTLED.add(id);
+                BODIES.settled.put(id, true);
                 double bottom = pos[1] + minOy - 0.5;
                 // probe the first real-terrain top directly under the lowest block — sink>0 means sunk in
                 ServerLevel dlvl = findLevel(server, e.getValue().levelKey());
                 int terrTop = Integer.MIN_VALUE;
                 if (dlvl != null) {
-                    TERRAIN_SCAN_ACTIVE.set(true);
+                    var terrainScan = KhysScope.TERRAIN_SCAN.enter();
                     try {
                         int bx = Math.round(pos[0]), bz = Math.round(pos[2]);
                         for (int y = (int)Math.floor(bottom)+1; y >= (int)Math.floor(bottom)-5; y--) {
@@ -2310,7 +2975,7 @@ public class KoperPhys {
                             BlockState s = dlvl.getBlockState(bp);
                             if (!s.isAir() && !s.getCollisionShape(dlvl, bp).isEmpty()) { terrTop = y + 1; break; }
                         }
-                    } finally { TERRAIN_SCAN_ACTIVE.set(false); }
+                    } finally { terrainScan.close(); }
                 }
                 com.koper.koper_lib.coremod.KoperCore.LOGGER.info("[KoperPhys][diag] kontra {} ({} blk) bodyY={} blockBottomY={} terrainTopBelow={} sink={}",
                     id, e.getValue().blockCount(), String.format("%.3f", pos[1]), String.format("%.3f", bottom),
@@ -2325,15 +2990,17 @@ public class KoperPhys {
             for (var e : KONTRAS.entrySet()) {
                 long kontraId = e.getKey();
                 KontraEntry data = e.getValue();
-                float[] pos = CACHED_POS.get(kontraId);
+                float[] pos = BODIES.pos.get(kontraId);
                 if (pos == null) continue;
                 ServerLevel lvl = findLevel(server, data.levelKey());
                 if (lvl == null) continue;
-                boolean loaded = lvl.isLoaded(BlockPos.containing(pos[0], pos[1], pos[2]));
+                // the chunk under it, whatever the height: isLoaded says no above the build limit, and a ship
+                // flown that high fell asleep in the air and hung there (owner 2026-11-20)
+                boolean loaded = lvl.hasChunkAt(net.minecraft.util.Mth.floor(pos[0]), net.minecraft.util.Mth.floor(pos[2]));
                 boolean sleepAllowed = !loaded;
-                Boolean prev = KONTRA_SLEEP_STATE.get(kontraId);
+                Boolean prev = BODIES.sleepAllowed.get(kontraId);
                 if (prev == null || prev != sleepAllowed) {
-                    KONTRA_SLEEP_STATE.put(kontraId, sleepAllowed);
+                    BODIES.sleepAllowed.put(kontraId, sleepAllowed);
                     KoperPhysBridge.setKontraSleepAllowed(data.worldHandle(), kontraId, sleepAllowed);
                 }
             }
@@ -2341,15 +3008,17 @@ public class KoperPhys {
 
         // drain connectivity splits from Rust — spawn new kontraktions for disconnected chunks
         processSplits(server);
+        // drain physical collision impacts for vanilla sounds, block reactions, splashes, and explosives
+        KhysImpactEffects.processImpacts(server, WORLDS.handles());
+        KhysImpactEffects.tickSplashes(server);
 
         for (var le : idsByLevel.entrySet()) {
             ServerLevel lvl = findLevel(server, le.getKey());
             if (lvl == null || lvl.players().isEmpty()) continue;
             List<Long>    levelIds = le.getValue();
             List<float[]> levelTfs = tfsByLevel.get(le.getKey());
-            long[]    idArr = levelIds.stream().mapToLong(Long::longValue).toArray();
-            float[][] tArr  = levelTfs.toArray(new float[0][]);
-            KoperNetworking.broadcastToLevel(lvl, new KenderUpdatePayload(tickCounter, idArr, tArr));
+            // per player now: only bodies in its view, and only when they moved (L26, owner 2026-12-07)
+            KhysPoseSender.send(lvl, tickCounter, levelIds, levelTfs);
         }
 
         // ghost sweeper — once a second every client gets told what each kontra should hash to.
@@ -2362,51 +3031,75 @@ public class KoperPhys {
         for (var ke : KONTRAS.entrySet()) {
             KontraEntry data = ke.getValue();
             long kontraId = ke.getKey();
-            float[] pos = CACHED_POS.get(kontraId);
-            float[] rot = CACHED_ROT.getOrDefault(kontraId, new float[]{0f, 0f, 0f, 1f});
+            float[] pos = BODIES.pos.get(kontraId);
             if (pos == null) continue;
             ServerLevel lvl = findLevel(server, data.levelKey());
             if (lvl == null) continue;
 
-            KontraGridContext.run(data.grid(kontraId), () -> data.grid(kontraId).tick(lvl));
+            if (!blocksTickAt(lvl, kontraId, data, pos)) continue;
+            KontraGrid grid = data.grid(kontraId);
+            KontraGridContext.run(grid, () -> grid.tick(lvl));
 
-            KontraGrid beGrid = data.grid(kontraId);
-            for (BlockEntity be : data.snapshotBlockEntities()) {
-                if (be == null) break;
-                BlockPos localPos = beGrid.toLocal(be.getBlockPos());
-                if (be == null || data.blockEntities.get(localPos) != be || be.isRemoved()) continue;
-                BlockState state = data.blocks.get(localPos);
-                if (state == null) continue;
+            int ticking = data.refreshTickingBlockEntities(grid, lvl);
+            if (ticking == 0) continue;
+            KontraGridContext.run(grid, () -> {
+                for (int i = 0; i < ticking; i++) {
+                    BlockEntity be = data.tickingBe(i);
+                    BlockPos localPos = data.tickingLocal(i);
+                    if (data.blockEntities.get(localPos) != be || be.isRemoved()) continue;
+                    BlockState state = data.blocks.get(localPos);
+                    if (state == null) continue;
 
-                @SuppressWarnings("unchecked")
-                BlockEntityTicker<BlockEntity> ticker = (BlockEntityTicker<BlockEntity>)
-                    state.getTicker(lvl, (BlockEntityType<BlockEntity>) be.getType());
-                if (ticker == null) continue;
+                    @SuppressWarnings("unchecked")
+                    BlockEntityTicker<BlockEntity> ticker = (BlockEntityTicker<BlockEntity>) (state == data.tickingState(i)
+                        ? data.tickingTicker(i)
+                        : state.getTicker(lvl, (BlockEntityType<BlockEntity>) be.getType()));
+                    if (ticker == null) continue;
 
-                BlockPos gridPos = data.grid(kontraId).toGrid(localPos);
-                try { KontraGridContext.run(data.grid(kontraId), () -> ticker.tick(lvl, gridPos, state, be)); }
-                catch (Throwable ex) {
-                    String errorKey = be.getType() + ":" + ex.getClass().getName();
-                    if (BE_TICK_ERRORS.add(errorKey))
-                        com.koper.koper_lib.coremod.KoperCore.LOGGER.error("[KoperPhys] kontra BE tick failed for {} at {}", be.getType(), gridPos, ex);
+                    BlockPos gridPos = grid.toGrid(localPos);
+                    try { ticker.tick(lvl, gridPos, state, be); }
+                    catch (Throwable ex) {
+                        String errorKey = be.getType() + ":" + ex.getClass().getName();
+                        if (BE_TICK_ERRORS.add(errorKey))
+                            com.koper.koper_lib.coremod.KoperCore.LOGGER.error("[KoperPhys] kontra BE tick failed for {} at {}", be.getType(), gridPos, ex);
+                    }
                 }
-            }
+            });
         }
     }
 
-    // ── break / place ─────────────────────────────────────────────────────────
+    // same rule as a chest in the world: block ticks and BE tickers run only where vanilla would tick
+    // blocks. the BEs live at grid addresses far out at z -20M, so ask about where the body really is,
+    // and let a big hull count as near when its edge reaches into anybody's simulation distance
+    private static boolean blocksTickAt(ServerLevel lvl, long kontraId, KontraEntry data, float[] pos) {
+        if (KhysSimulationDistance.frozen(kontraId)) return false;
+        if (lvl.shouldTickBlocksAt(BlockPos.containing(pos[0], pos[1], pos[2]))) return true;
+        var server = lvl.getServer();
+        if (server == null) return true;
+        double reach = server.getPlayerList().getSimulationDistance() * 16.0 + data.cachedRadius;
+        double reachSq = reach * reach;
+        for (var player : lvl.players()) {
+            double dx = player.getX() - pos[0], dz = player.getZ() - pos[2];
+            if (dx * dx + dz * dz <= reachSq) return true;
+        }
+        return false;
+    }
+
+    // ── break and remove blocks on a grid ───────────────────────────────────────────
+    // mining or removing one block of a body. the removal is canonical before any mod callback runs,
+    // so a callback that rebuilds blocks or pushes materials sees the body without that cell
 
     public static boolean breakBlockAt(ServerLevel level, ServerPlayer player, BlockPos worldPos) {
         String key = levelKey(level);
         for (var e : KONTRAS.entrySet()) {
             KontraEntry data = e.getValue();
             if (!data.levelKey().equals(key)) continue;
-            float[] pos = CACHED_POS.get(e.getKey());
-            float[] rot = CACHED_ROT.get(e.getKey());
+            float[] pos = BODIES.pos.get(e.getKey());
+            float[] rot = BODIES.rot.get(e.getKey());
             if (pos == null || rot == null) continue;
             // worldPos is the clicked block — use it directly for drops/particles
-            BlockPos local = worldPosToLocal(worldPos, pos, rot);
-            if (removeKontraBlock(level, player, e.getKey(), data, local, worldPos, pos, rot)) return true;
+            BlockPos local = data.localAt(worldPos, pos, rot);
+            if (local != null && removeKontraBlock(level, player, e.getKey(), data, local, worldPos, pos, rot)) return true;
         }
         return false;
     }
@@ -2424,11 +3117,11 @@ public class KoperPhys {
             ? resolveGridHit(player, new com.koper.koper_lib.network.KenderHitRef(
                 kontraId, new BlockPos(lx, ly, lz), directionOrdinal, hitX, hitY, hitZ))
             : null;
-        if (player != null && detailedHit == null) return false;
+        if (player != null && (detailedHit == null || mayNotBreak(level, player, detailedHit.entry(), kontraId, detailedHit.local()))) return false;
         KontraEntry data = detailedHit != null ? detailedHit.entry() : KONTRAS.get(kontraId);
         if (data == null) return false;
-        float[] pos = CACHED_POS.get(kontraId);
-        float[] rot = CACHED_ROT.get(kontraId);
+        float[] pos = BODIES.pos.get(kontraId);
+        float[] rot = BODIES.rot.get(kontraId);
         if (pos == null || rot == null) return false;
 
         BlockPos local = new BlockPos(lx, ly, lz);
@@ -2440,6 +3133,15 @@ public class KoperPhys {
         return removeKontraBlock(level, player, kontraId, data, local, worldPos, pos, rot);
     }
 
+    // spectators, and adventure mode without a tool that may break this block
+    private static boolean mayNotBreak(ServerLevel level, ServerPlayer player, KontraEntry data, long kontraId, BlockPos local) {
+        if (player == null) return false;
+        if (player.isSpectator()) return true;
+        KontraGrid grid = data.grid(kontraId);
+        return KontraGridContext.call(grid,
+            () -> player.blockActionRestricted(level, grid.toGrid(local), player.gameMode.getGameModeForPlayer()));
+    }
+
     // shared removal: drop loot (unless creative), strip from maps, tell Rust, break fx, then destroy-or-respawn
     private static boolean removeKontraBlock(ServerLevel level, ServerPlayer player, long kontraId, KontraEntry data,
                                              BlockPos local, BlockPos worldPos, float[] pos, float[] rot) {
@@ -2447,7 +3149,7 @@ public class KoperPhys {
         if (com.koper.koper_lib.config.KoperLibConfig.get().debugMode)
             com.koper.koper_lib.coremod.KoperCore.LOGGER.info("[GridDbg] break kontra={} local={} worldPos={} hit={}",
                 kontraId, local, worldPos, state != null ? state.getBlock() : "MISS");
-        if (state == null) return false;
+        if (state == null || mayNotBreak(level, player, data, kontraId, local)) return false;
         // an addon may protect its block (bearing under load etc). true = the hit "landed" but nothing breaks
         if (player != null && KoperPhysicsEvents.fireGridAttack(player, kontraId, local, state)) return true;
         KontraGrid dropGrid = data.grid(kontraId);
@@ -2465,9 +3167,19 @@ public class KoperPhys {
         RECENT_KONTRA_BREAKS.entrySet().removeIf(en -> tickCounter - en.getValue() > 20);
         RECENT_KONTRA_BREAKS.put(worldPos.asLong(), tickCounter);
         data.blocks.remove(local);
+        KoperRec.log("grid-break", () -> "body=" + kontraId + " local=" + local.toShortString()
+            + " world=" + worldPos.toShortString() + " block=" + state + " drops=" + drops);
         data.assembledFrom.remove(local);
         data.localData.remove(local);
         removeLogicalCell(kontraId, data, local);
+        // Match the canonical removal before mod callbacks can rebuild blocks or push materials.
+        // Loot callbacks still need the removed cell's exact physical transform.
+        float[] minedOff = data.blockOffsets.get(local);
+        data.invalidateSolidCells();
+        data.invalidateLogicCells();
+        if (minedOff != null)
+            KoperPhysBridge.removeBlockAtExactOffset(data.worldHandle(), kontraId,
+                minedOff[0], minedOff[1], minedOff[2]);
         BlockEntity removedBe = data.blockEntities.remove(local);
         if (removedBe != null) {
             // chest contents spill lives in preRemoveSideEffects — we never called it, so mined chests
@@ -2483,23 +3195,23 @@ public class KoperPhys {
                 state.getBlock().playerDestroy(level, player, gridPos, state,
                     minedBlockEntity, minedWith));
         }
-        // Native colliders use physical offsets; logical cells can differ and flush parts can share
-        // a rounded offset. Remove the exact collider so mining a wheel cannot take its rotor.
-        float[] minedOff = data.blockOffsets.remove(local);
+        // A callback may have installed a replacement at the same logical cell.
+        if (!data.blocks.containsKey(local)) { data.lastRemovedOffset = minedOff; data.blockOffsets.remove(local); }
         data.invalidateSolidCells();
         data.invalidateLogicCells();
-        if (minedOff != null)
-            KoperPhysBridge.removeBlockAtExactOffset(data.worldHandle(), kontraId,
-                minedOff[0], minedOff[1], minedOff[2]);
         KoperPhysicsEvents.fireBlockBreak(kontraId, local, state);
         // levelEvent 2001 = break particles + sound on the client
         level.levelEvent(2001, worldPos, Block.getId(state));
         // doors / beds / tall plants are 2 blocks — break the partner half too (vanilla does), else it floats
+        BlockPos partnerGone = null;
+        BlockState partnerWas = null;
         if (state.hasProperty(BlockStateProperties.DOUBLE_BLOCK_HALF)) {
             DoubleBlockHalf half = state.getValue(BlockStateProperties.DOUBLE_BLOCK_HALF);
             BlockPos partner = half == DoubleBlockHalf.LOWER ? local.above() : local.below();
             BlockState ps = data.blocks.get(partner);
             if (ps != null && ps.getBlock() == state.getBlock()) {
+                partnerGone = partner;
+                partnerWas = ps;
                 data.blocks.remove(partner);
                 data.assembledFrom.remove(partner);
                 data.localData.remove(partner);
@@ -2520,7 +3232,11 @@ public class KoperPhys {
             data.grid(kontraId).finishBlockChange(level, local, state, Blocks.AIR.defaultBlockState(),
                 Block.UPDATE_ALL, Block.UPDATE_LIMIT);
             gridBlockChanged(level, kontraId, data, local, state, Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL);
-            pushAero(kontraId, data);
+            // the partner half left the maps above without a word to anybody: clients kept drawing it
+            // until the stamp check noticed and asked for the whole body again, a second or more later
+            if (partnerGone != null)
+                gridBlockChanged(level, kontraId, data, partnerGone, partnerWas, Blocks.AIR.defaultBlockState(), Block.UPDATE_ALL);
+            if (!data.isGiant() || KhysWeightBook.get(state).aero()) pushAero(kontraId, data);
         }
         return true;
     }
@@ -2536,17 +3252,21 @@ public class KoperPhys {
         else KhysicsNetworking.broadcastSpawn(server, payload);
     }
 
+    // ── logical grid: lookups inside the grid region ────────────────────────────────
+    // blocks of every body live at fixed cells in a reserved region (the grid). vanilla code running for
+    // a body block reads its neighbours there; these answer which body and block own a grid cell
+
     public static BlockState getLogicalBlockStateAt(ServerLevel level, BlockPos gridPos) {
-        var index = LOGICAL_CELL_INDEX.get(levelKey(level));
-        GridCell cell = index != null ? index.get(gridPos.asLong()) : null;
+        var index = CELLS.read(levelKey(level));
+        GridCell cell = index != null ? index.logical(gridPos.asLong()) : null;
         if (cell == null) return null;
         KontraEntry data = KONTRAS.get(cell.kontraId());
         return data != null ? data.blocks.get(cell.local()) : null;
     }
 
     public static BlockEntity getLogicalBlockEntityAt(ServerLevel level, BlockPos gridPos) {
-        var index = LOGICAL_CELL_INDEX.get(levelKey(level));
-        GridCell cell = index != null ? index.get(gridPos.asLong()) : null;
+        var index = CELLS.read(levelKey(level));
+        GridCell cell = index != null ? index.logical(gridPos.asLong()) : null;
         if (cell == null) return null;
         KontraEntry data = KONTRAS.get(cell.kontraId());
         return data != null ? data.blockEntities.get(cell.local()) : null;
@@ -2557,20 +3277,25 @@ public class KoperPhys {
     // must not use it, or a plain world block touching a kontraption gets routed into the grid:
     // the server quietly files the change in the kontra and the client never hears about it,
     // which is the ghost block you get from mining next to a machine
+    private static final net.minecraft.core.Direction[] DIRECTIONS = net.minecraft.core.Direction.values();
+
     public static KontraGrid gridAtLogicalExact(ServerLevel level, BlockPos gridPos) {
-        var index = LOGICAL_CELL_INDEX.get(levelKey(level));
-        GridCell cell = index != null ? index.get(gridPos.asLong()) : null;
+        var index = CELLS.read(levelKey(level));
+        GridCell cell = index != null ? index.logical(gridPos.asLong()) : null;
         if (cell == null) return null;
         KontraEntry data = KONTRAS.get(cell.kontraId());
         return data != null ? data.grid(cell.kontraId()) : null;
     }
 
     public static KontraGrid gridAtLogical(ServerLevel level, BlockPos gridPos) {
-        var index = LOGICAL_CELL_INDEX.get(levelKey(level));
-        GridCell cell = index != null ? index.get(gridPos.asLong()) : null;
-        if (cell == null && index != null) {
-            for (var direction : net.minecraft.core.Direction.values()) {
-                cell = index.get(gridPos.relative(direction).asLong());
+        var index = CELLS.read(levelKey(level));
+        // every world setBlock and shape update lands here: bail before seven map lookups
+        if (index == null || !index.mayHaveLogicalNear(gridPos.getZ())) return null;
+        long packed = gridPos.asLong();
+        GridCell cell = index.logical(packed);
+        if (cell == null) {
+            for (var direction : DIRECTIONS) {
+                cell = index.logical(BlockPos.offset(packed, direction));
                 if (cell != null) break;
             }
         }
@@ -2580,32 +3305,25 @@ public class KoperPhys {
     }
 
     public static BlockPos logicalToWorld(ServerLevel level, BlockPos gridPos) {
-        var index = LOGICAL_CELL_INDEX.get(levelKey(level));
-        GridCell cell = index != null ? index.get(gridPos.asLong()) : null;
+        var index = CELLS.read(levelKey(level));
+        GridCell cell = index != null ? index.logical(gridPos.asLong()) : null;
         if (cell == null) return null;
         KontraEntry data = KONTRAS.get(cell.kontraId());
         return data != null ? gridToWorld(cell.kontraId(), data, cell.local()) : null;
     }
 
+    // ── physical projection: block entities and redstone at world cells ─────────────
+    // the world-side counterpart: which body block covers a world cell now, its block entity, and the
+    // redstone signal it gives to real world blocks next to it
+
     public static BlockEntity getBlockEntityAt(ServerLevel level, BlockPos worldPos) {
-        var index = PHYSICAL_CELL_INDEX.get(levelKey(level));
+        var index = CELLS.read(levelKey(level));
         long packed=worldPos.asLong();
         if (index == null) return null;
         BlockEntity best = null;
         double bestDistance = Double.POSITIVE_INFINITY;
-        long first=index.primary.get(packed);
-        if (first != 0L) {
-            GridCell cell=physicalCell(first,packed);
-            KontraEntry data=cell != null ? KONTRAS.get(first) : null;
-            BlockEntity be=data != null ? data.blockEntities.get(cell.local()) : null;
-            if (be != null) {
-                bestDistance=physicalDistanceSquared(cell,worldPos.getX()+0.5,worldPos.getY()+0.5,worldPos.getZ()+0.5);
-                best=be;
-            }
-        }
-        var more=index.overlaps.get(packed);
-        if (more != null) for (int i=0;i<more.size();i++) {
-            long id=more.getLong(i);
+        for (int i = 0, n = index.ownerCount(packed); i < n; i++) {
+            long id=index.owner(packed, i);
             GridCell cell=physicalCell(id,packed);
             KontraEntry data=cell != null ? KONTRAS.get(id) : null;
             BlockEntity be=data != null ? data.blockEntities.get(cell.local()) : null;
@@ -2618,17 +3336,13 @@ public class KoperPhys {
 
     public static Integer physicalSignal(ServerLevel level, BlockPos worldPos,
                                          net.minecraft.core.Direction worldDirection, boolean direct) {
-        var index = PHYSICAL_CELL_INDEX.get(levelKey(level));
+        var index = CELLS.read(levelKey(level));
         long packed=worldPos.asLong();
-        if (index == null || !index.contains(packed)) return null;
+        if (index == null || !index.hasPhysical(packed)) return null;
         int strongest = 0;
         boolean found = false;
-        long first=index.primary.get(packed);
-        var more=index.overlaps.get(packed);
-        int count=1+(more != null ? more.size() : 0);
-        for (int i=-1;i<count-1;i++) {
-            long id=i < 0 ? first : more.getLong(i);
-            GridCell cell=physicalCell(id,packed);
+        for (int i = 0, n = index.ownerCount(packed); i < n; i++) {
+            GridCell cell=physicalCell(index.owner(packed, i),packed);
             if (cell == null) continue;
             KontraEntry data = KONTRAS.get(cell.kontraId());
             if (data == null) continue;
@@ -2647,6 +3361,19 @@ public class KoperPhys {
         return found ? strongest : null;
     }
 
+    /** True when a body has a cell at this world position or one step from it, diagonals too. */
+    public static boolean anyPhysicalAround(ServerLevel level, BlockPos pos) {
+        if (KONTRAS.isEmpty()) return false;
+        var index = CELLS.read(levelKey(level));
+        if (index == null || !index.hasAnyPhysical()) return false;
+        long origin = pos.asLong();
+        for (int dx = -1; dx <= 1; dx++)
+            for (int dy = -1; dy <= 1; dy++)
+                for (int dz = -1; dz <= 1; dz++)
+                    if (index.ownerCount(BlockPos.offset(origin, dx, dy, dz)) > 0) return true;
+        return false;
+    }
+
     public static int physicalSignalAt(ServerLevel level, BlockPos worldPos, boolean direct) {
         int strongest = 0;
         for (var direction : net.minecraft.core.Direction.values()) {
@@ -2659,26 +3386,25 @@ public class KoperPhys {
 
     public static void staticBlockChanged(ServerLevel level, BlockPos worldPos, BlockState newState) {
         if (KontraGridContext.active() != null) return;
-        var index = PHYSICAL_CELL_INDEX.get(levelKey(level));
-        if (index == null || index.isEmpty()) return;
-        Set<GridCell> touched = new HashSet<>();
+        var index = CELLS.read(levelKey(level));
+        if (index == null || !index.hasAnyPhysical()) return;
+        Set<GridCell> touched = null;
+        long origin = worldPos.asLong();
         // A rotated local neighbour can land diagonally across world cells.
         // Block changes are rare enough that 27 primitive lookups beat missing the disconnect.
+        // (packed longs, and no set until something is actually there: this runs on every world write)
         for (int dx = -1; dx <= 1; dx++)
             for (int dy = -1; dy <= 1; dy++)
                 for (int dz = -1; dz <= 1; dz++) {
-                    long packed=worldPos.offset(dx, dy, dz).asLong();
-                    long first=index.primary.get(packed);
-                    if (first != 0L) {
-                        GridCell cell=physicalCell(first,packed);
-                        if (cell != null) touched.add(cell);
-                    }
-                    var more=index.overlaps.get(packed);
-                    if (more != null) for (int i=0;i<more.size();i++) {
-                        GridCell cell=physicalCell(more.getLong(i),packed);
-                        if (cell != null) touched.add(cell);
+                    long packed = BlockPos.offset(origin, dx, dy, dz);
+                    for (int i = 0, n = index.ownerCount(packed); i < n; i++) {
+                        GridCell cell=physicalCell(index.owner(packed, i),packed);
+                        if (cell == null) continue;
+                        if (touched == null) touched = new HashSet<>();
+                        touched.add(cell);
                     }
                 }
+        if (touched == null) return;
         for (GridCell cell : touched) {
             KontraEntry data = KONTRAS.get(cell.kontraId());
             if (data == null) continue;
@@ -2690,6 +3416,10 @@ public class KoperPhys {
                 grid.toGrid(cell.local()), newState.getBlock(), null, false));
         }
     }
+
+    // ── grid events and grid/world points for mods ──────────────────────────────────
+    // notifications when a grid block entity or entity spawn happens, and the conversions addons need
+    // to place things at a grid point in the world
 
     public static void gridBlockEntityChanged(ServerLevel level, KontraGrid grid, BlockPos gridPos) {
         BlockPos local = grid.toLocal(gridPos);
@@ -2703,10 +3433,15 @@ public class KoperPhys {
     }
 
     public static void gridEntitySpawn(KontraGrid grid, Entity entity) {
+        // setPos on these snaps to a world block position; they are pinned to the body instead
+        if (entity instanceof net.minecraft.world.entity.decoration.BlockAttachedEntity hung) {
+            KontraHanging.attach(grid, hung);
+            return;
+        }
         float[] local = grid.offsetForGridPoint(entity.getX(), entity.getY(), entity.getZ());
         if (local == null) return;
         long id = grid.kontraId();
-        float[] pos = CACHED_POS.get(id), rot = CACHED_ROT.get(id);
+        float[] pos = BODIES.pos.get(id), rot = BODIES.rot.get(id);
         if (pos == null || rot == null) return;
 
         float[] world = localToWorld(local[0], local[1], local[2], pos, rot);
@@ -2714,9 +3449,9 @@ public class KoperPhys {
         float[] spunMovement = localToWorld((float)movement.x, (float)movement.y, (float)movement.z,
             new float[]{0f, 0f, 0f}, rot);
         float carryX=0f, carryY=0f, carryZ=0f;
-        float[] linear = LAST_KONTRA_DELTA.get(id);
+        float[] linear = BODIES.lastDelta.get(id);
         if (linear != null) { carryX+=linear[0]; carryY+=linear[1]; carryZ+=linear[2]; }
-        float[] previousRot = LAST_KONTRA_PREVIOUS_ROT.get(id);
+        float[] previousRot = BODIES.lastPreviousRot.get(id);
         if (previousRot != null) {
             float[] nowOff = localToWorld(local[0], local[1], local[2], new float[]{0f,0f,0f}, rot);
             float[] oldOff = localToWorld(local[0], local[1], local[2], new float[]{0f,0f,0f}, previousRot);
@@ -2741,31 +3476,35 @@ public class KoperPhys {
 
     public static float[] gridPointToWorld(KontraGrid grid, double x, double y, double z) {
         float[] local = grid.offsetForGridPoint(x, y, z);
-        float[] pos = CACHED_POS.get(grid.kontraId()), rot = CACHED_ROT.get(grid.kontraId());
+        float[] pos = BODIES.pos.get(grid.kontraId()), rot = BODIES.rot.get(grid.kontraId());
         return local != null && pos != null && rot != null
             ? localToWorld(local[0], local[1], local[2], pos, rot) : null;
     }
 
     public static float[] boundGridPointToWorld(KontraGrid grid, double x, double y, double z) {
         float[] local = grid.offsetForBoundGridPoint(x, y, z);
-        float[] pos = CACHED_POS.get(grid.kontraId()), rot = CACHED_ROT.get(grid.kontraId());
+        float[] pos = BODIES.pos.get(grid.kontraId()), rot = BODIES.rot.get(grid.kontraId());
         return pos != null && rot != null
             ? localToWorld(local[0], local[1], local[2], pos, rot) : null;
     }
 
     public static float[] worldPointToBoundGrid(KontraGrid grid, double x, double y, double z) {
-        float[] pos = CACHED_POS.get(grid.kontraId()), rot = CACHED_ROT.get(grid.kontraId());
+        Vec3 point = worldPointToBoundGridExact(grid, x, y, z);
+        return point == null ? null : new float[]{(float)point.x, (float)point.y, (float)point.z};
+    }
+
+    public static Vec3 worldPointToBoundGridExact(KontraGrid grid, double x, double y, double z) {
+        float[] pos = BODIES.pos.get(grid.kontraId()), rot = BODIES.rot.get(grid.kontraId());
         if (pos == null || rot == null) return null;
-        float[] local = worldToLocalPoint((float)x, (float)y, (float)z, pos, rot);
-        return new float[]{
-            (float)(grid.anchor().getX() + 0.5) + local[0],
-            (float)(grid.anchor().getY() + 0.5) + local[1],
-            (float)(grid.anchor().getZ() + 0.5) + local[2]
-        };
+        var local = new org.joml.Quaterniond(rot[0], rot[1], rot[2], rot[3]).normalize()
+            .transformInverse(new org.joml.Vector3d(x - pos[0], y - pos[1], z - pos[2]));
+        // The reserved grid is around 20M: floats lose whole local cells when its anchor is added.
+        return new Vec3(grid.anchor().getX() + 0.5 + local.x,
+            grid.anchor().getY() + 0.5 + local.y, grid.anchor().getZ() + 0.5 + local.z);
     }
 
     public static float[] gridVectorToWorld(KontraGrid grid, double x, double y, double z) {
-        float[] rot = CACHED_ROT.get(grid.kontraId());
+        float[] rot = BODIES.rot.get(grid.kontraId());
         return rot != null ? localToWorld((float)x, (float)y, (float)z,
             new float[]{0f,0f,0f}, rot) : null;
     }
@@ -2785,6 +3524,10 @@ public class KoperPhys {
                 withRealWorld(() -> level.neighborChanged(behind, behindPos, sourceBlock, null, false));
         }
     }
+
+    // ── grid use: right click on a moving block ─────────────────────────────────────
+    // a click lands on a body block in the world; it has to run as a click on the grid cell, with the
+    // grid as context, exactly once even when client and server disagree about the hit
 
     public record GridUse(KontraGrid grid, net.minecraft.world.phys.BlockHitResult hit) {}
 
@@ -2823,8 +3566,8 @@ public class KoperPhys {
         if (data == null || !data.levelKey().equals(levelKey(level))) return null;
         BlockState state = data.blocks.get(ref.localPos());
         float[] off = data.blockOffsets.get(ref.localPos());
-        float[] bodyPos = CACHED_POS.get(ref.kontraId());
-        float[] bodyRot = CACHED_ROT.get(ref.kontraId());
+        float[] bodyPos = BODIES.pos.get(ref.kontraId());
+        float[] bodyRot = BODIES.rot.get(ref.kontraId());
         if (state == null || off == null || bodyPos == null || bodyRot == null) return null;
         if (!koperHitOnShape(state, data.localData.get(ref.localPos()), ref)) return null;
 
@@ -2855,6 +3598,8 @@ public class KoperPhys {
 
     public static void useGridBlock(ServerPlayer player, com.koper.koper_lib.network.KenderHitRef ref) {
         KoperPhysicsEvents.GridHit resolved = resolveGridHit(player, ref);
+        KoperRec.log("grid-use", () -> player.getScoreboardName() + " hit=" + ref
+            + " held=" + player.getMainHandItem() + " resolved=" + (resolved == null ? "no" : resolved.state()));
         if (resolved == null) return;
         useGridBlock(player, resolved);
     }
@@ -2879,8 +3624,9 @@ public class KoperPhys {
         var direction = detailedHit.face();
         float hitX = detailedHit.hitX(), hitY = detailedHit.hitY(), hitZ = detailedHit.hitZ();
         // addons get first dibs on the click — seats, connectors, gear GUIs eat it here
-        if (KoperPhysicsEvents.fireDetailedGridUse(player, detailedHit)
-                || KoperPhysicsEvents.fireGridUse(player, detailedHit.kontraId(), local, detailedHit.state())) {
+        // a spectator only gets what vanilla gives them below: a look into containers
+        if (!player.isSpectator() && (KoperPhysicsEvents.fireDetailedGridUse(player, detailedHit)
+                || KoperPhysicsEvents.fireGridUse(player, detailedHit.kontraId(), local, detailedHit.state()))) {
             player.swing(net.minecraft.world.InteractionHand.MAIN_HAND, player.getMainHandItem().getInteractAnimation(), true);
             return;
         }
@@ -2892,9 +3638,9 @@ public class KoperPhys {
             if (!stack.isItemEnabled(level.enabledFeatures())) return;
             var result = gridPlacementTransaction(player, grid, stack, () ->
                 KontraGridContext.call(grid, () -> {
-                    GRID_PLACEMENT.set(true);
+                    var placement = KhysScope.GRID_PLACEMENT.enter();
                     try { return player.gameMode.useItemOn(player, player.level(), stack, hand, hit); }
-                    finally { GRID_PLACEMENT.set(false); }
+                    finally { placement.close(); }
                 }));
             if (com.koper.koper_lib.config.KoperLibConfig.get().debugMode)
                 com.koper.koper_lib.coremod.KoperCore.LOGGER.info("[GridDbg] useItemOn result={} hand={} dir={} placeCell(local)={}",
@@ -2915,9 +3661,9 @@ public class KoperPhys {
             // kontra's world. outside the context a placement item writes into the real world.
             result = gridPlacementTransaction(player, grid, stack, () ->
                 KontraGridContext.call(grid, () -> {
-                    GRID_PLACEMENT.set(true);
+                    var placement = KhysScope.GRID_PLACEMENT.enter();
                     try { return player.gameMode.useItem(player, player.level(), stack, hand); }
-                    finally { GRID_PLACEMENT.set(false); }
+                    finally { placement.close(); }
                 }));
             if (result instanceof net.minecraft.world.InteractionResult.Success success) {
                 if (success.swingSource() != net.minecraft.world.InteractionResult.SwingSource.NONE)
@@ -2946,9 +3692,9 @@ public class KoperPhys {
             if (!(state.getBlock() instanceof net.minecraft.world.level.block.BucketPickup pickup))
                 return net.minecraft.world.InteractionResult.PASS;
             var filled = KontraGridContext.call(grid, () -> {
-                GRID_PLACEMENT.set(true);
+                var placement = KhysScope.GRID_PLACEMENT.enter();
                 try { return pickup.pickupBlock(player, level, gridPos, state); }
-                finally { GRID_PLACEMENT.set(false); }
+                finally { placement.close(); }
             });
             if (filled.isEmpty()) return net.minecraft.world.InteractionResult.PASS;
             player.awardStat(net.minecraft.stats.Stats.ITEM_USED.get(stack.getItem()));
@@ -2964,13 +3710,17 @@ public class KoperPhys {
         BlockPos target = at.getBlock() instanceof net.minecraft.world.level.block.LiquidBlockContainer
             ? gridPos : gridPos.relative(face);
         boolean poured = Boolean.TRUE.equals(KontraGridContext.call(grid, () -> {
-            GRID_PLACEMENT.set(true);
+            var placement = KhysScope.GRID_PLACEMENT.enter();
             try { return bucket.emptyContents(player, level, target, hit); }
-            finally { GRID_PLACEMENT.set(false); }
+            finally { placement.close(); }
         }));
         // grid said no — cell doesn't touch the hull, or the kontra owns that block. keep the bucket
         if (!poured) return net.minecraft.world.InteractionResult.PASS;
-        bucket.checkExtraContent(player, level, stack, target);
+        // a fish bucket lets its fish out at this position: the grid cell is twenty million blocks off in
+        // grid storage, where the fish was lost (owner: a fish bucket on a body gives no fish). the world
+        // cell where the body holds that water now
+        BlockPos released = grid.toWorldPos(target);
+        bucket.checkExtraContent(player, level, stack, released != null ? released : target);
         player.awardStat(net.minecraft.stats.Stats.ITEM_USED.get(stack.getItem()));
         player.setItemInHand(hand, net.minecraft.world.item.BucketItem.getEmptySuccessItem(stack, player));
         return net.minecraft.world.InteractionResult.SUCCESS;
@@ -2980,23 +3730,24 @@ public class KoperPhys {
             ServerPlayer player, KontraGrid grid, net.minecraft.world.item.ItemStack stack,
             java.util.function.Supplier<net.minecraft.world.InteractionResult> action) {
         int beforeCount = stack.getCount();
+        boolean placingBlock = stack.getItem() instanceof net.minecraft.world.item.BlockItem;
         int beforeSize = grid.entry().blocks.size();
-        int beforeHash = grid.entry().blocks.hashCode();
+        long beforeStamp = grid.entry().blockStampSum();
         net.minecraft.world.InteractionResult result = action.get();
-        if (stack.getItem() instanceof net.minecraft.world.item.BlockItem
+        if (placingBlock
                 && stack.getCount() < beforeCount
                 && beforeSize == grid.entry().blocks.size()
-                && beforeHash == grid.entry().blocks.hashCode()) {
+                && beforeStamp == grid.entry().blockStampSum()) {
             stack.grow(beforeCount - stack.getCount());
-            player.containerMenu.broadcastChanges();
             com.koper.koper_lib.coremod.KoperCore.LOGGER.warn("[KoperPhys] refunded a rejected grid placement for {}", player.getScoreboardName());
         }
+        if (placingBlock) player.containerMenu.sendAllDataToRemote();
         return result;
     }
 
     public static GridUse gridUseAt(ServerLevel level, net.minecraft.world.phys.BlockHitResult physicalHit) {
         long cell = physicalHit.getBlockPos().asLong();
-        var physicalIndex = PHYSICAL_CELL_INDEX.get(levelKey(level));
+        var physicalIndex = CELLS.read(levelKey(level));
         var hitPoint = physicalHit.getLocation();
         GridCell indexed = physicalIndex != null ? nearestPhysicalCell(physicalIndex, cell,
             hitPoint.x, hitPoint.y, hitPoint.z) : null;
@@ -3004,7 +3755,7 @@ public class KoperPhys {
         KontraEntry data = KONTRAS.get(indexed.kontraId());
         if (data != null) {
             BlockPos local = indexed.local();
-            float[] bodyPos = CACHED_POS.get(indexed.kontraId()), rot = CACHED_ROT.get(indexed.kontraId());
+            float[] bodyPos = BODIES.pos.get(indexed.kontraId()), rot = BODIES.rot.get(indexed.kontraId());
             float[] off = data.blockOffsets.get(local);
             if (bodyPos == null || rot == null || off == null) return null;
             var p = physicalHit.getLocation();
@@ -3024,6 +3775,9 @@ public class KoperPhys {
         }
         return null;
     }
+
+    // ── block entity data for clients ───────────────────────────────────────────────
+    // what of a grid block entity goes to clients, and local per-block data changes
 
     // tried merging getUpdateTag() in here on a hunch — create tanks came back rendering as one giant
     // stretched box, so it's the plain save again. the multiblock problem was never the tag.
@@ -3048,45 +3802,116 @@ public class KoperPhys {
         return tags;
     }
 
-    public static void localDataChanged(ServerLevel level, long kontraId, BlockPos local) {
+    private static final int LOCAL_DELTA_CELLS = 16;
+
+    /**
+     * Cells of a body that stay in it, drawn and weighed, but that nothing collides with: not the world, not
+     * other bodies, not players. The flag lives in the cell's local data, so it is saved and sent to clients;
+     * a mod that rewrites that local data has to set it again.
+     */
+    public static void setPassable(ServerLevel level, long kontraId, java.util.Collection<BlockPos> cells, boolean passable) {
         KontraEntry data = KONTRAS.get(kontraId);
-        if (data == null || !data.blocks.containsKey(local)) return;
-        var physics = com.koper.koper_lib.api.local.KoperLocalData.physics(
-            data.blocks.get(local), data.localData.get(local), KhysWeightBook.get(data.blocks.get(local)).mass());
-        float[] offset = data.blockOffsets.get(local);
-        if (physics != null && offset != null)
-            KoperPhysBridge.setBlockMass(data.worldHandle(), kontraId,
-                offset[0], offset[1], offset[2], physics.mass());
-        pushMaterials(kontraId, data);
-        // a micro plate that grew or lost a piece faces the air differently now
-        if (KhysWeightBook.get(data.blocks.get(local)).aero()
-                || com.koper.koper_lib.api.local.KoperLocalData.aeroPieces(
-                        data.blocks.get(local), data.localData.get(local)) != null) pushAero(kontraId, data);
+        if (data == null) return;
+        java.util.List<BlockPos> changed = new java.util.ArrayList<>();
+        for (BlockPos local : cells) {
+            if (!data.blocks.containsKey(local)) continue;
+            net.minecraft.nbt.CompoundTag old = data.localData.get(local);
+            if (com.koper.koper_lib.api.local.KoperLocalData.passable(old) == passable) continue;
+            net.minecraft.nbt.CompoundTag next = old == null ? new net.minecraft.nbt.CompoundTag() : old.copy();
+            if (passable) next.putBoolean(com.koper.koper_lib.api.local.KoperLocalData.PASSABLE_KEY, true);
+            else next.remove(com.koper.koper_lib.api.local.KoperLocalData.PASSABLE_KEY);
+            if (next.isEmpty()) data.localData.remove(local);
+            else data.localData.put(local.immutable(), next);
+            changed.add(local.immutable());
+        }
+        if (!changed.isEmpty()) localDataChanged(level, kontraId, changed);
+    }
+
+    public static void localDataChanged(ServerLevel level, long kontraId, BlockPos local) {
+        localDataChanged(level, kontraId, java.util.List.of(local));
+    }
+
+    /**
+     * Many cells at once: one material push and one resend of the body. Each of those covers the whole
+     * body, so calling the single form for 200 cells of a micro stretch sent the growing body 200 times.
+     */
+    public static void localDataChanged(ServerLevel level, long kontraId, java.util.Collection<BlockPos> cells) {
+        KontraEntry data = KONTRAS.get(kontraId);
+        if (data == null) return;
+        boolean aero = false, any = false, physicsChanged = false;
+        for (BlockPos local : cells) {
+            if (!data.blocks.containsKey(local)) continue;
+            any = true;
+            BlockState state = data.blocks.get(local);
+            var physics = com.koper.koper_lib.api.local.KoperLocalData.physics(
+                state, data.localData.get(local), KhysWeightBook.get(state).mass());
+            var pieces = com.koper.koper_lib.api.local.KoperLocalData.aeroPieces(state, data.localData.get(local));
+            // materials, buoyancy and aero read nothing of the local data but these
+            Object signature = java.util.Arrays.asList(state, physics, pieces,
+                com.koper.koper_lib.api.local.KoperLocalData.passable(data.localData.get(local)));
+            if (signature.equals(data.physicsSignatures.put(local.immutable(), signature))) continue;
+            physicsChanged = true;
+            float[] offset = data.blockOffsets.get(local);
+            if (physics != null && offset != null)
+                KoperPhysBridge.setBlockMass(data.worldHandle(), kontraId,
+                    offset[0], offset[1], offset[2], physics.mass());
+            // a micro plate that grew or lost a piece faces the air differently now
+            aero |= KhysWeightBook.get(state).aero() || pieces != null;
+        }
+        if (!any) return;
+        // a burner's fuel ticking down every tick rebuilt the materials and buoyancy of the whole
+        // ship, ~1400 micro cells parsed from nbt each time: seconds-long server stalls and, in
+        // khysics, a pile of hull shapes that grew to tens of GB (owner 2026-11-21)
+        if (physicsChanged) {
+            pushMaterials(kontraId, data);
+            // pushAero ends in pushBuoy; without it the cells still displace what their old pieces did
+            if (aero) pushAero(kontraId, data);
+            else pushBuoy(kontraId, data);
+        }
+        // a few cells go one by one. one micro block used to resend the whole body and every block entity on
+        // it to everyone, a hitch per click that grew with the build. past this many, one resend is cheaper
+        if (cells.size() <= LOCAL_DELTA_CELLS) {
+            for (BlockPos local : cells) {
+                BlockState state = data.blocks.get(local);
+                float[] offset = data.blockOffsets.get(local);
+                if (state == null || offset == null) continue;
+                BlockEntity be = data.blockEntities.get(local);
+                net.minecraft.nbt.CompoundTag tag = null;
+                if (be != null) {
+                    try { tag = beSyncTag(be, level); }
+                    catch (Throwable ex) {
+                        com.koper.koper_lib.coremod.KoperCore.LOGGER.warn("[KoperPhys] couldn't sync BE {} on delta: {}", be, ex.toString());
+                    }
+                }
+                KoperNetworking.broadcastToLevel(level, new com.koper.koper_lib.network.KenderBlockDeltaPayload(kontraId, local.immutable(),
+                    Block.getId(state), offset[0], offset[1], offset[2], false,
+                    com.koper.koper_lib.api.local.KoperLocalData.pack(tag, data.localData.get(local))));
+            }
+            return;
+        }
         var render = data.renderArrays();
-        float[] pos = CACHED_POS.get(kontraId);
-        float[] rot = CACHED_ROT.get(kontraId);
+        float[] pos = BODIES.pos.get(kontraId);
+        float[] rot = BODIES.rot.get(kontraId);
         KhysicsNetworking.broadcastSpawn(level, new KenderSpawnPayload(kontraId,
             pos != null ? pos.clone() : KEEP_POSE.clone(),
             rot != null ? rot.clone() : KEEP_ROT.clone(),
             render.stateIds(), render.offsets(), render.locals(), blockEntityTags(data, level)));
     }
 
+    // ── cell indexes ────────────────────────────────────────────────────────────────
+    // which body owns which cell, kept in KhysCellIndex (server thread only). logical cells change with
+    // the block list, physical cells with every move; bootstrapGrid wires a fresh grid into both
+
     private static void indexLogicalEntry(long kontraId, KontraEntry data) {
         for (BlockPos local : data.blocks.keySet()) putLogicalCell(kontraId, data, local);
     }
 
     private static void putLogicalCell(long kontraId, KontraEntry data, BlockPos local) {
-        var index = LOGICAL_CELL_INDEX.computeIfAbsent(data.levelKey(),
-            ignored -> new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>());
-        index.put(data.grid(kontraId).toGrid(local).asLong(), new GridCell(kontraId, local.immutable()));
+        CELLS.write(data.levelKey()).putLogical(data.grid(kontraId).toGrid(local).asLong(), kontraId, local);
     }
 
     private static void removeLogicalCell(long kontraId, KontraEntry data, BlockPos local) {
-        var index = LOGICAL_CELL_INDEX.get(data.levelKey());
-        if (index == null) return;
-        long key = data.grid(kontraId).toGrid(local).asLong();
-        GridCell cell = index.get(key);
-        if (cell != null && cell.kontraId() == kontraId) index.remove(key);
+        CELLS.write(data.levelKey()).removeLogical(data.grid(kontraId).toGrid(local).asLong(), kontraId);
     }
 
     public static void bootstrapGrid(ServerLevel level, long kontraId, KontraEntry data) {
@@ -3118,22 +3943,20 @@ public class KoperPhys {
         data.rebuildRenderData(render.offsets(), render.states());
         data.invalidateSolidCells();
         data.invalidateLogicCells();
-        float[] pos = CACHED_POS.get(kontraId), rot = CACHED_ROT.get(kontraId);
+        float[] pos = BODIES.pos.get(kontraId), rot = BODIES.rot.get(kontraId);
         if (pos != null && rot != null) {
             if (LOGIC_REFRESH_ACTIVE.get()) {
                 primePhysicalProjection(kontraId, data, pos, rot);
                 DEFERRED_LOGIC_BOOTSTRAPS.get().addLast(kontraId);
-            } else refreshLogicContacts(level, kontraId, data, pos, rot, false);
+            } else refreshLogicContacts(level, kontraId, data, pos, rot, false, true);
         }
     }
 
     private static void unindexEntry(long kontraId, KontraEntry data) {
+        var logical = new it.unimi.dsi.fastutil.longs.LongArrayList(data.blocks.size());
         KontraGrid grid = data.grid(kontraId);
-        var logical = LOGICAL_CELL_INDEX.get(data.levelKey());
-        for (BlockPos local : data.blocks.keySet())
-            if (logical != null) logical.remove(grid.toGrid(local).asLong());
-        var physical = PHYSICAL_CELL_INDEX.get(data.levelKey());
-        if (physical != null) physical.removeAll(kontraId);
+        for (BlockPos local : data.blocks.keySet()) logical.add(grid.toGrid(local).asLong());
+        CELLS.forget(data.levelKey(), kontraId, logical, new it.unimi.dsi.fastutil.longs.LongArrayList(data.logicCells().keySet()));
     }
 
     private static GridCell physicalCell(long kontraId, long packed) {
@@ -3142,24 +3965,16 @@ public class KoperPhys {
         return local != null ? new GridCell(kontraId,local) : null;
     }
 
-    private static GridCell nearestPhysicalCell(PhysicalIndex index, long packed, double x, double y, double z) {
+    private static GridCell nearestPhysicalCell(KhysCellIndex.Cells index, long packed, double x, double y, double z) {
         if (index == null) return null;
         GridCell best = null;
         double bestDistance = Double.POSITIVE_INFINITY;
-        long first=index.primary.get(packed);
-        if (first != 0L) {
-            GridCell cell=physicalCell(first,packed);
-            if (cell != null) {
-                best=cell;
-                bestDistance=physicalDistanceSquared(cell,x,y,z);
-            }
-        }
-        var more=index.overlaps.get(packed);
-        if (more != null) for (int i=0;i<more.size();i++) {
-            GridCell cell=physicalCell(more.getLong(i),packed);
+        for (int i = 0, n = index.ownerCount(packed); i < n; i++) {
+            GridCell cell=physicalCell(index.owner(packed, i),packed);
             if (cell == null) continue;
             double distance = physicalDistanceSquared(cell, x, y, z);
-            if (distance < bestDistance) {
+            // the primary owner stands even when its pose is unknown (infinite distance)
+            if (i == 0 || distance < bestDistance) {
                 bestDistance = distance;
                 best = cell;
             }
@@ -3169,14 +3984,18 @@ public class KoperPhys {
 
     private static double physicalDistanceSquared(GridCell cell, double x, double y, double z) {
         KontraEntry data = KONTRAS.get(cell.kontraId());
-        float[] pos = CACHED_POS.get(cell.kontraId());
-        float[] rot = CACHED_ROT.get(cell.kontraId());
+        float[] pos = BODIES.pos.get(cell.kontraId());
+        float[] rot = BODIES.rot.get(cell.kontraId());
         float[] off = data != null ? data.blockOffsets.get(cell.local()) : null;
         if (pos == null || rot == null || off == null) return Double.POSITIVE_INFINITY;
         float[] center = localToWorld(off[0], off[1], off[2], pos, rot);
         double dx = center[0] - x, dy = center[1] - y, dz = center[2] - z;
         return dx * dx + dy * dy + dz * dz;
     }
+
+    // ── client sync: block keys, stamps and resync ──────────────────────────────────
+    // clients store blocks by local key; a content stamp lets both sides find a body whose block list
+    // drifted and resync just that body
 
     // used to re-derive the client's key as round(offset). blocks placed on a LIVE grid get their
     // offset from a neighbour, so it carries the neighbour's fraction and rounds somewhere else than
@@ -3188,17 +4007,14 @@ public class KoperPhys {
 
     // pose that means "client, keep whatever pose you already have". a block-list change must reach
     // the client even when the Rust snapshot hasn't landed yet — the old code just dropped the packet
-    // on the floor when CACHED_POS was empty and that block stayed drawn forever.
+    // on the floor when the server had no pose yet and that block stayed drawn forever.
     private static final float[] KEEP_POSE = { Float.NaN, Float.NaN, Float.NaN };
     private static final float[] KEEP_ROT  = { Float.NaN, Float.NaN, Float.NaN, Float.NaN };
 
     // order-independent content hash, keyed the way the CLIENT stores blocks (rounded offsets) so
     // both sides can compare without agreeing on map iteration order. plus is on purpose: commutative.
     public static long blockStamp(KontraEntry data) {
-        long sum = 0L;
-        for (var e : data.blocks.entrySet())
-            sum += mixCell(e.getKey().getX(), e.getKey().getY(), e.getKey().getZ(), Block.getId(e.getValue()));
-        return sum ^ ((long) data.blocks.size() << 1);
+        return data.blockStampSum() ^ ((long) data.blocks.size() << 1);
     }
 
     // splitmix-ish, both sides MUST run the identical thing or every kontra resyncs forever
@@ -3212,11 +4028,25 @@ public class KoperPhys {
     // uuid|kontraId -> tick we last honoured a resync ask. stops a broken client from asking us to
     // serialize a 400-block ship 20 times a second
     private static final Map<String, Long> RESYNC_COOLDOWN = new ConcurrentHashMap<>();
+    // the cooldown above is per body, so a client cycling through every id got every body streamed every
+    // 2 s. a budget per player per window: honest clients ask again on a later heartbeat if they still drift
+    private static final int RESYNC_BUDGET = 32, RESYNC_WINDOW_TICKS = 40;
+    private record ResyncWindow(long start, int used) {}
+    private static final Map<java.util.UUID, ResyncWindow> RESYNC_WINDOWS = new ConcurrentHashMap<>();
+
+    static boolean resyncBudget(java.util.UUID player, long now) {
+        ResyncWindow w = RESYNC_WINDOWS.get(player);
+        if (w == null || now - w.start() >= RESYNC_WINDOW_TICKS) w = new ResyncWindow(now, 0);
+        if (w.used() >= RESYNC_BUDGET) return false;
+        RESYNC_WINDOWS.put(player, new ResyncWindow(w.start(), w.used() + 1));
+        return true;
+    }
 
     public static void resyncToPlayer(ServerPlayer player, long kontraId) {
         String key = player.getUUID() + "|" + kontraId;
         Long last = RESYNC_COOLDOWN.get(key);
         if (last != null && tickCounter - last < 40) return;
+        if (!resyncBudget(player.getUUID(), tickCounter)) return;
         RESYNC_COOLDOWN.put(key, tickCounter);
         KontraEntry data = KONTRAS.get(kontraId);
         ServerLevel level = (ServerLevel) player.level();
@@ -3225,8 +4055,8 @@ public class KoperPhys {
             KoperNetworking.sendToPlayer(player, new KenderRemovePayload(kontraId));
             return;
         }
-        float[] pos = CACHED_POS.get(kontraId);
-        float[] rot = CACHED_ROT.getOrDefault(kontraId, new float[]{0f, 0f, 0f, 1f});
+        float[] pos = BODIES.pos.get(kontraId);
+        float[] rot = BODIES.rot.getOrDefault(kontraId, new float[]{0f, 0f, 0f, 1f});
         var ra = data.renderArrays();
         KhysicsNetworking.sendSpawn(player, new KenderSpawnPayload(kontraId,
             pos != null ? pos.clone() : KEEP_POSE.clone(), rot.clone(),
@@ -3238,6 +4068,7 @@ public class KoperPhys {
 
     private static void broadcastStamps(MinecraftServer server) {
         RESYNC_COOLDOWN.values().removeIf(t -> tickCounter - t > 400);
+        RESYNC_WINDOWS.values().removeIf(w -> tickCounter - w.start() > 400);
         if (com.koper.koper_lib.config.KoperLibConfig.get().debugMode && tickCounter % 200 == 13)
             com.koper.koper_lib.coremod.KoperCore.LOGGER.info("[GridDbg] stamp hb kontras={}", KONTRAS.size());
         Map<String, List<Long>> idsByLevel = new HashMap<>();
@@ -3260,19 +4091,36 @@ public class KoperPhys {
         }
     }
 
+    // ── one grid cell changed ───────────────────────────────────────────────────────
+    // a block on a body changed: update indexes, render data, mass and buoyancy, tell clients exactly
+    // that one cell (not the whole body), and fire addon events
+
     public static void gridBlockChanged(ServerLevel level, long kontraId, KontraEntry data, BlockPos pos,
                                         BlockState oldState, BlockState newState, int flags) {
-        data.grid(kontraId).invalidateBoundaryContacts();
-        var logicalIndex = LOGICAL_CELL_INDEX.computeIfAbsent(data.levelKey(),
-            ignored -> new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>());
+        KoperRec.log("grid-change", () -> "body=" + kontraId + " local=" + pos.toShortString()
+            + " before=" + oldState + " after=" + newState);
+        boolean giant = data.isGiant();
+        if (!giant) data.grid(kontraId).invalidateBoundaryContacts();
+        var cells = CELLS.write(data.levelKey());
         long logicalKey = data.grid(kontraId).toGrid(pos).asLong();
-        if (newState.isAir()) logicalIndex.remove(logicalKey);
-        else logicalIndex.put(logicalKey, new GridCell(kontraId, pos.immutable()));
-        var ra = data.renderArrays();
-        data.rebuildRenderData(ra.offsets(), ra.states());
-        float[] bodyPos = CACHED_POS.get(kontraId);
-        float[] bodyRot = CACHED_ROT.get(kontraId);
-        if (!oldState.isAir() && !newState.isAir() && oldState.getBlock() == newState.getBlock()) {
+        if (newState.isAir()) cells.removeLogical(logicalKey, kontraId);
+        else cells.putLogical(logicalKey, kontraId, pos);
+        if (giant) {
+            data.markRenderStale();
+            data.grid(kontraId).noteRandomTicking(pos, newState);
+        }
+        else {
+            var ra = data.renderArrays();
+            data.rebuildRenderData(ra.offsets(), ra.states());
+        }
+        float[] bodyPos = BODIES.pos.get(kontraId);
+        float[] bodyRot = BODIES.rot.get(kontraId);
+        // a cell whose own add is still inside its onPlace: the add goes out once that returns, carrying
+        // the final state. anything sent before it would hit a cell the client does not have yet
+        boolean held = data.unpublishedAdds.contains(pos);
+        if (held) {
+            // published by the add itself
+        } else if (!oldState.isAir() && !newState.isAir() && oldState.getBlock() == newState.getBlock()) {
             KoperNetworking.broadcastToLevel(level,
                 new com.koper.koper_lib.network.KenderGridBlockUpdatePayload(
                     kontraId, clientLocal(data, pos), Block.getId(newState)));
@@ -3297,9 +4145,13 @@ public class KoperPhys {
                     newState.isAir(), tag));
         }
 
-        float[] contactPos = CACHED_POS.get(kontraId), contactRot = CACHED_ROT.get(kontraId);
-        if (contactPos != null && contactRot != null)
-            refreshLogicContacts(level, kontraId, data, contactPos, contactRot, false);
+        float[] contactPos = BODIES.pos.get(kontraId), contactRot = BODIES.rot.get(kontraId);
+        if (contactPos != null && contactRot != null) {
+            if (giant) {
+                if (data.aligned && !data.logicParked)
+                    data.editProjectedCell(kontraId, pos, newState, contactPos, contactRot, cells);
+            } else refreshLogicContacts(level, kontraId, data, contactPos, contactRot, false);
+        }
 
         // same block, new state, new weight (a weigher said so) — reweigh just that collider
         if (!oldState.isAir() && !newState.isAir() && oldState.getBlock() == newState.getBlock()) {
@@ -3311,9 +4163,30 @@ public class KoperPhys {
         KoperPhysicsEvents.fireBlockChange(kontraId, pos, oldState, newState);
     }
 
+    // ── logic contacts: redstone and neighbours across the hull ─────────────────────
+    // after a body moves, its blocks have new world neighbours. recompute which world cells it covers
+    // and notify the ones whose answer changed. reentrant refreshes are deferred, not nested
+
     private static void refreshLogicContacts(ServerLevel level, long kontraId, KontraEntry data,
                                              float[] pos, float[] rot, boolean moving) {
+        refreshLogicContacts(level, kontraId, data, pos, rot, moving, false);
+    }
+
+    // fresh: the body was made this instant and nobody polled its pose yet, so it reads as unaligned. a
+    // plain-block one was parked right there: no cells and no word to the blocks next to it
+    private static void refreshLogicContacts(ServerLevel level, long kontraId, KontraEntry data,
+                                             float[] pos, float[] rot, boolean moving, boolean fresh) {
         if (LOGIC_REFRESH_ACTIVE.get()) return;
+        // an inert body (KontraEntry.inert) parks the same way: no wiring of its own and nothing in the world
+        // reads its cells while it tumbles, and it gets them back once it rests on the grid again
+        if (data.blockCount() >= GIANT_LOGIC_BLOCKS || !fresh && data.inert()) {
+            if (moving || !data.aligned) { parkLogic(kontraId, data); return; }
+            if (data.logicParked) { resumeLogic(level, kontraId, data, pos, rot); return; }
+        } else if (data.logicParked) {
+            // an edit made a parked inert body live (a torch on a plank): cells back first
+            resumeLogic(level, kontraId, data, pos, rot);
+            return;
+        }
         LOGIC_REFRESH_ACTIVE.set(true);
         try {
             if (moving) { refreshLogicContactsNow(level, kontraId, data, pos, rot, true); return; }
@@ -3328,14 +4201,64 @@ public class KoperPhys {
         }
     }
 
+    // World-cell projection of a body: which world cells it fills, for redstone against the world and for
+    // the aligned-deck collision path. Redone every tick a body moves. That is a few hundred thousand map
+    // writes for a titan, and nothing reads them while it moves: a moving hull only collides through the
+    // engine, and its own wiring ticks in its grid. So a giant has no world cells until it rests on the
+    // world grid again, and gets them back without firing a block update for each one.
+    private static final int GIANT_LOGIC_BLOCKS = 2048;
+
+    private static void parkLogic(long id, KontraEntry data) {
+        if (data.logicParked) return;
+        data.logicParked = true;
+        var index = CELLS.write(data.levelKey());
+        for (long packed : data.logicCells().keySet()) index.removePhysical(packed, id);
+        data.logicChangedCells().clear();
+        data.forgetLogicCells();
+    }
+
+    private static void resumeLogic(ServerLevel level, long id, KontraEntry data, float[] pos, float[] rot) {
+        data.logicParked = false;
+        primePhysicalProjection(id, data, pos, rot);
+        data.logicChangedCells().clear();
+        data.grid(id).refreshBoundaryContacts(level, pos, rot);
+    }
+
     private static void primePhysicalProjection(long id, KontraEntry data, float[] pos, float[] rot) {
         var oldCells = data.logicCells();
         var cells = data.rebuildLogicCells(pos, rot);
-        var index = PHYSICAL_CELL_INDEX.computeIfAbsent(data.levelKey(), ignored -> new PhysicalIndex());
-        for (long packed : oldCells.keySet()) if (!cells.containsKey(packed)) index.remove(packed, id);
-        for (long packed : cells.keySet()) index.add(packed, id);
+        var index = CELLS.write(data.levelKey());
+        for (long packed : oldCells.keySet()) if (!cells.containsKey(packed)) index.removePhysical(packed, id);
+        for (long packed : cells.keySet()) index.addPhysical(packed, id);
         data.logicChangedCells().addAll(oldCells.keySet());
         data.logicChangedCells().addAll(cells.keySet());
+    }
+
+    /**
+     * Gives parked bodies their world cells inside a sphere while {@code action} runs. A blast finds
+     * blocks through those cells, so without this anything parked is blast proof.
+     */
+    public static void withParkedCells(ServerLevel level, Vec3 centre, double reach, Runnable action) {
+        if (KONTRAS.isEmpty() || KontraGridContext.active() != null) { action.run(); return; }
+        String key = levelKey(level);
+        var lent = new ArrayList<Runnable>();
+        KhysBodyBuckets.forEachNear(level, centre.x, centre.y, centre.z, reach, (id, data) -> {
+            float[] pos = BODIES.pos.get(id), rot = BODIES.rot.get(id);
+            if (!data.logicParked || pos == null || rot == null || !data.levelKey().equals(key)) return true;
+            var cells = data.lendCells(pos, rot, centre, reach);
+            if (cells.isEmpty()) return true;
+            var index = CELLS.write(key);
+            for (long cell : cells) index.addPhysical(cell, id);
+            lent.add(() -> {
+                // no longer parked: the books were rebuilt meanwhile and these cells are the body's own
+                if (!data.logicParked) return;
+                data.returnCells(cells);
+                for (long cell : cells) index.removePhysical(cell, id);
+            });
+            return true;
+        });
+        try { action.run(); }
+        finally { for (Runnable back : lent) back.run(); }
     }
 
     private static void drainLogicBootstraps() {
@@ -3349,9 +4272,9 @@ public class KoperPhys {
                 long id = pending.removeFirst();
                 KontraEntry data = KONTRAS.get(id);
                 ServerLevel level = data != null ? levelFor(data) : null;
-                float[] pos = CACHED_POS.get(id), rot = CACHED_ROT.get(id);
+                float[] pos = BODIES.pos.get(id), rot = BODIES.rot.get(id);
                 if (level != null && pos != null && rot != null)
-                    refreshLogicContacts(level, id, data, pos, rot, false);
+                    refreshLogicContacts(level, id, data, pos, rot, false, true);
             }
         } finally { LOGIC_DRAIN_ACTIVE.set(false); }
     }
@@ -3364,10 +4287,14 @@ public class KoperPhys {
         var newOwners = data.logicOwners();
         var changed = data.logicChangedCells();
         KontraGrid grid = data.grid(kontraId);
-        Set<BlockPos> boundaryChanged = grid.refreshBoundaryContacts(level, pos, rot);
+        // the scan reads the world around every outer face. for a body that is moving its result was thrown
+        // away a few lines down, every tick, and that was most of the server tick in a pile of bobbing bodies
+        Set<BlockPos> boundaryChanged = Set.of();
+        if (moving) grid.deferBoundaryContacts();
+        else boundaryChanged = grid.refreshBoundaryContacts(level, pos, rot);
         boolean cellsChanged = oldCells != newCells;
         if (cellsChanged) {
-            var index=PHYSICAL_CELL_INDEX.computeIfAbsent(data.levelKey(), ignored -> new PhysicalIndex());
+            var index=CELLS.write(data.levelKey());
             for (var oldEntry : oldCells.long2ObjectEntrySet()) {
                 long packed=oldEntry.getLongKey();
                 BlockState oldState=oldEntry.getValue(), now=newCells.get(packed);
@@ -3377,12 +4304,12 @@ public class KoperPhys {
                     || oldState.isSignalSource() || oldState.hasAnalogOutputSignal()
                     || now != null && (now.isSignalSource() || now.hasAnalogOutputSignal()));
                 if (oldState != now || ownerMatters) changed.add(packed);
-                if (now == null) index.remove(packed,kontraId);
+                if (now == null) index.removePhysical(packed,kontraId);
             }
             for (var newEntry : newCells.long2ObjectEntrySet()) {
                 long packed=newEntry.getLongKey();
                 if (oldCells.containsKey(packed)) continue;
-                index.add(packed,kontraId);
+                index.addPhysical(packed,kontraId);
                 changed.add(packed);
             }
         }
@@ -3399,12 +4326,16 @@ public class KoperPhys {
             // poke only REAL world neighbours. a neighbour that's just another kontra cell reads world-air
             // here, so realBlockState skips it — otherwise a rotated deck block gets a world-context update,
             // its world-below is air, canSurvive fails and redstone/rails/torches drop off in flight.
+            // an unloaded neighbour has nothing to update, and reading it loads (or generates) the chunk on the
+            // server thread: during a pregen that stalled the tick for seconds
             for (var dir : net.minecraft.core.Direction.values()) {
                 BlockPos np = worldPos.relative(dir);
+                if (!level.hasChunkAt(np)) continue;
                 BlockState npReal = realBlockState(level, np);
                 if (npReal.isAir()) continue;
                 withRealWorld(() -> level.neighborChanged(npReal, np, source, null, false));
             }
+            if (!level.hasChunkAt(worldPos)) continue;
             BlockState real = realBlockState(level, worldPos);
             if (!real.isAir())
                 withRealWorld(() -> level.neighborChanged(real, worldPos, source, null, false));
@@ -3427,80 +4358,173 @@ public class KoperPhys {
         changed.clear();
     }
 
-    // ── destroy ───────────────────────────────────────────────────────────────
+    // ── destroy, self-right and restore to the world ────────────────────────────────
+    // destroyKontraktion drops a body everywhere at once (joints, cell indexes, ledger, clients). restore
+    // puts its blocks back into the world, refusing (and rolling back) when that would overlap the world
 
     // nukes a kontraktion — optionally restores blocks to world
     public static void selfRight(ServerLevel level, long kontraId) {
-        long now = tickCounter;
-        long last = SELF_RIGHT_TICK.getOrDefault(kontraId, -9999L);
-        if (now - last < SELF_RIGHT_COOLDOWN) return;
-        SELF_RIGHT_TICK.put(kontraId, now);
+        // body first: a cooldown stamped on a made-up id parks a ledger record nobody ever forgets
         KontraEntry data = KONTRAS.get(kontraId);
         if (data == null) return;
+        long now = tickCounter;
+        long last = BODIES.selfRightTick.getOrDefault(kontraId, -9999L);
+        if (now - last < SELF_RIGHT_COOLDOWN) return;
+        BODIES.selfRightTick.put(kontraId, now);
         KoperPhysBridge.selfRight(data.worldHandle(), kontraId);
+    }
+
+    // the packet path: only a body in the player's dimension that the player could actually have hit
+    public static void selfRightBy(ServerPlayer player, long kontraId) {
+        if (player == null || player.isSpectator() || !(player.level() instanceof ServerLevel level)) return;
+        KontraEntry data = KONTRAS.get(kontraId);
+        float[] pos = BODIES.pos.get(kontraId);
+        float[] rot = BODIES.rot.get(kontraId);
+        if (data == null || pos == null || rot == null || !data.levelKey().equals(levelKey(level))) return;
+        if (!withinReach(player, data, pos, rot)) return;
+        selfRight(level, kontraId);
+    }
+
+    // reach to the nearest cell of the body, from the same eye KenderHitRef checks use, so a long
+    // ship still answers a punch at its stern
+    static boolean withinReach(ServerPlayer player, KontraEntry data, float[] pos, float[] rot) {
+        double reach = player.blockInteractionRange() + 2.0; // +1 like resolveGridHit, +1 centre to face
+        Vec3 eye = com.koper.koper_lib.network.KontraMotionServer.interactionEye(player);
+        double limit = reach * reach;
+        for (float[] off : data.blockOffsets.values()) {
+            float[] c = localToWorld(off[0], off[1], off[2], pos, rot);
+            double dx = c[0] - eye.x, dy = c[1] - eye.y, dz = c[2] - eye.z;
+            if (dx * dx + dy * dy + dz * dz <= limit) return true;
+        }
+        return false;
     }
 
     public static void destroyKontraktion(MinecraftServer server, long kontraId) {
         if(KontraTransfer.recoveringBody(kontraId)) return;
         KenderSyncServer.cancelBody(server,kontraId);
-        SELF_RIGHT_TICK.remove(kontraId);
-        KONTRA_SLEEP_STATE.remove(kontraId);
         dropJointsOf(kontraId);
         KontraEntry data = KONTRAS.remove(kontraId);
-        if (data == null) return;
-        var oldPhysicalCells = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<BlockState>(data.logicCells());
-        unindexEntry(kontraId, data);
-        if (server != null) {
-            ServerLevel level = findLevel(server, data.levelKey());
-            if (level != null) for (var cell : oldPhysicalCells.long2ObjectEntrySet())
-                level.updateNeighborsAt(BlockPos.of(cell.getLongKey()), cell.getValue().getBlock(), (net.minecraft.world.level.redstone.Orientation)null);
-        }
+        if (data == null) { BODIES.forget(kontraId); return; }
+        WORLDS.bodyRemoved(data.levelKey(), kontraId);
+        try {
+            var oldPhysicalCells = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<BlockState>(data.logicCells());
+            unindexEntry(kontraId, data);
+            if (server != null) {
+                ServerLevel level = findLevel(server, data.levelKey());
+                if (level != null) for (var cell : oldPhysicalCells.long2ObjectEntrySet())
+                    level.updateNeighborsAt(BlockPos.of(cell.getLongKey()), cell.getValue().getBlock(), (net.minecraft.world.level.redstone.Orientation)null);
+            }
 
-        // F2 fix: eject entities that were riding — otherwise they freeze in mid-air forever.
-        // players clear themselves off the KenderRemovePayload; minds of mobs get the ghost
-        // momentum so the deck exploding under them doesn't just delete their speed
-        float[] lastVel = getKontraVelocity(kontraId);
-        if (server != null) {
-            ServerLevel lvl = findLevel(server, data.levelKey());
-            if (lvl != null) {
-                float[] kp = CACHED_POS.get(kontraId);
-                if (kp != null) {
-                    float r = data.cachedRadius + 3;
-                    AABB ejectBox = new AABB(kp[0]-r, kp[1]-r, kp[2]-r, kp[0]+r, kp[1]+r, kp[2]+r);
-                    for (Entity ent : lvl.getEntitiesOfClass(Entity.class, ejectBox)) {
-                        KontraGlue.Mind m = KontraGlue.mind(ent);
-                        if (m.deckId != kontraId) continue;
-                        KontraGlue.release(ent, m, "kontra-destroyed", true);
-                        ent.setOnGround(false);
-                        if (lastVel != null && !(ent instanceof ServerPlayer)) {
-                            m.ghostX = lastVel[0]; m.ghostY = lastVel[1]; m.ghostZ = lastVel[2];
+            // F2 fix: eject entities that were riding — otherwise they freeze in mid-air forever.
+            // players clear themselves off the KenderRemovePayload; minds of mobs get the ghost
+            // momentum so the deck exploding under them doesn't just delete their speed
+            float[] lastVel = getKontraVelocity(kontraId);
+            if (server != null) {
+                ServerLevel lvl = findLevel(server, data.levelKey());
+                if (lvl != null) {
+                    float[] kp = BODIES.pos.get(kontraId);
+                    if (kp != null) {
+                        float r = data.cachedRadius + 3;
+                        AABB ejectBox = new AABB(kp[0]-r, kp[1]-r, kp[2]-r, kp[0]+r, kp[1]+r, kp[2]+r);
+                        for (Entity ent : lvl.getEntitiesOfClass(Entity.class, ejectBox)) {
+                            KontraGlue.Mind m = KontraGlue.mind(ent);
+                            if (m.deckId != kontraId) continue;
+                            KontraGlue.release(ent, m, "kontra-destroyed", true);
+                            ent.setOnGround(false);
+                            if (!(ent instanceof ServerPlayer)) {
+                                // the engine's velocity at the rider, not last tick's pose delta: under
+                                // server load one tick's delta swings by half (0.27..0.53 blocks at 8 b/s)
+                                Vec3 at = deckVelocityAt(kontraId, data, ent.position());
+                                if (at != null) { m.ghostX = at.x; m.ghostY = at.y; m.ghostZ = at.z; }
+                                else if (lastVel != null) { m.ghostX = lastVel[0]; m.ghostY = lastVel[1]; m.ghostZ = lastVel[2]; }
+                            }
                         }
                     }
                 }
             }
-        }
-        PREV_KONTRA_POS.remove(kontraId);
-        PREV_KONTRA_ROT.remove(kontraId);
-        LAST_KONTRA_DELTA.remove(kontraId);
-        LAST_KONTRA_PREVIOUS_ROT.remove(kontraId);
 
-        KoperPhysBridge.destroyKontraktion(data.worldHandle(), kontraId);
-        CACHED_POS.remove(kontraId);
-        CACHED_ROT.remove(kontraId);
-        SAVE_TRANSFORM.remove(kontraId);
-        if (server != null) {
-            ServerLevel lvl = findLevel(server, data.levelKey());
-            if (lvl != null) KoperNetworking.broadcastToLevel(lvl, new KenderRemovePayload(kontraId));
-            else KoperNetworking.broadcastToAll(server, new KenderRemovePayload(kontraId));
+            KoperPhysBridge.destroyKontraktion(data.worldHandle(), kontraId);
+            if (server != null) {
+                ServerLevel lvl = findLevel(server, data.levelKey());
+                if (lvl != null) KoperNetworking.broadcastToLevel(lvl, new KenderRemovePayload(kontraId));
+                else KoperNetworking.broadcastToAll(server, new KenderRemovePayload(kontraId));
+            }
+        } finally {
+            BODIES.forget(kontraId);
         }
+        KhysImpactEffects.forgetBody(kontraId);
         KoperPhysicsEvents.fireDestroy(kontraId);
+    }
+
+    // velocity of the body at a world point, blocks per tick, while its native body still exists
+    private static Vec3 deckVelocityAt(long id, KontraEntry data, Vec3 at) {
+        float[] raw = KoperPhysBridge.bodyState(data.worldHandle(), id);
+        float[] pos = BODIES.pos.get(id), rot = BODIES.rot.get(id);
+        if (raw == null || pos == null || rot == null) return null;
+        var state = new com.koper.koper_lib.physics.body.KhysBodyState(id, raw);
+        var com = state.localCenterOfMass();
+        float[] c = localToWorld((float) com.x, (float) com.y, (float) com.z, pos, rot);
+        var v = state.velocity();
+        var w = state.omega();
+        Vec3 arm = at.subtract(c[0], c[1], c[2]);
+        Vec3 velocity = new Vec3(v.x, v.y, v.z).add(new Vec3(w.x, w.y, w.z).cross(arm)).scale(1.0 / 20);
+        return KontraFrame.finite(velocity) ? velocity : null;
     }
 
     private record WorldRestoreCell(BlockPos local, BlockPos world, BlockState state, BlockEntity be) {}
 
     // Explicit disassembly must refuse collisions before placing or deleting anything.
     public static boolean tryRestoreToWorld(MinecraftServer server, long kontraId) {
-        return tryRestoreToWorld(server, kontraId, CACHED_POS.get(kontraId), CACHED_ROT.get(kontraId));
+        return tryRestoreToWorld(server, kontraId, BODIES.pos.get(kontraId), BODIES.rot.get(kontraId));
+    }
+
+    /**
+     * The world cells a body would land in at this pose, or null when it could not go back there: not on
+     * the block grid, turned off the level, out of the world, or onto anything but air. Nothing moves.
+     * Several bodies going back together check the union of their cells, see KoperPhysicalTrains.
+     */
+    public static java.util.Set<BlockPos> restoreCells(MinecraftServer server, long kontraId, float[] pos, float[] rot) {
+        KontraEntry data = KONTRAS.get(kontraId);
+        if (server == null || data == null || pos == null || rot == null || pos.length < 3 || rot.length < 4) return null;
+        for (float value : pos) if (!Float.isFinite(value)) return null;
+        for (float value : rot) if (!Float.isFinite(value)) return null;
+        double norm = 0;
+        for (float value : rot) norm += value * value;
+        if (Math.abs(norm - 1) > 1e-3) return null;
+        int[] basis = new int[9];
+        for (int axis = 0; axis < 3; axis++) {
+            float[] vector = localToWorld(axis == 0 ? 1 : 0, axis == 1 ? 1 : 0, axis == 2 ? 1 : 0, new float[3], rot);
+            int length = 0;
+            for (int component = 0; component < 3; component++) {
+                int snapped = Math.round(vector[component]);
+                if (Math.abs(vector[component] - snapped) > 1e-3) return null;
+                basis[axis * 3 + component] = snapped;
+                length += Math.abs(snapped);
+            }
+            if (length != 1) return null;
+        }
+        if (basis[4] != 1) return null;
+        ServerLevel level = findLevel(server, data.levelKey());
+        if (level == null) return null;
+        return withRealWorld(() -> {
+            var destinations = new java.util.HashSet<BlockPos>();
+            for (var entry : data.blocks.entrySet()) {
+                BlockPos local = entry.getKey();
+                float[] offset = data.blockOffsets.get(local);
+                double ox = offset != null ? offset[0] : local.getX();
+                double oy = offset != null ? offset[1] : local.getY();
+                double oz = offset != null ? offset[2] : local.getZ();
+                double x = pos[0] + ox * basis[0] + oy * basis[3] + oz * basis[6];
+                double y = pos[1] + ox * basis[1] + oy * basis[4] + oz * basis[7];
+                double z = pos[2] + ox * basis[2] + oy * basis[5] + oz * basis[8];
+                if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) return null;
+                BlockPos world = BlockPos.containing(x, y, z);
+                if (level.isOutsideBuildHeight(world) || !level.getWorldBorder().isWithinBounds(world)
+                        || !destinations.add(world) || !level.getBlockState(world).isAir()) return null;
+            }
+            if (restorationOverlapsHull(data.levelKey(), kontraId, destinations)) return null;
+            return destinations;
+        });
     }
 
     // A proposed aligned pose is validated without teleporting a refused hull.
@@ -3532,9 +4556,8 @@ public class KoperPhys {
         ServerLevel level = findLevel(server, data.levelKey());
         if (level == null) return false;
         return withRealWorld(() -> {
-            boolean previous = ASSEMBLY_ACTIVE.get();
             int writeDepth = WORLD_WRITE_DEPTH.get()[0];
-            ASSEMBLY_ACTIVE.set(true);
+            var assembly = KhysScope.ASSEMBLY.enter();
             try {
                 var cells = new ArrayList<WorldRestoreCell>(data.blocks.size());
                 var destinations = new java.util.HashSet<BlockPos>();
@@ -3567,6 +4590,7 @@ public class KoperPhys {
                     for (WorldRestoreCell cell : cells) {
                         // setBlock can mutate the chunk and then throw from a mod's onPlace.
                         placed.add(cell);
+                        KhysSaveHold.moved(level, cell.world());
                         if (!level.setBlock(cell.world(), cell.state(), flags)) {
                             rollbackRestore(level, placed, flags);
                             return false;
@@ -3588,6 +4612,9 @@ public class KoperPhys {
                 for (var tick : data.grid(kontraId).savedTicks())
                     pending.computeIfAbsent(tick.localPos(), ignored -> new ArrayList<>()).add(tick);
                 destroyKontraktion(server, kontraId);
+                var landed = new java.util.HashMap<BlockPos, BlockPos>();
+                for (WorldRestoreCell cell : cells) landed.put(cell.local(), cell.world());
+                KoperPhysicsEvents.fireReturnToWorld(level, kontraId, data, landed);
                 // Neighbor callbacks see the whole restored structure and its inventories.
                 for (WorldRestoreCell cell : cells) {
                     level.updateNeighborsAt(cell.world(), cell.state().getBlock());
@@ -3610,7 +4637,7 @@ public class KoperPhys {
                 return true;
             } finally {
                 WORLD_WRITE_DEPTH.get()[0] = writeDepth;
-                ASSEMBLY_ACTIVE.set(previous);
+                assembly.close();
             }
         });
     }
@@ -3625,7 +4652,7 @@ public class KoperPhys {
         for (var hull : KONTRAS.entrySet()) {
             KontraEntry other = hull.getValue();
             if (hull.getKey() == restoringId || !other.levelKey().equals(levelKey)) continue;
-            float[] pos = CACHED_POS.get(hull.getKey()), rot = CACHED_ROT.get(hull.getKey());
+            float[] pos = BODIES.pos.get(hull.getKey()), rot = BODIES.rot.get(hull.getKey());
             if (pos == null || rot == null) return true;
             for (float value : pos) if (!Float.isFinite(value)) return true;
             for (float value : rot) if (!Float.isFinite(value)) return true;
@@ -3683,13 +4710,14 @@ public class KoperPhys {
     public static void restoreToWorld(MinecraftServer server, long kontraId) {
         KontraEntry data = KONTRAS.get(kontraId);
         if (data == null) return;
-        float[] pos = CACHED_POS.get(kontraId);
-        float[] rot = CACHED_ROT.getOrDefault(kontraId, new float[]{0f,0f,0f,1f});
+        float[] pos = BODIES.pos.get(kontraId);
+        float[] rot = BODIES.rot.getOrDefault(kontraId, new float[]{0f,0f,0f,1f});
 
         ServerLevel level = findLevel(server, data.levelKey());
         if (level == null) { destroyKontraktion(server, kontraId); return; }
 
-        ASSEMBLY_ACTIVE.set(true);
+        var landed = new java.util.HashMap<BlockPos, BlockPos>();
+        var assembly = KhysScope.ASSEMBLY.enter();
         try {
             for (var e : data.blocks.entrySet()) {
                 BlockPos local = e.getKey();
@@ -3723,14 +4751,18 @@ public class KoperPhys {
                         level.setBlockEntity(movedBe);
                     }
                 }
-                if (placedAt != null)
+                if (placedAt != null) {
+                    KhysSaveHold.moved(level, placedAt);
+                    landed.put(local, placedAt);
                     com.koper.koper_lib.api.local.KoperLocalData.restore(
                         level, placedAt, e.getValue(), data.localData.get(local));
+                }
             }
         } finally {
-            ASSEMBLY_ACTIVE.set(false);
+            assembly.close();
         }
         destroyKontraktion(server, kontraId);
+        KoperPhysicsEvents.fireReturnToWorld(level, kontraId, data, landed);
     }
 
     // sends kontraktions in the player's current dimension — call on join / dimension change
@@ -3740,8 +4772,8 @@ public class KoperPhys {
             long id = e.getKey();
             KontraEntry d = e.getValue();
             if (!d.levelKey().equals(playerLevel)) continue;
-            float[] pos = CACHED_POS.get(id);
-            float[] rot = CACHED_ROT.getOrDefault(id, new float[]{0f,0f,0f,1f});
+            float[] pos = BODIES.pos.get(id);
+            float[] rot = BODIES.rot.getOrDefault(id, new float[]{0f,0f,0f,1f});
             if (pos == null) continue;
             var ra = d.renderArrays();
             KhysicsNetworking.sendSpawn(player, new com.koper.koper_lib.network.KenderSpawnPayload(
@@ -3753,8 +4785,8 @@ public class KoperPhys {
     public static int breakToDrops(MinecraftServer server, long kontraId) {
         KontraEntry data = KONTRAS.get(kontraId);
         if (data == null) return 0;
-        float[] pos = CACHED_POS.get(kontraId);
-        float[] rot = CACHED_ROT.getOrDefault(kontraId, new float[]{0f,0f,0f,1f});
+        float[] pos = BODIES.pos.get(kontraId);
+        float[] rot = BODIES.rot.getOrDefault(kontraId, new float[]{0f,0f,0f,1f});
 
         ServerLevel level = findLevel(server, data.levelKey());
         int count = data.blocks.size();
@@ -3780,43 +4812,34 @@ public class KoperPhys {
     public static void restoreEntry(long kontraId, KontraEntry data, float[] pos, float[] rot) {
         KONTRAS.put(kontraId, data);
         indexLogicalEntry(kontraId, data);
-        CACHED_POS.put(kontraId, pos);
-        CACHED_ROT.put(kontraId, rot);
+        WORLDS.bodyAdded(data.levelKey(), kontraId);
+        BODIES.pos.put(kontraId, pos);
+        BODIES.rot.put(kontraId, rot);
         pinSaveTransform(kontraId, pos, rot);
     }
 
-    // ── clearAll (on server stop / reload) ────────────────────────────────────
+    // ── session end ─────────────────────────────────────────────────────────────────
+    // server stop or reload: every native world, index and ledger goes, nothing survives into the next save
 
     public static void clearAll() {
         KenderSyncServer.clear();
+        KhysPoseSender.clear();
         // destroy Rapier worlds so the next world load starts with a clean physics state
-        for (long wh : new HashSet<>(WORLD_HANDLES.values())) {
-            if (wh > 0) KoperPhysBridge.destroyWorld(wh);
-        }
-        WORLD_HANDLES.clear();
-        LEVEL_KEYS.clear();
+        WORLDS.close(KoperPhysBridge::destroyWorld);
+        com.koper.koper_lib.physics.body.KhysPushers.clear();
         KONTRAS.clear();
-        LOGICAL_CELL_INDEX.clear();
-        PHYSICAL_CELL_INDEX.clear();
+        CELLS.clear();
         DEFERRED_LOGIC_BOOTSTRAPS.get().clear();
         LOGIC_DRAIN_ACTIVE.set(false);
         LEVEL_TICKS.clear();
-        CACHED_POS.clear();
-        CACHED_ROT.clear();
-        SAVE_TRANSFORM.clear();
-        PREV_KONTRA_POS.clear();
-        PREV_KONTRA_ROT.clear();
-        LAST_KONTRA_DELTA.clear();
-        KONTRA_SLEEP_STATE.clear();
-        SELF_RIGHT_TICK.clear();
         RECENT_KONTRA_BREAKS.clear();
-        DIAG_SETTLED.clear();
+        BODIES.clear();
         BE_TICK_ERRORS.clear();
-        JOINT_WORLDS.clear();
-        JOINT_ENDS.clear();
-        JOINT_SPECS.clear();
-        JOINT_POSITION_MOTORS.clear();
-        JOINT_BLADE_HANDS.clear();
+        JOINTS.clear();
+        // its cooldowns are server ticks, and the next world counts from zero with the same body ids
+        KhysImpactEffects.clear();
+        KontraImpact.clear();
+        com.koper.koper_lib.physics.grab.KhysGrab.clear();
     }
 
     // ── wand selections ───────────────────────────────────────────────────────
@@ -3869,63 +4892,51 @@ public class KoperPhys {
         return list;
     }
 
-    // ── helpers ───────────────────────────────────────────────────────────────
+    // ── frames: world, local and grid coordinates, rotated block states ─────────────
+    // one body has three coordinate systems: world, local (offsets from the body origin) and grid
+    // (where its blocks live in the reserved grid region). everything converting between them is here,
+    // including rotating directional block states when a body is placed back at another angle
 
     private static BlockState worldToLocal(long kontraId, BlockPos worldPos, KontraEntry data) {
-        float[] pos = CACHED_POS.get(kontraId);
-        float[] rot = CACHED_ROT.get(kontraId);
+        float[] pos = BODIES.pos.get(kontraId);
+        float[] rot = BODIES.rot.get(kontraId);
         if (pos == null || rot == null) return null;
-        BlockPos local = worldPosToLocal(worldPos, pos, rot);
-        return data.blocks.get(local);
-    }
-
-    // inverse rotate a world BlockPos center into kontraktion local space
-    static BlockPos worldPosToLocal(BlockPos worldPos, float[] pos, float[] rot) {
-        float dx = worldPos.getX() + 0.5f - pos[0];
-        float dy = worldPos.getY() + 0.5f - pos[1];
-        float dz = worldPos.getZ() + 0.5f - pos[2];
-        float iqx=-rot[0], iqy=-rot[1], iqz=-rot[2];
-        float tx=2*(iqy*dz-iqz*dy), ty=2*(iqz*dx-iqx*dz), tz=2*(iqx*dy-iqy*dx);
-        float lx=dx+rot[3]*tx+iqy*tz-iqz*ty;
-        float ly=dy+rot[3]*ty+iqz*tx-iqx*tz;
-        float lz=dz+rot[3]*tz+iqx*ty-iqy*tx;
-        return new BlockPos(Math.round(lx), Math.round(ly), Math.round(lz));
+        BlockPos local = data.localAt(worldPos, pos, rot);
+        return local == null ? null : data.blocks.get(local);
     }
 
     // world BlockPos of a kontra block from its local offset + the live transform — for light sampling
     // (KontraLight) and anything that needs the block's real host-dimension cell. null if no snapshot yet.
     public static BlockPos kontraBlockWorldPos(long id, float lx, float ly, float lz) {
-        float[] pos = CACHED_POS.get(id);
+        float[] pos = BODIES.pos.get(id);
         if (pos == null) return null;
-        float[] rot = CACHED_ROT.getOrDefault(id, new float[]{0f, 0f, 0f, 1f});
+        float[] rot = BODIES.rot.getOrDefault(id, new float[]{0f, 0f, 0f, 1f});
         float[] w = localToWorld(lx, ly, lz, pos, rot);
         return new BlockPos((int)Math.floor(w[0]), (int)Math.floor(w[1]), (int)Math.floor(w[2]));
     }
 
     public static BlockPos gridToWorld(long id, KontraEntry data, BlockPos gridPos) {
-        float[] pos = CACHED_POS.get(id);
-        float[] rot = CACHED_ROT.get(id);
+        float[] pos = BODIES.pos.get(id);
+        float[] rot = BODIES.rot.get(id);
         if (pos == null || rot == null) return null;
         float[] off = data.grid(id).offsetFor(gridPos);
         float[] world = localToWorld(off[0], off[1], off[2], pos, rot);
         return BlockPos.containing(world[0], world[1], world[2]);
     }
 
-    public static float[] cachedPos(long id) { return CACHED_POS.get(id); }
-    public static float[] cachedRot(long id) { return CACHED_ROT.get(id); }
+    public static float[] cachedPos(long id) { return BODIES.pos.get(id); }
+    public static float[] cachedRot(long id) { return BODIES.rot.get(id); }
 
     public static BlockState realBlockState(ServerLevel level, BlockPos pos) {
-        boolean old = REAL_WORLD_LOOKUP.get();
-        REAL_WORLD_LOOKUP.set(true);
+        var realWorld = KhysScope.REAL_WORLD_LOOKUP.enter();
         try { return level.getBlockState(pos); }
-        finally { REAL_WORLD_LOOKUP.set(old); }
+        finally { realWorld.close(); }
     }
 
     public static BlockEntity realBlockEntity(ServerLevel level, BlockPos pos) {
-        boolean old = REAL_WORLD_LOOKUP.get();
-        REAL_WORLD_LOOKUP.set(true);
+        var realWorld = KhysScope.REAL_WORLD_LOOKUP.enter();
         try { return level.getBlockEntity(pos); }
-        finally { REAL_WORLD_LOOKUP.set(old); }
+        finally { realWorld.close(); }
     }
 
     private static void withRealWorld(Runnable action) {
@@ -3933,21 +4944,20 @@ public class KoperPhys {
     }
 
     private static <T> T withRealWorld(java.util.function.Supplier<T> action) {
-        boolean old = REAL_WORLD_LOOKUP.get();
-        REAL_WORLD_LOOKUP.set(true);
+        var realWorld = KhysScope.REAL_WORLD_LOOKUP.enter();
         try { return KontraGridContext.outside(action); }
-        finally { REAL_WORLD_LOOKUP.set(old); }
+        finally { realWorld.close(); }
     }
 
     public static net.minecraft.core.Direction gridDirectionToWorld(long id, net.minecraft.core.Direction local) {
-        float[] rot = CACHED_ROT.getOrDefault(id, new float[]{0f,0f,0f,1f});
+        float[] rot = BODIES.rot.getOrDefault(id, new float[]{0f,0f,0f,1f});
         float[] v = localToWorld(local.getStepX(), local.getStepY(), local.getStepZ(),
             new float[]{0f,0f,0f}, rot);
         return net.minecraft.core.Direction.getApproximateNearest(v[0], v[1], v[2]);
     }
 
     public static net.minecraft.core.Direction worldDirectionToGrid(long id, net.minecraft.core.Direction world) {
-        float[] rot = CACHED_ROT.getOrDefault(id, new float[]{0f,0f,0f,1f});
+        float[] rot = BODIES.rot.getOrDefault(id, new float[]{0f,0f,0f,1f});
         float[] v = worldVectorToLocal(world.getStepX(), world.getStepY(), world.getStepZ(), rot);
         return net.minecraft.core.Direction.getApproximateNearest(v[0], v[1], v[2]);
     }
@@ -4064,6 +5074,40 @@ public class KoperPhys {
             + mapped[2] * target.getStepZ();
     }
 
+    /**
+     * Every comparison stateToWorld (or stateToGrid, inverse) and Direction.getApproximateNearest can
+     * make for this rotation: for each cardinal source, how its six target dots order against each other
+     * and against 0 and Float.MIN_VALUE. Two rotations with equal bits rotate every block state the same.
+     * Same float expressions as rotatedStateDot, so equal bits really mean equal answers.
+     */
+    static long[] orientationBits(float[] rot, boolean inverse) {
+        net.minecraft.core.Direction[] dirs = net.minecraft.core.Direction.values();
+        long[] bits = new long[dirs.length];
+        float[] m = new float[3];
+        float[] dot = new float[dirs.length];
+        for (int s = 0; s < dirs.length; s++) {
+            var source = dirs[s];
+            rotateStateVector(source.getStepX(), source.getStepY(), source.getStepZ(), rot, inverse, m);
+            for (int t = 0; t < dirs.length; t++)
+                dot[t] = m[0] * dirs[t].getStepX() + m[1] * dirs[t].getStepY() + m[2] * dirs[t].getStepZ();
+            long b = 0;
+            int k = 0;
+            for (int i = 0; i < dot.length; i++) {
+                for (int j = i + 1; j < dot.length; j++) {
+                    if (dot[i] > dot[j]) b |= 1L << k;
+                    if (dot[i] < dot[j]) b |= 1L << (k + 1);
+                    k += 2;
+                }
+                if (dot[i] > Float.MIN_VALUE) b |= 1L << k;
+                if (dot[i] > 0f) b |= 1L << (k + 1);
+                if (dot[i] < 0f) b |= 1L << (k + 2);
+                k += 3;
+            }
+            bits[s] = b;
+        }
+        return bits;
+    }
+
     private static void rotateStateVector(float x, float y, float z, float[] rot,
                                           boolean inverse, float[] out) {
         float qx = inverse ? -rot[0] : rot[0];
@@ -4094,11 +5138,12 @@ public class KoperPhys {
         out[2] = pos[2] + wz;
     }
 
-    private static float[] worldToLocalPoint(float wx, float wy, float wz, float[] pos, float[] rot) {
+    // world point -> body-local offset (the space blockOffsets and joint anchors live in)
+    public static float[] worldToLocalPoint(float wx, float wy, float wz, float[] pos, float[] rot) {
         return worldVectorToLocal(wx-pos[0], wy-pos[1], wz-pos[2], rot);
     }
 
-    private static float[] worldVectorToLocal(float x, float y, float z, float[] rot) {
+    public static float[] worldVectorToLocal(float x, float y, float z, float[] rot) {
         float iqx=-rot[0], iqy=-rot[1], iqz=-rot[2];
         float tx=2*(iqy*z-iqz*y), ty=2*(iqz*x-iqx*z), tz=2*(iqx*y-iqy*x);
         return new float[]{x+rot[3]*tx+iqy*tz-iqz*ty,
@@ -4139,6 +5184,9 @@ public class KoperPhys {
         private final float[] z = new float[15];
         private final float[] limit = new float[15];
         private int count;
+        // which of the 15 candidate axes made it in. a near-parallel cross axis drops out below 1e-10,
+        // and a pose where a different set made it in decides differently, whatever the margins say
+        private int mask, tried;
 
         private ObbCellTest(float[][] u) {
             add(u,1,0,0); add(u,0,1,0); add(u,0,0,1);
@@ -4151,8 +5199,12 @@ public class KoperPhys {
             }
         }
 
+        public int axisMask() { return mask; }
+
         private void add(float[][] u, float ax, float ay, float az) {
+            int bit = tried++;
             if (ax*ax+ay*ay+az*az < 1e-10f) return;
+            mask |= 1 << bit;
             x[count]=ax; y[count]=ay; z[count]=az;
             float ra=.5f*(Math.abs(ax)+Math.abs(ay)+Math.abs(az));
             float rb=.5f*(Math.abs(u[0][0]*ax+u[0][1]*ay+u[0][2]*az)
@@ -4168,16 +5220,42 @@ public class KoperPhys {
                 if (Math.abs(dx*x[i]+dy*y[i]+dz*z[i]) >= limit[i]) return false;
             return true;
         }
+
+        /**
+         * How far from flipping the touches() answer for this cell is: for a touching cell the smallest
+         * room left under any limit, for a separated one the widest gap over one. Same floats as touches.
+         */
+        /**
+         * slack(), or MAX_VALUE as soon as it is clear the answer is at least {@code below}: one world
+         * axis already separates by that much, and a separated cell's slack is its widest gap.
+         */
+        public double slackBelow(float[] center, int bx, int by, int bz, double below) {
+            float dx=center[0]-(bx+.5f), dy=center[1]-(by+.5f), dz=center[2]-(bz+.5f);
+            // the first three axes are the world's, always in (their length is 1)
+            if ((double)Math.abs(dx) - limit[0] >= below || (double)Math.abs(dy) - limit[1] >= below
+                    || (double)Math.abs(dz) - limit[2] >= below) return Double.MAX_VALUE;
+            return slack(center, bx, by, bz);
+        }
+
+        public double slack(float[] center, int bx, int by, int bz) {
+            float dx=center[0]-(bx+.5f), dy=center[1]-(by+.5f), dz=center[2]-(bz+.5f);
+            double room=Double.MAX_VALUE, gap=-1;
+            for (int i=0;i<count;i++) {
+                double over=(double)Math.abs(dx*x[i]+dy*y[i]+dz*z[i]) - limit[i];
+                if (over >= 0) gap=Math.max(gap, over);
+                else room=Math.min(room, -over);
+            }
+            return gap >= 0 ? gap : room;
+        }
     }
+
+    // ── levels with bodies ──────────────────────────────────────────────────────────
+    // cheap guards for world code: does this level have bodies at all, which ServerLevel is a key
 
     // world handle for this level, but only if a kontra actually lives there — block-change relay guard
     public static long worldHandleIfKontras(ServerLevel level) {
         if (KONTRAS.isEmpty()) return -1L;
-        String key = levelKey(level);
-        for (KontraEntry d : KONTRAS.values()) {
-            if (d.levelKey().equals(key)) return d.worldHandle();
-        }
-        return -1L;
+        return WORLDS.handleIfBodies(level);
     }
 
     public static ServerLevel findLevel(MinecraftServer server, String key) {
@@ -4188,9 +5266,34 @@ public class KoperPhys {
         return null;
     }
 
+    /**
+     * The key a saved level has now. Keys start with the world's name, and renaming the world in the
+     * menu changes it: everything saved under the old name used to be dropped as "level gone". The
+     * dimension part never changes, so it decides. A dimension that is gone keeps its saved key.
+     */
+    public static String savedLevelKey(MinecraftServer server, String saved) {
+        if (server == null) return saved;
+        String moved = null;
+        for (var level : server.getAllLevels()) {
+            String key = levelKey(level);
+            if (key.equals(saved)) return saved;
+            if (sameDimension(saved, level.dimension().identifier().toString())) moved = key;
+        }
+        return moved == null ? saved : moved;
+    }
+
+    // the world's name may hold slashes and a dimension id may too, so only the end is compared
+    static boolean sameDimension(String savedKey, String dimension) {
+        return savedKey.endsWith("/" + dimension);
+    }
+
+    // ── splits: one body breaking into pieces ───────────────────────────────────────
+    // the engine reports a body whose blocks no longer connect; each piece becomes its own body with
+    // its blocks, block entities and joints moved over
+
     // buf layout per event: [parent_id_lo, parent_id_hi, comp_count, (block_count, lx,ly,lz...)...]
     private static void processSplits(MinecraftServer server) {
-        for (var whEntry : WORLD_HANDLES.entrySet()) {
+        for (var whEntry : WORLDS.handles().entrySet()) {
             String lk = whEntry.getKey();
             long wh   = whEntry.getValue();
             if (wh <= 0) continue;
@@ -4218,8 +5321,8 @@ public class KoperPhys {
                 }
 
                 KontraEntry parentData = KONTRAS.get(parentId);
-                float[] parentPos = CACHED_POS.get(parentId);
-                float[] parentRot = CACHED_ROT.getOrDefault(parentId, new float[]{0f,0f,0f,1f});
+                float[] parentPos = BODIES.pos.get(parentId);
+                float[] parentRot = BODIES.rot.getOrDefault(parentId, new float[]{0f,0f,0f,1f});
                 if (parentData == null || parentPos == null || level == null) continue;
 
                 for (List<BlockPos> comp : allComps) {
@@ -4236,6 +5339,26 @@ public class KoperPhys {
                         parentData.grid(parentId).invalidateBoundaryContacts();
                         com.koper.koper_lib.coremod.KoperCore.LOGGER.info("[KoperPhys] stale split {} cancelled; the grid reconnected in time", parentId);
                         continue;
+                    }
+
+                    // joints whose parent end sits on this piece go with it: the anchor belongs to whichever
+                    // block lies nearest to it. left on the parent, a bearing that broke off with its piece
+                    // stayed hinged to the rest of the build in thin air (owner 2026-11-20: "the two halves of
+                    // the bearing just came apart" after a whole balloon came off and split the body)
+                    Set<BlockPos> compSet = new HashSet<>(comp);
+                    List<Long> moveJoints = new ArrayList<>();
+                    for (var js : jointSpecs().entrySet()) {
+                        var spec = js.getValue();
+                        if (spec.a() != parentId && spec.b() != parentId || spec.a() == spec.b()) continue;
+                        float[] anc = spec.a() == parentId ? spec.anchorA() : spec.anchorB();
+                        BlockPos nearest = null;
+                        float best = Float.MAX_VALUE;
+                        for (var bo : parentData.blockOffsets.entrySet()) {
+                            float[] o = bo.getValue();
+                            float d = (o[0] - anc[0]) * (o[0] - anc[0]) + (o[1] - anc[1]) * (o[1] - anc[1]) + (o[2] - anc[2]) * (o[2] - anc[2]);
+                            if (d < best) { best = d; nearest = bo.getKey(); }
+                        }
+                        if (nearest != null && compSet.contains(nearest)) moveJoints.add(js.getKey());
                     }
 
                     // centroid in PARENT LOCAL SPACE — avoids double rotation
@@ -4341,8 +5464,9 @@ public class KoperPhys {
 
                     KONTRAS.put(newId, nd);
                     indexLogicalEntry(newId, nd);
-                    CACHED_POS.put(newId, new float[]{cx, cy, cz});
-                    CACHED_ROT.put(newId, parentRot.clone());
+                    WORLDS.bodyAdded(nd.levelKey(), newId);
+                    BODIES.pos.put(newId, new float[]{cx, cy, cz});
+                    BODIES.rot.put(newId, parentRot.clone());
                     if (level != null) bootstrapGrid(level, newId, nd);
                     pushAero(newId, nd);
 
@@ -4353,6 +5477,31 @@ public class KoperPhys {
                             blockEntityTags(nd, level)));
                     }
                     KoperPhysicsEvents.fireSpawn(newId, nd);
+                    for (long oldJoint : moveJoints) {
+                        var spec = jointSpecs().get(oldJoint);
+                        if (spec == null) continue;
+                        boolean parentIsA = spec.a() == parentId;
+                        float[] old = parentIsA ? spec.anchorA() : spec.anchorB();
+                        float[] world = localToWorld(old[0], old[1], old[2], parentPos, parentRot);
+                        float[] anchor = worldToLocalPoint(world[0], world[1], world[2], new float[]{cx, cy, cz}, parentRot);
+                        // the child keeps the parent's rotation, so an axis written in end a's frame stays as it is
+                        float[] axis = spec.axis().clone();
+                        long made = parentIsA
+                            ? makeJoint(newId, spec.b(), anchor[0], anchor[1], anchor[2], spec.anchorB()[0], spec.anchorB()[1], spec.anchorB()[2],
+                                axis[0], axis[1], axis[2], spec.prismatic())
+                            : makeJoint(spec.a(), newId, spec.anchorA()[0], spec.anchorA()[1], spec.anchorA()[2], anchor[0], anchor[1], anchor[2],
+                                axis[0], axis[1], axis[2], spec.prismatic());
+                        if (made <= 0) {
+                            com.koper.koper_lib.coremod.KoperCore.LOGGER.error("[KoperPhys] split {} -> {}: joint {} could not be made again on the piece that broke off, it stays on the rest", parentId, newId, oldJoint);
+                            continue;
+                        }
+                        if (spec.limited()) setJointLimits(made, spec.limitMin(), spec.limitMax());
+                        if (spec.motorForce() > 0f) setJointMotor(made, spec.motorVel(), spec.motorForce());
+                        setJointTurn(made, jointTurn(oldJoint));
+                        destroyJoint(oldJoint);
+                        com.koper.koper_lib.coremod.KoperCore.LOGGER.info("[KoperPhys] split {} -> {}: joint {} went with the piece as {}", parentId, newId, oldJoint, made);
+                    }
+                    KoperRec.log("body-split", () -> "parent=" + parentId + " new=" + newId + " moved=" + tickRemap.size());
                     KoperPhysicsEvents.fireSplit(parentId, newId, java.util.Collections.unmodifiableMap(tickRemap));
                     com.koper.koper_lib.coremod.KoperCore.LOGGER.info("[KoperPhys] split {} → {} ({} bloki)", parentId, newId, bc);
 
@@ -4366,8 +5515,8 @@ public class KoperPhys {
                 }
 
                 // re-broadcast parent so client drops the removed blocks
-                float[] pp = CACHED_POS.get(parentId);
-                float[] pr = CACHED_ROT.getOrDefault(parentId, new float[]{0f,0f,0f,1f});
+                float[] pp = BODIES.pos.get(parentId);
+                float[] pr = BODIES.rot.getOrDefault(parentId, new float[]{0f,0f,0f,1f});
                 if (parentData.blocks.isEmpty())
                     destroyKontraktion(server, parentId);
                 else if (server != null) {
@@ -4389,22 +5538,21 @@ public class KoperPhys {
             if (parent.blocks.containsKey(pos) && visited.add(pos)) queue.add(pos);
         while (!queue.isEmpty()) {
             BlockPos pos = queue.removeFirst();
-            for (var direction : net.minecraft.core.Direction.values()) {
-                BlockPos neighbor = pos.relative(direction);
-                if (!parent.blocks.containsKey(neighbor) || !visited.add(neighbor)) continue;
-                if (!reported.contains(neighbor)) return true;
-                queue.addLast(neighbor);
-            }
+            for (int dx = -1; dx <= 1; dx++)
+                for (int dy = -1; dy <= 1; dy++)
+                    for (int dz = -1; dz <= 1; dz++) {
+                        if (dx == 0 && dy == 0 && dz == 0) continue;
+                        BlockPos neighbor = pos.offset(dx, dy, dz);
+                        if (!parent.blocks.containsKey(neighbor) || !visited.add(neighbor)) continue;
+                        if (!reported.contains(neighbor)) return true;
+                        queue.addLast(neighbor);
+                    }
         }
         return false;
     }
 
     // pose ledger — per-tick kontra deltas for steering/terrain lead/destroy release.
     // riding itself lives on the entities now (KontraGlue.Mind), not in here
-    private static final Map<Long, float[]> PREV_KONTRA_POS = new ConcurrentHashMap<>();
-    private static final Map<Long, float[]> PREV_KONTRA_ROT = new ConcurrentHashMap<>();
-    private static final Map<Long, float[]> LAST_KONTRA_DELTA = new ConcurrentHashMap<>();
-    private static final Map<Long, float[]> LAST_KONTRA_PREVIOUS_ROT = new ConcurrentHashMap<>();
 
     private static final double PILOT_CRUISE_BT = 0.80;
     private static final double PILOT_SPRINT_BT = 1.15;
@@ -4417,6 +5565,9 @@ public class KoperPhys {
     private static final double PILOT_YAW_TORQUE = 85.0;
 
     static long tickCount() { return tickCounter; }
+
+    // ── piloting ────────────────────────────────────────────────────────────────────
+    // helm items and the flight stick turn player input into forces on the ship they stand on
 
     private static boolean holdsPilotItem(Player p) {
         var held = p.getMainHandItem();
@@ -4441,7 +5592,6 @@ public class KoperPhys {
         return Math.atan2(crossY, dot);
     }
 
-    // ── piloting ──────────────────────────────────────────────────────────────
     private static final double STICK_CRUISE_BPS = 30.0;   // blocks/s
     private static final double STICK_SPRINT_BPS = 100.0;  // afterburner. no engine speed cap anymore
     private static final double STICK_LERP = 0.35;         // accel smoothing per tick
@@ -4499,7 +5649,7 @@ public class KoperPhys {
             // nose follows the look yaw — torque, but beefed up: forces reset per step so
             // the old helm gain barely nudged anything
             float mass = massForPilot(data);
-            float[] rot = CACHED_ROT.getOrDefault(kontraId, new float[]{0f, 0f, 0f, 1f});
+            float[] rot = BODIES.rot.getOrDefault(kontraId, new float[]{0f, 0f, 0f, 1f});
             Vec3 flatLook = new Vec3(fwd.x, 0, fwd.z);
             if (flatLook.lengthSqr() > 1.0e-4) {
                 double yawErr = signedYawError(bodyForward(rot), flatLook.normalize());
@@ -4538,12 +5688,12 @@ public class KoperPhys {
             double hSpeed = Math.sqrt(vx * vx + vz * vz);
             double speed = Math.sqrt(vx * vx + vyNow * vyNow + vz * vz);
             if (speed > PILOT_EMERGENCY_BT) {
-                float[] pos = CACHED_POS.get(kontraId);
-                float[] rot = CACHED_ROT.getOrDefault(kontraId, new float[]{0f, 0f, 0f, 1f});
+                float[] pos = BODIES.pos.get(kontraId);
+                float[] rot = BODIES.rot.getOrDefault(kontraId, new float[]{0f, 0f, 0f, 1f});
                 if (pos != null) {
                     com.koper.koper_lib.coremod.KoperCore.LOGGER.warn("[KoperPhys] pilot emergency stop kontra {} speed/tick={}", kontraId, String.format("%.2f", speed));
                     KoperPhysBridge.setTransform(data.worldHandle(), kontraId, pos[0], pos[1], pos[2], rot[0], rot[1], rot[2], rot[3]);
-                    LAST_KONTRA_DELTA.put(kontraId, new float[]{0f, 0f, 0f});
+                    BODIES.lastDelta.put(kontraId, new float[]{0f, 0f, 0f});
                 }
                 continue;
             }
@@ -4554,7 +5704,7 @@ public class KoperPhys {
             Vec3 fwd = new Vec3(look.x, 0, look.z);
             fwd = fwd.lengthSqr() < 1.0e-4 ? new Vec3(0, 0, 1) : fwd.normalize();
             Vec3 rgt = new Vec3(-fwd.z, 0, fwd.x);
-            float[] rot = CACHED_ROT.getOrDefault(kontraId, new float[]{0f, 0f, 0f, 1f});
+            float[] rot = BODIES.rot.getOrDefault(kontraId, new float[]{0f, 0f, 0f, 1f});
             Vec3 bodyFwd = bodyForward(rot);
             double yawErr = signedYawError(bodyFwd, fwd);
             if (Math.abs(yawErr) > 0.025) {
@@ -4590,23 +5740,26 @@ public class KoperPhys {
         }
     }
 
+    // ── pose ledger ─────────────────────────────────────────────────────────────────
+    // previous poses per tick so carry and velocity have something to diff
+
     // per-tick pose ledger. the old velocityMatch carried every rider from HERE at 20Hz —
     // that whole circus moved into Entity.move (KontraGlue inherited motion), this just
     // remembers prev poses so getKontraVelocity has something to diff
     private static void poseLedger(MinecraftServer server) {
         for (var e : KONTRAS.entrySet()) {
             long id = e.getKey();
-            float[] pos = CACHED_POS.get(id);
+            float[] pos = BODIES.pos.get(id);
             if (pos == null || !Float.isFinite(pos[0]) || !Float.isFinite(pos[1]) || !Float.isFinite(pos[2])) continue;
-            float[] rot = CACHED_ROT.getOrDefault(id, new float[]{0f,0f,0f,1f});
-            float[] prev = PREV_KONTRA_POS.get(id);
+            float[] rot = BODIES.rot.getOrDefault(id, new float[]{0f,0f,0f,1f});
+            float[] prev = BODIES.prevPos.get(id);
             if (prev != null) {
-                LAST_KONTRA_DELTA.put(id, new float[]{pos[0]-prev[0], pos[1]-prev[1], pos[2]-prev[2]});
+                BODIES.lastDelta.put(id, new float[]{pos[0]-prev[0], pos[1]-prev[1], pos[2]-prev[2]});
             }
-            float[] prevRot = PREV_KONTRA_ROT.get(id);
-            if (prevRot != null) LAST_KONTRA_PREVIOUS_ROT.put(id, prevRot.clone());
-            PREV_KONTRA_POS.put(id, pos.clone());
-            PREV_KONTRA_ROT.put(id, rot.clone());
+            float[] prevRot = BODIES.prevRot.get(id);
+            if (prevRot != null) BODIES.lastPreviousRot.put(id, prevRot.clone());
+            BODIES.prevPos.put(id, pos.clone());
+            BODIES.prevRot.put(id, rot.clone());
         }
     }
 

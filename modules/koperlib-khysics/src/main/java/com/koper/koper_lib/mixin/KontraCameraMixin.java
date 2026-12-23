@@ -1,5 +1,7 @@
 package com.koper.koper_lib.mixin;
 
+import com.koper.koper_lib.physics.scope.KhysScope;
+import com.koper.koper_lib.kender.KontraMachineCamera;
 import com.koper.koper_lib.kender.KontraRideClient;
 import com.koper.koper_lib.kender.KenderTargeting;
 import com.koper.koper_lib.physics.KoperPhys;
@@ -33,6 +35,7 @@ public abstract class KontraCameraMixin {
     @Shadow @Final private Vector3f up;
     @Shadow @Final private Vector3f left;
     @Shadow private Entity entity;
+    @Shadow private Level level;
     @Shadow private boolean detached;
     @Shadow private float eyeHeight;
     @Shadow private float eyeHeightOld;
@@ -41,6 +44,13 @@ public abstract class KontraCameraMixin {
     @Inject(method = "alignWithEntity", at = @At("TAIL"))
     private void koper$tiltWithKontra(float tickDelta, CallbackInfo ci) {
         if (this.entity == null) return;
+        if (this.detached) {
+            Vec3 machine = KontraMachineCamera.position(this.entity, this.level, new Vec3(this.forwards));
+            if (machine != null) {
+                this.setPosition(machine);
+                return;
+            }
+        }
         KontraRideClient.CameraMode mode = KontraRideClient.cameraMode();
         Vec3 rideOffset = KontraRideClient.renderRideOffset(this.entity, tickDelta);
         Vec3 shiftedPos = rideOffset.lengthSqr() > 1.0e-8 ? this.position.add(rideOffset) : this.position;
@@ -89,13 +99,12 @@ public abstract class KontraCameraMixin {
               at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/Level;clip(Lnet/minecraft/world/level/ClipContext;)Lnet/minecraft/world/phys/BlockHitResult;"),
               require = 0)
     private BlockHitResult koper$clipKontraCamera(Level level, ClipContext context) {
-        boolean prev = KoperPhys.CLIENT_BLOCK_LOOKUP_BYPASS.get();
-        KoperPhys.CLIENT_BLOCK_LOOKUP_BYPASS.set(true);
+        var lookupBypass = KhysScope.CLIENT_BLOCK_LOOKUP_BYPASS.enter();
         BlockHitResult vanilla;
         try {
             vanilla = level.clip(context);
         } finally {
-            KoperPhys.CLIENT_BLOCK_LOOKUP_BYPASS.set(prev);
+            lookupBypass.close();
         }
 
         Vec3 from = context.getFrom();

@@ -98,10 +98,16 @@ public final class KhysBody {
 
     // ── pushing ──────────────────────────────────────────────────────────────
 
-    // the "every physics step" hook. one pusher per body, a new one replaces the old
+    // the "every physics step" hook. one unnamed pusher per body, a new one replaces the old
     public KhysBody pusher(KhysPusher pusher) { KhysPushers.attach(id, pusher); return this; }
 
+    // a named pusher next to the others: a gyro and a balloon on one ship. pushes add up
+    public KhysBody pusher(String key, KhysPusher pusher) { KhysPushers.attach(id, key, pusher); return this; }
+
+    // drops every pusher, named ones included
     public KhysBody clearPusher() { KhysPushers.detach(id); return this; }
+
+    public KhysBody clearPusher(String key) { KhysPushers.detach(id, key); return this; }
 
     // force + torque (world frame, through the COM) kept on every physics step until changed.
     // for a steady push decided at 20Hz: a propeller at a fixed throttle, a winch, a wind vane

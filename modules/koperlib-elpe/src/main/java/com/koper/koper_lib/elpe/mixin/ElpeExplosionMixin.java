@@ -21,6 +21,10 @@ public abstract class ElpeExplosionMixin {
     private List<BlockPos> koperElpeRubblize(List<BlockPos> doomed) {
         if (!ElpeRubble.explosions) return doomed;
         ServerExplosion self = (ServerExplosion) (Object) this;
+        // a wind charge comes through here too, it only flips levers and breaks nothing
+        var does = self.getBlockInteraction();
+        if (does != net.minecraft.world.level.Explosion.BlockInteraction.DESTROY
+            && does != net.minecraft.world.level.Explosion.BlockInteraction.DESTROY_WITH_DECAY) return doomed;
         return ElpeRubble.explosion(level, self.center(), self.radius(), doomed);
     }
 }

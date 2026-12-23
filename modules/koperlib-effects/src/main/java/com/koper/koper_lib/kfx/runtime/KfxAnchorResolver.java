@@ -23,6 +23,13 @@ public final class KfxAnchorResolver {
             Result fallback = resolve(bone.fallback(), source, partialTick, last);
             return fallback.state == KfxAnchorState.ACTIVE ? fallback : missing(bone.missing(), last);
         }
+        if (anchor instanceof KfxAnchor.Body body) {
+            float[] pose = source.body(body.body());
+            if (pose == null || pose.length < 7) return missing(body.missing(), last);
+            Vec3 at = rotate(body.local(), pose).add(pose[0], pose[1], pose[2]);
+            Vec3 normal = rotate(body.normal(), pose);
+            return active(new KfxTransform(at, perpendicular(normal), normal));
+        }
         if (anchor instanceof KfxAnchor.Between between) {
             Result a = resolve(between.start(), source, partialTick, last);
             Result b = resolve(between.end(), source, partialTick, last);
@@ -81,6 +88,13 @@ public final class KfxAnchorResolver {
         return new Vec3(0, pose.eyeHeight * 0.84, 0).add(right.scale(side)).add(forward.scale(0.22));
     }
 
+    // q * v with q = pose[3..6]
+    private static Vec3 rotate(Vec3 v, float[] q) {
+        double qx = q[3], qy = q[4], qz = q[5], qw = q[6];
+        double tx = 2 * (qy * v.z - qz * v.y), ty = 2 * (qz * v.x - qx * v.z), tz = 2 * (qx * v.y - qy * v.x);
+        return new Vec3(v.x + qw * tx + qy * tz - qz * ty, v.y + qw * ty + qz * tx - qx * tz, v.z + qw * tz + qx * ty - qy * tx);
+    }
+
     private static Vec3 perpendicular(Vec3 normal) {
         Vec3 axis = Math.abs(normal.y) > 0.95 ? new Vec3(0, 0, 1) : new Vec3(0, 1, 0);
         Vec3 forward = axis.cross(normal);
@@ -90,6 +104,11 @@ public final class KfxAnchorResolver {
     public interface PoseSource {
         EntityPose entity(int id);
         Optional<KfxTransform> bone(int id, String bone, float partialTick);
+
+        // a physics body's pose, x y z qx qy qz qw (KoperBodyPoses); the server's unless overridden
+        default float[] body(long id) {
+            return com.koper.koper_lib.api.core.KoperBodyPoses.server(id);
+        }
     }
 
     public record EntityPose(

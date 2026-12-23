@@ -21,6 +21,7 @@ public final class KodelFullpackClientAddon implements Runnable {
     public void run() {
         FullpackClientAddons.entityRenderer("kodel", KodelFullpackClientAddon::registerEntity);
         KodelZbrojaBook.source(KodelFullpackClientAddon::armour);
+        KodelPlayerAnim.source(KodelFullpackClientAddon::playerAnimations);
     }
 
     private static boolean registerEntity(EntityType<PathfinderMob> type, KoperEntityData data, Identifier texture) {
@@ -56,6 +57,14 @@ public final class KodelFullpackClientAddon implements Runnable {
         return Boolean.TRUE.equals(data.presetAnimations) ? preset : null;
     }
 
+    private static Map<String, com.google.gson.JsonObject> playerAnimations() {
+        Map<String, com.google.gson.JsonObject> out = new java.util.HashMap<>();
+        for (Map.Entry<Identifier, KoperItemData> entry : ContentRegistry.getAllItemData().entrySet())
+            if (entry.getValue().playerAnimation != null)
+                out.put(entry.getKey().toString(), entry.getValue().playerAnimation);
+        return out;
+    }
+
     private static List<KodelZbrojaBook.Zbroja> armour() {
         List<KodelZbrojaBook.Zbroja> out = new ArrayList<>();
         for (Map.Entry<Identifier, KoperItemData> entry : ContentRegistry.getAllItemData().entrySet()) {
@@ -71,7 +80,7 @@ public final class KodelFullpackClientAddon implements Runnable {
                 data.armorBones, data.renderBones != null ? new HashSet<>(data.renderBones) : null,
                 data.bonePlacement, data.tint, data.dyeable, data.armorAnimation,
                 data.itemScale != null ? data.itemScale : 0.9f,
-                data.itemOffset != null ? data.itemOffset : new float[] {0.5f, 0f, 0.5f}));
+                data.itemOffset != null ? data.itemOffset : new float[] {0f, 0f, 0f}));
         }
         return out;
     }

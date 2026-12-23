@@ -13,10 +13,16 @@ import net.minecraft.world.level.block.state.BlockState;
 
 // every factory-built pack block extends this. blocks that didn't ask for a brain return null
 // from newBlockEntity — LevelChunk null-checks it, so nothing is allocated for plain decoration
-public abstract class KoperBrainyBlock extends Block implements EntityBlock {
+public abstract class KoperBrainyBlock extends Block implements EntityBlock, com.koper.koper_lib.api.core.KoperStateOffset {
 
     protected KoperBrainyBlock(Properties props) {
         super(props);
+    }
+
+    @Override
+    public net.minecraft.world.phys.Vec3 koperStateOffset(BlockState state) {
+        var rule = com.koper.koper_lib.api.core.KoperPlacedOffset.rule(this);
+        return rule == null ? net.minecraft.world.phys.Vec3.ZERO : rule.offset(state);
     }
 
     // asked at call time, never cached. baking this into a final field would mean flipping

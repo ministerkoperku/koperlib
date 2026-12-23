@@ -1,5 +1,6 @@
 package com.koper.koper_lib.compat.create;
 
+import com.koper.koper_lib.physics.scope.KhysScope;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -50,9 +51,9 @@ public final class KenderFlywheelEvict {
     private static BlockEntity realBlockEntity(BlockPos pos) {
         var level = Minecraft.getInstance().level;
         if (level == null) return null;
-        com.koper.koper_lib.physics.KoperPhys.CLIENT_BLOCK_LOOKUP_BYPASS.set(true);
+        var lookupBypass = KhysScope.CLIENT_BLOCK_LOOKUP_BYPASS.enter();
         try { return level.getBlockEntity(pos); }
-        finally { com.koper.koper_lib.physics.KoperPhys.CLIENT_BLOCK_LOOKUP_BYPASS.set(false); }
+        finally { lookupBypass.close(); }
     }
 
     // drop whatever flywheel is still drawing at these world positions

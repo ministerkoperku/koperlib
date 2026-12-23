@@ -14,6 +14,9 @@ import java.util.Map;
 class KontraMovingBlockState extends MovingBlockRenderState
         implements com.koper.koper_lib.api.core.KenderMovingBlockContext {
 
+    private static final boolean CREATE_LOADED =
+        net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("create");
+
     private Map<BlockPos, BlockState> localMap;
     private Map<BlockPos, BlockEntity> localBlockEntities = Map.of();
     private BlockPos localPos; // local offset inside kontraktion
@@ -73,23 +76,27 @@ class KontraMovingBlockState extends MovingBlockRenderState
             localPos.getZ() + world.getZ() - blockPos.getZ());
     }
 
-    // raw neighbours, no occlusion filter — this identifies the SHAPE CONTEXT a model bakes against.
-    // two tanks with the same six neighbours produce identical geometry, so they can share one mesh.
     public long kenderNeighbourSignature() {
-        long h = 0xcbf29ce484222325L;
-        for (net.minecraft.core.Direction d : net.minecraft.core.Direction.values()) {
-            probe.set(localPos.getX() + d.getStepX(), localPos.getY() + d.getStepY(), localPos.getZ() + d.getStepZ());
-            BlockState n = localMap.get(probe);
-            h ^= n == null ? 0 : net.minecraft.world.level.block.Block.getId(n);
-            h *= 0x100000001b3L;
-            // ...except a create tank picks its walls from WHICH multiblock it joined, not from what
-            // block sits next to it. same six neighbours, different controller = different geometry,
-            // and without this the mesh cache hands the old lid to a tank that just got merged.
-            h ^= com.koper.koper_lib.compat.create.KontraMultiSniffer.controllerHash(localBlockEntities.get(probe));
-            h *= 0x100000001b3L;
-        }
-        h ^= com.koper.koper_lib.compat.create.KontraMultiSniffer.controllerHash(localBlockEntities.get(localPos));
-        return h * 0x100000001b3L;
+        long hash = 0xcbf29ce484222325L;
+        // Create tests for a blocker one cell in front of each connected-texture neighbour,
+        // including the diagonal neighbours. Those queries reach all eight corners.
+        for (int dx = -1; dx <= 1; dx++)
+            for (int dy = -1; dy <= 1; dy++)
+                for (int dz = -1; dz <= 1; dz++) {
+                    probe.set(localPos.getX() + dx, localPos.getY() + dy, localPos.getZ() + dz);
+                    BlockState state = localMap.get(probe);
+                    hash = mix(hash, state == null ? 0 : net.minecraft.world.level.block.Block.getId(state));
+                    if (CREATE_LOADED) {
+                        BlockEntity entity = localBlockEntities.get(probe);
+                        hash = mix(hash, com.koper.koper_lib.compat.create.KontraMultiSniffer.controllerHash(entity));
+                        hash = mix(hash, com.koper.koper_lib.compat.create.CreateClientBlockEntityUpdates.copycatMaterialId(entity));
+                    }
+                }
+        return hash;
+    }
+
+    private static long mix(long hash, long value) {
+        return (hash ^ value) * 0x100000001b3L;
     }
 
     @Override
@@ -99,15 +106,7 @@ class KontraMovingBlockState extends MovingBlockRenderState
     public BlockState getBlockState(BlockPos neighborWorld) {
         BlockPos.MutableBlockPos neighborLocal = toLocal(neighborWorld);
         if (neighborLocal.equals(localPos)) return blockState;
-        BlockState n = localMap.get(neighborLocal);
-        if (n == null) return Blocks.AIR.defaultBlockState();
-        // same block next door: hand it over untouched. this is the query create's tank uses to decide
-        // it merged, and the one skipRendering uses to hide the shared wall — exactly like glass does
-        // in the world. blanking it to air is why a stack of tanks stayed a stack of separate tanks.
-        if (n.getBlock() == blockState.getBlock()) return n;
-        // F6 fix: non-occluding blocks (flowers, glass, fences, leaves) can't hide faces
-        // returning them as-is makes shouldRenderFace cull the face even though it's see-through
-        return n.canOcclude() ? n : Blocks.AIR.defaultBlockState();
+        return localMap.getOrDefault(neighborLocal, Blocks.AIR.defaultBlockState());
     }
 
     // MovingBlockRenderState hardcodes `return null` here — pistons push dumb blocks, so vanilla
@@ -118,5 +117,13 @@ class KontraMovingBlockState extends MovingBlockRenderState
     @Override
     public BlockEntity getBlockEntity(BlockPos neighborWorld) {
         return localBlockEntities.get(toLocal(neighborWorld));
+    }
+
+    // the vanilla answer is white while biome is unset, and the giant bake never sets it
+    @Override
+    public int getBlockTint(BlockPos worldPos, net.minecraft.world.level.ColorResolver resolver) {
+        var level = net.minecraft.client.Minecraft.getInstance().level;
+        if (level == null) return super.getBlockTint(worldPos, resolver);
+        return level.getBlockTint(worldPos, resolver);
     }
 }

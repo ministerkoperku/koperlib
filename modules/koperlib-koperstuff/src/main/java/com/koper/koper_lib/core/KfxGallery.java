@@ -150,8 +150,41 @@ public final class KfxGallery {
         }
     }
 
-    private static void play(ServerLevel level, String graph, Vec3 start, Vec3 end, long seed) {
-        KfxApi.play(level, new KfxPlayRequest(graph, Map.of(),
+    // id, size, height or 0 for a point, intensity, variant
+    private record Deep(String fx, double size, double height, double intensity, int variant) {}
+    private static final java.util.Map<String, Deep> DEEP = new java.util.LinkedHashMap<>();
+    static {
+        DEEP.put("campfire", new Deep("fire", 0.55, 0, 1, 0));
+        DEEP.put("bonfire", new Deep("fire", 1.5, 5, 1.6, 0));
+        DEEP.put("smoke", new Deep("smoke", 1.0, 5, 1, 0));
+        DEEP.put("jet", new Deep("jet", 0.45, 5, 1, 0));
+        DEEP.put("afterburner", new Deep("jet", 0.4, 5, 1.2, 1));
+        DEEP.put("explosion", new Deep("explosion", 3.2, 0, 1, 0));
+        DEEP.put("plasma", new Deep("plasma", 1.1, 0, 1, 0));
+        DEEP.put("singularity", new Deep("singularity", 2.4, 0, 1, 0));
+        DEEP.put("frostfire", new Deep("koperstuff:frostfire", 0.8, 3.2, 1, 0));
+        DEEP.put("shockwave", new Deep("shockwave", 6, 0, 1, 0));
+    }
+    private static boolean declaredDeep;
+
+    public static java.util.Set<String> deepNames() { return java.util.Collections.unmodifiableSet(DEEP.keySet()); }
+
+    // Plays one raymarched effect at a point; tall ones grow along axis.
+    public static com.koper.koper_lib.kfx.runtime.KfxHandle spawnDeep(ServerLevel level, String name, Vec3 at, Vec3 axis) {
+        Deep deep = DEEP.get(name);
+        if (deep == null) throw new IllegalArgumentException("unknown deep effect " + name + ", have " + DEEP.keySet());
+        if (!declaredDeep) {
+            DEEP.forEach((id, d) -> KfxApi.declareGraph(KfxApi.graph("koperstuff:gallery_deep_" + id)
+                .node("fx", "koper_lib:render/fx").text("fx", d.fx().contains(":") ? d.fx() : "koper_lib:deep/" + d.fx()).number("size", d.size())
+                    .number("intensity", d.intensity()).integer("variant", d.variant()).integer("count", 90).end()
+                .output("fx").budget(90, LIFETIME).build()));
+            declaredDeep = true;
+        }
+        return play(level, "koperstuff:gallery_deep_" + name, at, at.add(axis.scale(deep.height())), 500 + name.hashCode());
+    }
+
+    private static com.koper.koper_lib.kfx.runtime.KfxHandle play(ServerLevel level, String graph, Vec3 start, Vec3 end, long seed) {
+        return KfxApi.play(level, new KfxPlayRequest(graph, Map.of(),
             new KfxAnchor.World(start, new Vec3(0, 1, 0), KfxMissingPolicy.KILL),
             new KfxAnchor.World(end, new Vec3(0, 1, 0), KfxMissingPolicy.KILL), seed));
     }

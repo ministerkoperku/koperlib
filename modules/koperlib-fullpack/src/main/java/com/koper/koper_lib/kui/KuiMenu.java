@@ -83,6 +83,19 @@ public class KuiMenu extends AbstractContainerMenu {
         computing = false;
     }
 
+    boolean canTakeResult() {
+        if (recipes == null) return true; // the client only sees the preview, the server decides
+        ItemStack shown = result.getItem(0).copy();
+        recompute();
+        return !shown.isEmpty() && ItemStack.matches(shown, result.getItem(0));
+    }
+
+    // gathering a full stack by double click must not pull previews out of the output
+    @Override
+    public boolean canTakeItemForPickAll(ItemStack carried, Slot slot) {
+        return !(slot instanceof KuiResultSlot) && super.canTakeItemForPickAll(carried, slot);
+    }
+
     // called when the player pulls the result out — burn the inputs + tell the script
     public void onResultTaken(Player player) {
         if (recipes == null) return;
@@ -101,6 +114,17 @@ public class KuiMenu extends AbstractContainerMenu {
         return input.stillValid(player);
     }
 
+    // slot by slot, full ones first: merging looks at no mayPlace, so an output in the range would take items
+    private boolean moveToInputs(ItemStack stack, int craftEnd) {
+        boolean moved = false;
+        for (boolean empty : new boolean[] {false, true})
+            for (int i = 0; i < craftEnd && !stack.isEmpty(); i++) {
+                Slot slot = this.slots.get(i);
+                if (!(slot instanceof KuiResultSlot) && slot.hasItem() != empty) moved |= moveItemStackTo(stack, i, i + 1, false);
+            }
+        return moved;
+    }
+
     @Override
     public ItemStack quickMoveStack(Player player, int index) {
         int craftEnd = inputSlots + outputSlots; // player inv starts here
@@ -109,14 +133,15 @@ public class KuiMenu extends AbstractContainerMenu {
         if (slot != null && slot.hasItem()) {
             ItemStack stack = slot.getItem();
             moved = stack.copy();
-            if (index < inputSlots) {
+            // by the slot itself: a layout may list its output above its inputs
+            if (index < craftEnd && !(slot instanceof KuiResultSlot)) {
                 if (!moveItemStackTo(stack, craftEnd, this.slots.size(), false)) return ItemStack.EMPTY;
             } else if (index < craftEnd) {
                 // shift-took the result -> push to inventory then consume the inputs
                 if (!moveItemStackTo(stack, craftEnd, this.slots.size(), true)) return ItemStack.EMPTY;
                 onResultTaken(player);
             } else {
-                if (!moveItemStackTo(stack, 0, inputSlots, false)) return ItemStack.EMPTY;
+                if (!moveToInputs(stack, craftEnd)) return ItemStack.EMPTY;
             }
             if (stack.isEmpty()) slot.set(ItemStack.EMPTY);
             else slot.setChanged();

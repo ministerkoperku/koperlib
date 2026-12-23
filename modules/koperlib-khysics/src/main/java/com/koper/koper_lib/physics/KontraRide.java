@@ -26,6 +26,8 @@ public final class KontraRide {
         // legitimately redirecting the walk along a tilted deck
         public boolean hitX, hitZ;
         public long kontraId;
+        // a kontra that shoved the entity sideways this move (not the floor it stands on)
+        public long pushId;
         public float[] obbRot;
     }
 
@@ -158,30 +160,29 @@ public final class KontraRide {
 
         List<KItem> ks = new ArrayList<>();
         long ignore = IGNORE_KONTRA.get();
-        for (var e : KoperPhys.all().entrySet()) {
-            if (ignore != 0L && e.getKey() == ignore) continue;
-            KontraEntry d = e.getValue();
-            if (d.aligned) continue; // parked on-grid = real solid blocks via BlockCollisions, SAT off
-            if (!d.levelKey().equals(levelKey)) continue;
-            float[] pos = KoperPhys.getCachedPos(e.getKey());
-            float[] rot = KoperPhys.getCachedRot(e.getKey());
-            if (pos == null || rot == null) continue;
-            double dx = ex - pos[0], dy = ey - pos[1], dz = ez - pos[2];
+        final double fx = ex, fy = ey, fz = ez;
+        KhysBodyBuckets.forEachNear(sl, ex, ey, ez, 2.0 + ownLength, (id, d) -> {
+            if (ignore != 0L && id == ignore) return true;
+            if (d.aligned) return true; // parked on-grid = real solid blocks via BlockCollisions, SAT off
+            if (!d.levelKey().equals(levelKey)) return true;
+            float[] pos = KoperPhys.getCachedPos(id);
+            float[] rot = KoperPhys.getCachedRot(id);
+            if (pos == null || rot == null) return true;
+            double dx = fx - pos[0], dy = fy - pos[1], dz = fz - pos[2];
             double reach = d.cachedRadius + 2.0 + ownLength;
-            if (dx * dx + dy * dy + dz * dz > reach * reach) continue;
+            if (dx * dx + dy * dy + dz * dz > reach * reach) return true;
 
-            double[] le = invRot(ex - pos[0], ey - pos[1], ez - pos[2], rot);
+            double[] le = invRot(fx - pos[0], fy - pos[1], fz - pos[2], rot);
             List<VoxelShape> shapes = new ArrayList<>();
-            for (var be : d.blockOffsets.entrySet()) {
-                float[] o = be.getValue();
-                if (o == null) continue;
+            d.forEachBlockNear(le[0], le[1], le[2], cullR + 1.0, (local, o) -> {
                 double ddx = o[0] - le[0], ddy = o[1] - le[1], ddz = o[2] - le[2];
-                if (ddx * ddx + ddy * ddy + ddz * ddz > cullSq) continue;
-                var subs = d.shapeAt(be.getKey());
-                for (AABB s : subs) shapes.add(Shapes.create(s.move(o[0] - 0.5, o[1] - 0.5, o[2] - 0.5)));
-            }
-            if (!shapes.isEmpty()) ks.add(new KItem(e.getKey(), pos, rot, shapes));
-        }
+                if (ddx * ddx + ddy * ddy + ddz * ddz > cullSq) return;
+                var dynamic = com.koper.koper_lib.compat.create.KoperCreateCollisionShapes.forBody(entity, id, local, d.blocks.get(local));
+                for (AABB s : dynamic != null ? dynamic : d.shapeAt(local)) shapes.add(Shapes.create(s.move(o[0] - 0.5, o[1] - 0.5, o[2] - 0.5)));
+            });
+            if (!shapes.isEmpty()) ks.add(new KItem(id, pos, rot, shapes));
+            return true;
+        });
         return ks.isEmpty() ? null : resolveWithDepen(entity, box, worldDelta, ks, sideCap, floorDepen);
     }
 
@@ -245,17 +246,51 @@ public final class KontraRide {
                                      double sx, double sy, double sz, boolean allowFloorSnap) {
         Depen pre = depenetrate(sx, sy, sz, eb, solids);
         double px = sx + pre.x, py = sy + pre.y, pz = sz + pre.z;
-        Vec3 walkDelta = adaptWalkDelta(entity, ownDelta, eb, px, py, pz, solids, pre.groundId != 0);
+        // standing on a floor that holds you, gravity is taken by the floor. swept into a tilted deck it was
+        // deflected along the slope instead: everything standing still crept downhill (0.027 blocks a tick
+        // at 20 degrees) until it walked off the edge, and the server and client crept apart (owner: teleports
+        // on tilted bodies). steeper than a stable floor, things still slide
+        boolean flyingNow = entity instanceof Player fp && fp.getAbilities().flying;
+        // swimming rises a few hundredths a tick: under the snap's 0.05 threshold, so the snap pulled every
+        // swimmer back onto the floor of a pool on a body (owner: could not swim up from the bottom).
+        // vanilla neither snaps nor holds anything to the floor in a liquid
+        boolean inLiquid = entity.isInWater() || entity.isInLava();
+        boolean heldByFloor = false;
+        if (ownDelta.y < 0.0 && !flyingNow && !inLiquid) {
+            SupportPoint held = bestSupport(px, py, pz, eb, solids, true);
+            heldByFloor = held != null && held.stable;
+            // held, gravity stops; but the floor counts as holding up to a quarter block under the feet, so
+            // whatever gap the feet landed with stayed: a player landing on a rising balloon stood 0.1 above
+            // its deck for the rest of the flight. close the gap, the sweep below stops on the floor
+            // along the floor's normal, not straight down: straight down into a tilted deck slides along it
+            if (heldByFloor) {
+                double gap = Math.min(Math.max(0.0, supportGap(px, py, pz, eb, held) - CONTACT_SLOP), -ownDelta.y);
+                double along = gap * Math.abs(held.ny);
+                ownDelta = new Vec3(ownDelta.x - held.nx * along, -held.ny * along, ownDelta.z - held.nz * along);
+            }
+        }
+        Vec3 walkDelta = inLiquid ? ownDelta : adaptWalkDelta(entity, ownDelta, eb, px, py, pz, solids, pre.groundId != 0);
         Depen move = sweepSlide(px, py, pz, eb, walkDelta.x, walkDelta.y, walkDelta.z, solids);
         boolean hitX = Math.abs(move.x - walkDelta.x) > 0.01;
         boolean hitZ = Math.abs(move.z - walkDelta.z) > 0.01;
+        if ((hitX || hitZ) && !flyingNow && !inLiquid) {
+            Depen stepped = stepUp(entity, px, py, pz, eb, walkDelta, move, solids,
+                    heldByFloor || pre.groundId != 0 || entity.onGround());
+            if (stepped != null) {
+                move = stepped;
+                hitX = Math.abs(move.x - walkDelta.x) > 0.01;
+                hitZ = Math.abs(move.z - walkDelta.z) > 0.01;
+            }
+        }
         px += move.x; py += move.y; pz += move.z;
         Depen post = depenetrate(px, py, pz, eb, solids);
         px += post.x; py += post.y; pz += post.z;
 
         Depen snap = new Depen();
         boolean flying = entity instanceof Player p && p.getAbilities().flying;
-        boolean wantsSnap = allowFloorSnap && !flying && ownDelta.y <= 0.05
+        // the snap is a sweep straight down: on a tilted floor it slides along it like gravity did. a floor
+        // that already holds the entity needs no snap
+        boolean wantsSnap = allowFloorSnap && !flying && !heldByFloor && !inLiquid && ownDelta.y <= 0.05
                 && (ridingFresh(entity) || pre.groundId != 0 || move.groundId != 0 || post.groundId != 0);
         if (wantsSnap && pre.groundId == 0 && move.groundId == 0 && post.groundId == 0) {
             snap = sweepSlide(px, py, pz, eb, 0.0, -FLOOR_SNAP, 0.0, solids);
@@ -277,13 +312,14 @@ public final class KontraRide {
                 : (post.groundId != 0 ? post.groundId
                 : (snap.groundId != 0 ? snap.groundId
                 : (pre.pushId != 0 ? pre.pushId : (move.pushId != 0 ? move.pushId : (post.pushId != 0 ? post.pushId : snap.pushId))))));
+        r.pushId = sidePush(pre) != 0 ? sidePush(pre) : (sidePush(move) != 0 ? sidePush(move) : sidePush(post));
         r.obbRot = pre.groundRot != null ? pre.groundRot
                 : (move.groundRot != null ? move.groundRot : (post.groundRot != null ? post.groundRot : snap.groundRot));
         // grounded is a STATE, not a motion side effect. walking parallel to a tilted deck makes
         // zero floor hits (the walk delta is projected onto the plane), so motion-based ground
         // stayed false → vanilla used AIR acceleration (5x slower, the snail walk) and refused
         // jumps. if a stable surface carries the feet right now, we are standing on it. period.
-        if (!r.onGround && !flying && ownDelta.y <= 0.05) {
+        if (!r.onGround && !flying && !inLiquid && ownDelta.y <= 0.05) {
             SupportPoint sp = bestSupport(px, py, pz, eb, solids, true);
             if (sp != null && sp.stable) {
                 r.onGround = true;
@@ -292,6 +328,44 @@ public final class KontraRide {
             }
         }
         return r;
+    }
+
+    // stairs and slabs on a body. a parked deck is real blocks and vanilla steps up them; a moving or turned
+    // one goes through this solve, which stopped at every stair like at a wall (owner 2026-11-28: on his
+    // sailing ship he had to jump up every step). vanilla's way: up by the step height, across, back down
+    // onto what is there. taken only when it gets further across than the plain move and lands on something
+    private static Depen stepUp(Entity entity, double px, double py, double pz, EntityBox eb, Vec3 walk,
+                                Depen plain, List<Solid> solids, boolean grounded) {
+        double height = entity.maxUpStep();
+        if (height <= 0.0 || !grounded || walk.y > 0.05) return null;
+        double[] up = eb.rotated ? eb.basis[1] : WORLD_BASIS[1];
+        double along = walk.x * up[0] + walk.y * up[1] + walk.z * up[2];
+        double fx = walk.x - up[0] * along, fy = walk.y - up[1] * along, fz = walk.z - up[2] * along;
+        double flat = Math.sqrt(fx * fx + fy * fy + fz * fz);
+        if (flat < 1.0e-4) return null;
+        Depen rise = sweepSlide(px, py, pz, eb, up[0] * height, up[1] * height, up[2] * height, solids);
+        double risen = rise.x * up[0] + rise.y * up[1] + rise.z * up[2];
+        if (risen < 0.05) return null;
+        double ax = px + rise.x, ay = py + rise.y, az = pz + rise.z;
+        Depen across = sweepSlide(ax, ay, az, eb, fx, fy, fz, solids);
+        double bx = ax + across.x, by = ay + across.y, bz = az + across.z;
+        double drop = risen + 0.01;
+        Depen down = sweepSlide(bx, by, bz, eb, -up[0] * drop, -up[1] * drop, -up[2] * drop, solids);
+        // stopped on the way down = feet on the step. the sweep does not always name it as ground
+        double fell = -(down.x * up[0] + down.y * up[1] + down.z * up[2]);
+        if (down.groundId == 0 && fell > drop - 1.0e-3) return null;
+        double gainStep = (across.x * fx + across.y * fy + across.z * fz) / flat;
+        double gainPlain = (plain.x * fx + plain.y * fy + plain.z * fz) / flat;
+        if (gainStep <= gainPlain + 1.0e-3) return null;
+        Depen out = new Depen();
+        out.x = rise.x + across.x + down.x;
+        out.y = rise.y + across.y + down.y;
+        out.z = rise.z + across.z + down.z;
+        out.groundId = down.groundId != 0 ? down.groundId : plain.groundId != 0 ? plain.groundId : RIDDEN_DECK.get();
+        out.groundRot = down.groundRot;
+        out.pushId = across.pushId;
+        out.ceiling = rise.ceiling || across.ceiling;
+        return out;
     }
 
     // support normal per entity survives a few dropped probes — the probe flickering off for one
@@ -304,6 +378,9 @@ public final class KontraRide {
         if (!(entity instanceof Player p) || p.getAbilities().flying) return delta;
         double horizSq = delta.x * delta.x + delta.z * delta.z;
         if (horizSq < 1.0e-8 || Math.abs(delta.y) > 0.12) return delta;
+        // going up is never walking: a ladder climbs at 0.118 a tick, under the 0.12 above, and laying it on
+        // the floor ate the whole climb on a moving body (owner 2026-11-28: a ladder on his ship let go)
+        if (delta.y > 0.0 || p.onClimbable()) return delta;
         SupportPoint support = bestSupport(ex, ey, ez, eb, solids, true);
         if (support == null) {
             if (!alreadyGrounded && !entity.onGround()) return delta;
@@ -357,6 +434,14 @@ public final class KontraRide {
             }
         }
         return best;
+    }
+
+    // how far the feet are above the support's top, along the entity's up
+    private static double supportGap(double ex, double ey, double ez, EntityBox eb, SupportPoint support) {
+        double[] up = eb.rotated ? eb.basis[1] : WORLD_BASIS[1];
+        double[] top = solidPoint(support.solid, support.local);
+        double feet = ex * up[0] + ey * up[1] + ez * up[2] - entityRadiusOn(eb, up[0], up[1], up[2]);
+        return feet - (top[0] * up[0] + top[1] * up[1] + top[2] * up[2]);
     }
 
     private static SupportPoint supportLocal(double ex, double ey, double ez, EntityBox eb, Solid s,
@@ -528,44 +613,76 @@ public final class KontraRide {
     private static List<AABB> mergedLocalBoxes(List<VoxelShape> shapes) {
         List<AABB> boxes = new ArrayList<>();
         for (VoxelShape vs : shapes) boxes.addAll(vs.toAabbs());
-        if (boxes.size() < 2) return boxes;
+        return mergedBoxes(boxes);
+    }
 
+    // restarting the whole pair scan after every merge was cubic. a few hundred boxes of a micro floor under
+    // one player's feet is tens of millions of comparisons a move, on the client and on the server, which
+    // took a floor you walk on from 1100 fps to 10. per axis: sort so that boxes in one row sit side by
+    // side, then merge along the row. a merge on one axis can line up rows on another, so it goes round
+    static List<AABB> mergedBoxes(List<AABB> boxes) {
+        if (boxes.size() < 2) return boxes;
+        List<AABB> out = new ArrayList<>(boxes);
         boolean changed;
         do {
             changed = false;
-            outer:
-            for (int i = 0; i < boxes.size(); i++) {
-                AABB a = boxes.get(i);
-                for (int j = i + 1; j < boxes.size(); j++) {
-                    AABB merged = tryMerge(a, boxes.get(j));
-                    if (merged == null) continue;
-                    boxes.set(i, merged);
-                    boxes.remove(j);
-                    changed = true;
-                    break outer;
-                }
+            for (int axis = 0; axis < 3; axis++) {
+                int before = out.size();
+                out = mergedAlong(out, axis);
+                changed |= out.size() != before;
             }
-        } while (changed);
-        return boxes;
+        } while (changed && out.size() > 1);
+        return out;
     }
 
-    private static AABB tryMerge(AABB a, AABB b) {
-        if (same(a.minY, b.minY) && same(a.maxY, b.maxY) && same(a.minZ, b.minZ) && same(a.maxZ, b.maxZ)
-                && touches(a.minX, a.maxX, b.minX, b.maxX)) {
-            return new AABB(Math.min(a.minX, b.minX), a.minY, a.minZ,
-                    Math.max(a.maxX, b.maxX), a.maxY, a.maxZ);
+    private static double low(AABB box, int axis) {
+        return axis == 0 ? box.minX : axis == 1 ? box.minY : box.minZ;
+    }
+
+    private static double high(AABB box, int axis) {
+        return axis == 0 ? box.maxX : axis == 1 ? box.maxY : box.maxZ;
+    }
+
+    private static long bucket(double value) {
+        return Math.round(value / (MERGE_EPS * 2.0));
+    }
+
+    private static List<AABB> mergedAlong(List<AABB> boxes, int axis) {
+        int u = (axis + 1) % 3, v = (axis + 2) % 3;
+        boxes.sort((a, b) -> {
+            int order = Long.compare(bucket(low(a, u)), bucket(low(b, u)));
+            if (order == 0) order = Long.compare(bucket(high(a, u)), bucket(high(b, u)));
+            if (order == 0) order = Long.compare(bucket(low(a, v)), bucket(low(b, v)));
+            if (order == 0) order = Long.compare(bucket(high(a, v)), bucket(high(b, v)));
+            return order != 0 ? order : Double.compare(low(a, axis), low(b, axis));
+        });
+        List<AABB> out = new ArrayList<>(boxes.size());
+        AABB run = boxes.get(0);
+        for (int i = 1; i < boxes.size(); i++) {
+            AABB next = boxes.get(i);
+            AABB merged = tryMerge(run, next, axis);
+            if (merged != null) {
+                run = merged;
+            } else {
+                out.add(run);
+                run = next;
+            }
         }
-        if (same(a.minX, b.minX) && same(a.maxX, b.maxX) && same(a.minZ, b.minZ) && same(a.maxZ, b.maxZ)
-                && touches(a.minY, a.maxY, b.minY, b.maxY)) {
-            return new AABB(a.minX, Math.min(a.minY, b.minY), a.minZ,
-                    a.maxX, Math.max(a.maxY, b.maxY), a.maxZ);
-        }
-        if (same(a.minX, b.minX) && same(a.maxX, b.maxX) && same(a.minY, b.minY) && same(a.maxY, b.maxY)
-                && touches(a.minZ, a.maxZ, b.minZ, b.maxZ)) {
-            return new AABB(a.minX, a.minY, Math.min(a.minZ, b.minZ),
-                    a.maxX, a.maxY, Math.max(a.maxZ, b.maxZ));
-        }
-        return null;
+        out.add(run);
+        return out;
+    }
+
+    private static AABB tryMerge(AABB a, AABB b, int axis) {
+        int u = (axis + 1) % 3, v = (axis + 2) % 3;
+        if (!same(low(a, u), low(b, u)) || !same(high(a, u), high(b, u))
+                || !same(low(a, v), low(b, v)) || !same(high(a, v), high(b, v))
+                || !touches(low(a, axis), high(a, axis), low(b, axis), high(b, axis))) return null;
+        double from = Math.min(low(a, axis), low(b, axis)), to = Math.max(high(a, axis), high(b, axis));
+        return switch (axis) {
+            case 0 -> new AABB(from, a.minY, a.minZ, to, a.maxY, a.maxZ);
+            case 1 -> new AABB(a.minX, from, a.minZ, a.maxX, to, a.maxZ);
+            default -> new AABB(a.minX, a.minY, from, a.maxX, a.maxY, to);
+        };
     }
 
     private static boolean same(double a, double b) {
@@ -574,6 +691,10 @@ public final class KontraRide {
 
     private static boolean touches(double aMin, double aMax, double bMin, double bMax) {
         return aMax + MERGE_EPS >= bMin && bMax + MERGE_EPS >= aMin;
+    }
+
+    private static long sidePush(Depen d) {
+        return d.pushId != d.groundId ? d.pushId : 0L;
     }
 
     private static final class Depen {

@@ -4,6 +4,7 @@ use glam::{Quat, Vec3};
 use rapier3d::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 use crate::obb::Obb;
+use crate::hull::{self, HullBook, HullCell};
 use crate::sections::{self, SectionStore};
 
 // ── khys debug logger ────────────────────────────────────────────────────────
@@ -25,7 +26,30 @@ const KHYS_VALIDATE_ISLANDS: bool = true;
 // solver cost, so it is the first dial to turn when [KhysProfile] says "solver". 16 is what killed
 // the visible bearing wobble; anything lower needs a wobble check on a real car
 const JOINT_SOLVER_ITERS: usize = 16;
+// sweeps over the joints per solver pass. a light part held between two joints (bearing rotor
+// under a suspension) sags 6 degrees at 1, 1.5 at 4, 0.7 at 8, 0.3 at 16
+const JOINT_SWEEPS: usize = 8;
+// the most one blow (a fist, a hammer, a blast) may add to a body's speed, blocks/s. the callers size
+// their impulse for whole blocks, and a scrap plate of 8 grams left at 1700
+const MAX_BLOW_SPEED: f32 = 40.0;
+// how far ahead of a moving body terrain is asked for, blocks
+const LOOK_AHEAD_MAX: f32 = 96.0;
+// sweeps do not replace mass: the same sag is 0.002 rad when that light part weighs 3 kg instead
+// of 0.6, which no affordable sweep count reaches (32 sweeps cost a small ship 0.75 ms a step).
+// a part that sits between two joints should not be much lighter than what it carries
 static KHYS_LOG: std::sync::OnceLock<std::sync::Mutex<std::fs::File>> = std::sync::OnceLock::new();
+
+// koperlib_khys_slow.log in the server folder, always on: it is written only when a step is slow
+pub fn slow_terrain_log(args: std::fmt::Arguments) {
+    static LOG: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    let Some(cell) = LOG.get_or_init(|| std::fs::OpenOptions::new().create(true).append(true)
+        .open("koperlib_khys_slow.log").ok().map(std::sync::Mutex::new)) else { return };
+    if let Ok(mut f) = cell.lock() {
+        use std::io::Write;
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let _ = writeln!(f, "{secs} {args}");
+    }
+}
 
 pub fn khys_log(args: std::fmt::Arguments) {
     if !KHYS_DEBUG && !KHYS_VALIDATE_ISLANDS { return; }
@@ -54,6 +78,7 @@ pub enum PhysicsCmd {
     ApplyImpulse { id: i64, imp: [f32; 3] },
     ApplyImpulseGroup { id: i64, imp: [f32; 3] },
     ApplyImpulseAtPoint { id: i64, imp: [f32; 3], point: [f32; 3] },
+    ApplyLocalImpulseAtPoint { id: i64, imp: [f32; 3], point: [f32; 3] },
     SetBlockMaterials { id: i64, materials: Vec<[f32; 15]> },
     SetBlockShapes { id: i64, shapes: Vec<[f32; 11]> },
     SetVelocity  { id: i64, v: [f32; 3] },
@@ -70,9 +95,9 @@ pub enum PhysicsCmd {
     SetFluids(Vec<[i32; 4]>),
     // full 16^3 occupancy bitset for one section — Java streams these when we report them missing.
     // upload BEFORE the spawn cmd in the same batch = terrain is there for the very first step.
-    UploadSection { pos: [i32; 3], bits: Box<[u64; 64]> },
+    UploadSection { pos: [i32; 3], bits: Box<[u64; 64]>, shapes: HashMap<u16, Vec<[f32; 6]>> },
     // one world cell flipped (block placed/broken) — no-op if we don't cache that section
-    SetTerrainBlock { pos: [i32; 3], solid: bool },
+    SetTerrainBlock { pos: [i32; 3], solid: bool, boxes: Vec<[f32; 6]> },
     SelfRight { id: i64 },
     SetGravity { gx: f32, gy: f32, gz: f32 },
     SetSleepAllowed { id: i64, allowed: bool },
@@ -89,7 +114,12 @@ pub enum PhysicsCmd {
     // local (block-offset) space, axis shared by both local frames (kontras spawn unrotated)
     CreateRevoluteJoint { joint_id: i64, a: i64, b: i64, anchor_a: [f32; 3], anchor_b: [f32; 3], axis: [f32; 3] },
     CreatePrismaticJoint { joint_id: i64, a: i64, b: i64, anchor_a: [f32; 3], anchor_b: [f32; 3], axis: [f32; 3] },
+    CreateRopeJoint { joint_id: i64, a: i64, b: i64, anchor_a: [f32; 3], anchor_b: [f32; 3], length: f32 },
     JointSetBladeHandedness { joint_id: i64, hand: f32 },
+    // body b's frame turned against body a's when they meet at this joint: v_b = turn * v_a. a joint is
+    // born with both frames alike, a welder that turned a machine onto a body standing another way needs
+    // this or the solver tears the joint across its axis on the first step
+    JointSetTurn { joint_id: i64, turn: [f32; 4] },
     JointSetMotor { joint_id: i64, target_vel: f32, max_force: f32 },
     JointSetMotorPosition { joint_id: i64, target_pos: f32, stiffness: f32, damping: f32, max_force: f32, force_based: bool },
     JointSetLimits { joint_id: i64, min: f32, max: f32 },
@@ -97,11 +127,18 @@ pub enum PhysicsCmd {
     DestroyJoint(i64),
     // water buoyancy volumes per block (jround key) — Java resends like aero. missing key = 1.0
     SetBuoyancy { id: i64, entries: Vec<([i32; 3], f32)> },
+    // air a hull holds: `cells` displace water like a full block that weighs nothing, `mouths` are the
+    // open cells right above them, where water comes in once they go under. body offsets, like blocks
+    // `volume`: water one air cell displaces, in mass units like buoyancy volumes
+    SetHullAir { id: i64, volume: f32, cells: Vec<[f32; 3]>, mouths: Vec<[f32; 3]> },
     SetWaterDensity(f32),
     // fluid occupancy bitset for one section — ONLY lands on already-uploaded sections, Java
     // sends it right after the solids upload of the same section
     UploadSectionFluids { pos: [i32; 3], bits: Box<[u64; 64]> },
     SetFluidBlock { pos: [i32; 3], fluid: bool },
+    // surfaces of a section's ice, slime and honey: (bit index -> [friction, restitution])
+    UploadSectionMaterials { pos: [i32; 3], materials: HashMap<u16, [f32; 2]> },
+    SetTerrainMaterial { pos: [i32; 3], material: Option<[f32; 2]> },
     // ── steady pushes and per-body knobs, the vehicle toolkit ──
     // a force + torque (world frame, through the centre of mass) re-applied EVERY step until replaced.
     // apply_force only lasts one 60Hz step, which is useless from a 20Hz server tick
@@ -111,11 +148,79 @@ pub enum PhysicsCmd {
     SetGravityScale { id: i64, scale: f32 },
     // multiplies what water pushes up on this body. 1 = normal, 0 = sinks like a stone
     SetBuoyancyScale { id: i64, scale: f32 },
+    SetHullMinBlocks(i32),
+    SetCellBuoyancy { id: i64, offset: [f32; 3], volume: f32 },
+    SetCellMaterial { id: i64, material: [f32; 15], shapes: Vec<[f32; 11]> },
+    SetFrozen { id: i64, frozen: bool },
     // hand this body to the Java pusher every step (see PUSHER)
     SetPushed { id: i64, on: bool },
+    SetNoContact { a: i64, b: i64, on: bool },
+    // the track a wagon runs on, world points of the rail base. deck = the kontra that carries it, 0 = world.
+    // no points = off the rails
+    SetRailBed { id: i64, deck: i64, up: f32, points: Vec<[f32; 3]> },
     // one block's weight changed without the block itself changing (ballast, a filled tank)
     SetBlockMass { id: i64, offset: [f32; 3], mass: f32 },
+    SpawnRagdoll { id: i64, bones: Vec<RagdollBone>, joints: Vec<RagdollJoint>, vel: [f32; 3], spin: [f32; 3], center: [f32; 3] },
+    RagdollImpulse { id: i64, vel: [f32; 3], spin: [f32; 3], center: [f32; 3] },
+    DestroyRagdoll { id: i64 },
 }
+
+/// One rigid bone of a ragdoll: a box with world pose and mass in kg.
+#[derive(Clone, Copy, Debug)]
+pub struct RagdollBone { pub half: [f32; 3], pub pos: [f32; 3], pub rot: [f32; 4], pub mass: f32 }
+
+/// Ball joint between two bones, anchors in each bone's local frame, swing limit in radians per axis.
+#[derive(Clone, Copy, Debug)]
+pub struct RagdollJoint { pub parent: usize, pub child: usize, pub anchor_parent: [f32; 3], pub anchor_child: [f32; 3], pub swing: f32 }
+
+struct Ragdoll { bones: Vec<RigidBodyHandle> }
+
+pub const IMPACT_STRIDE: usize = 12;
+const IMPACT_MIN_SPEED: f32 = 1.2;
+const MAX_PENDING_IMPACTS: usize = 64;
+
+/// One real physical collision above {@code IMPACT_MIN_SPEED} closing speed.
+/// {@code body_a} and {@code body_b} are positive kontra ids, negative ragdoll ids, or 0 for terrain.
+#[derive(Clone, Copy, Debug)]
+pub struct ImpactEvent {
+    pub body_a: i64,
+    pub body_b: i64,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub nx: f32,
+    pub ny: f32,
+    pub nz: f32,
+    pub impulse: f32,
+    pub speed: f32,
+}
+
+/// How an awake body moved right before the solver ran.
+#[derive(Clone, Copy)]
+struct PreVelocity { handle: RigidBodyHandle, lin: Vec3, ang: Vec3, com: Vec3 }
+
+#[derive(Default)]
+struct ImpactScratch {
+    awake: Vec<PreVelocity>,
+    // arena index of a body -> its place in `awake` + 1, 0 when it slept or never moves
+    slot:  Vec<u32>,
+    // arena index of a body -> kontra id, -ragdoll id or 0. filled only in steps that hit something
+    owner: Vec<i64>,
+}
+
+impl ImpactScratch {
+    fn before(&self, handle: Option<RigidBodyHandle>) -> Option<&PreVelocity> {
+        let slot = *self.slot.get(handle?.into_raw_parts().0 as usize)?;
+        if slot == 0 { None } else { self.awake.get(slot as usize - 1) }
+    }
+
+    fn owner(&self, handle: Option<RigidBodyHandle>) -> i64 {
+        handle.and_then(|h| self.owner.get(h.into_raw_parts().0 as usize).copied()).unwrap_or(0)
+    }
+}
+
+/// floats per bone in a ragdoll snapshot: position, rotation xyzw, linear and angular velocity
+pub const RAGDOLL_BONE_LEN: usize = 13;
 
 // ── the pusher: a Java callback run ON the physics thread, once per step per pushed body ─────────
 // ship mods are usually written around "physics calls me every physics tick with fresh state and I push". the
@@ -134,7 +239,8 @@ pub static PUSHER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 //  [33]     share of blocks in water 0..1              [34]     flags: 1 sleeping, 2 aligned, 4 parked
 //  [35..38] khysics' own force on it this step so far (water + aero + held push), world
 //  [38]     gravity scale                              [39]     buoyancy scale
-pub const BODY_STATE_LEN: usize = 40;
+//  [40]     hull flood 0..1: how much of the open hull air has taken on water
+pub const BODY_STATE_LEN: usize = 41;
 
 pub struct KontraSnap {
     pub pos: [f32; 3],
@@ -153,6 +259,10 @@ pub struct WorldSnapshot {
     pub missing_sections: Vec<[i32; 3]>,
     // joint_id -> [angle_or_pos, velocity_along_axis] — wheels read spin speed off this
     pub joints: HashMap<i64, [f32; 3]>,
+    // ragdoll_id -> RAGDOLL_BONE_LEN floats per bone, in spawn order
+    pub ragdolls: HashMap<i64, Vec<f32>>,
+    // physics steps taken when this snapshot was built
+    pub step: u64,
 }
 
 impl Default for WorldSnapshot {
@@ -161,6 +271,8 @@ impl Default for WorldSnapshot {
             kontras: HashMap::new(),
             missing_sections: Vec::new(),
             joints: HashMap::new(),
+            ragdolls: HashMap::new(),
+            step: 0,
         }
     }
 }
@@ -186,11 +298,320 @@ pub struct Fragment {
 }
 
 // contact filter: parts of one creation ignore each other, everything else collides as usual
-struct AssemblyHooks {
-    assembly: HashMap<RigidBodyHandle, u32>,
+struct AssemblyHooks<'a> {
+    assembly: &'a HashMap<RigidBodyHandle, u32>,
+    sections: &'a SectionStore,
+    // tyre colliders: the tyre radius, for the ledge ramp
+    wheels: &'a HashMap<ColliderHandle, f32>,
+    street: &'a HashMap<ColliderHandle, WheelStreetSupport>,
+    // wheels that met a ramp this step. the hook only reads, so the set sits behind a lock
+    // wheel -> the flat way out of the step face it ramped on this step
+    ramped: &'a std::sync::Mutex<HashMap<RigidBodyHandle, Vec3>>,
+    // wagons on rails, with the body their track lies on (None = the world)
+    rails: &'a HashMap<RigidBodyHandle, (Option<RigidBodyHandle>, &'a RailBed)>,
 }
 
-impl PhysicsHooks for AssemblyHooks {
+// the line of track under a wagon. its rails carry it, so nothing under that line can be in its way: the
+// nose of a long floor ran into the bank of a ramp before the wheels got there to lift it
+pub struct RailBed {
+    pub deck: i64,
+    pub up: f32,
+    pub points: Vec<Vec3>,
+}
+
+// the track block itself and whatever stands no higher
+const RAIL_BED_SLACK: f32 = 0.5;
+// sideways reach from the line, wide enough for the bed under any wagon
+const RAIL_BED_REACH: f32 = 6.0;
+
+impl RailBed {
+    fn carries(&self, point: Vec3) -> bool {
+        let mut best = (RAIL_BED_REACH * RAIL_BED_REACH, None);
+        for pair in self.points.windows(2) {
+            let along = pair[1] - pair[0];
+            let flat = along.x * along.x + along.z * along.z;
+            let off = point - pair[0];
+            let t = if flat < 1.0e-8 { 0.0 } else { ((off.x * along.x + off.z * along.z) / flat).clamp(0.0, 1.0) };
+            let at = pair[0] + along * t;
+            let away = (point.x - at.x).powi(2) + (point.z - at.z).powi(2);
+            if away < best.0 { best = (away, Some(at.y)); }
+        }
+        best.1.is_some_and(|y| (point.y - y) * self.up < RAIL_BED_SLACK)
+    }
+}
+
+// Prediction reaches the continuous street surface without changing the physical tyre radius.
+const WHEEL_STREET_MARGIN: f32 = 0.56;
+
+struct WheelStreetSupport {
+    center: Vec3,
+    point: Vec3,
+    normal: Vec3,
+    offset: Vec3,
+}
+
+fn terrain_column_top(sections: &SectionStore, x: f32, z: f32, low: f32, high: f32, obstacle_high: f32) -> Option<f32> {
+    let wx = x.floor() as i32;
+    let wz = z.floor() as i32;
+    let mut top: Option<f32> = None;
+    let mut occupied_top = f32::NEG_INFINITY;
+    for wy in low.floor() as i32 - 1..=obstacle_high.floor() as i32 {
+        let section = sections.sections.get(&[wx.div_euclid(16), wy.div_euclid(16), wz.div_euclid(16)])?;
+        let (lx, ly, lz) = (wx.rem_euclid(16), wy.rem_euclid(16), wz.rem_euclid(16));
+        let mut consider = |y: f32| {
+            if y >= low && y <= high && !sections.solid_point_at(Vec3::new(x, y + 0.002, z)) {
+                top = Some(top.map_or(y, |old| old.max(y)));
+            }
+        };
+        if section.get(lx, ly, lz) {
+            let y = wy as f32 + 1.0;
+            if y >= low { occupied_top = occupied_top.max(y); }
+            consider(y);
+        }
+        if let Some(boxes) = section.shapes.get(&(((ly * 16 + lz) * 16 + lx) as u16)) {
+            let (ix, iz) = (x - wx as f32, z - wz as f32);
+            for b in boxes {
+                let (min_y, max_y) = (wy as f32 + b[1], wy as f32 + b[4]);
+                if max_y >= low && min_y <= obstacle_high {
+                    // Thin rails can miss every sample ray but still block the tyre.
+                    if b[0] > 0.0 || b[2] > 0.0 || b[3] < 1.0 || b[5] < 1.0 { return None; }
+                    occupied_top = occupied_top.max(max_y);
+                }
+                if ix >= b[0] && ix <= b[3] && iz >= b[2] && iz <= b[5] { consider(wy as f32 + b[4]); }
+            }
+        }
+    }
+    let top = top?;
+    // A roof or overhang above this floor keeps its real side and underside contacts.
+    if occupied_top > top + 0.002 { return None; }
+    Some(top)
+}
+
+fn wheel_street_support(sections: &SectionStore, center: Vec3, axle: Vec3, radius: f32) -> Option<WheelStreetSupport> {
+    let bottom = center.y - radius;
+    let obstacle_high = (center.y + radius + 0.125 + WHEEL_STREET_MARGIN).max(bottom + 1.1);
+    let (wx, wz) = (center.x.floor(), center.z.floor());
+    let mut tops = [[0.0f32; 3]; 3];
+    for x in 0..3 { for z in 0..3 {
+        let (px, pz) = (wx + x as f32 - 0.5, wz + z as f32 - 0.5);
+        tops[x][z] = terrain_column_top(sections, px, pz, bottom - 1.1, bottom + 1.1, obstacle_high)?;
+    }}
+    // Uniform ground keeps its ordinary shape contacts, including partial blocks and tilted tyres.
+    if tops.iter().flatten().all(|height| (*height - tops[1][1]).abs() < 1.0e-4) { return None; }
+    for x in 0..3 { for z in 0..3 {
+        let (px, pz) = (wx + x as f32 - 0.5, wz + z as f32 - 0.5);
+        // A broad slab/cube surface supports a street; narrow rails and posts keep their real shape.
+        for (dx, dz) in [(-0.49, -0.49), (-0.49, 0.49), (0.49, -0.49), (0.49, 0.49)] {
+            let side = terrain_column_top(sections, px + dx, pz + dz, bottom - 1.1, bottom + 1.1, obstacle_high)?;
+            if (side - tops[x][z]).abs() > 0.02 { return None; }
+        }
+
+        if x > 0 && (tops[x][z] - tops[x - 1][z]).abs() > 0.51 { return None; }
+        if z > 0 && (tops[x][z] - tops[x][z - 1]).abs() > 0.51 { return None; }
+    }}
+    let vertex = |x: usize, z: usize| (tops[x][z] + tops[x + 1][z] + tops[x][z + 1] + tops[x + 1][z + 1]) * 0.25;
+    let (h00, h10, h01, h11) = (vertex(0, 0), vertex(1, 0), vertex(0, 1), vertex(1, 1));
+    let (fx, fz) = (center.x - wx, center.z - wz);
+    let height = (h00 * (1.0 - fx) + h10 * fx) * (1.0 - fz) + (h01 * (1.0 - fx) + h11 * fx) * fz;
+    let dx = (h10 - h00) * (1.0 - fz) + (h11 - h01) * fz;
+    let dz = (h01 - h00) * (1.0 - fx) + (h11 - h10) * fx;
+    let normal = Vec3::new(-dx, 1.0, -dz).normalize();
+    let axial = normal.dot(axle);
+    let radial = normal - axle * axial;
+    let offset = radial.try_normalize().unwrap_or(Vec3::ZERO) * radius
+        + axle * if axial.abs() > 1.0e-5 { axial.signum() * 0.125 } else { 0.0 };
+    Some(WheelStreetSupport { center, point: Vec3::new(center.x, height, center.z), normal, offset })
+}
+
+// the fastest a build goes up a ledge ramp. a 45 degree slope met at full speed turned the car's
+// whole speed into height and threw it into the air
+const LEDGE_CLIMB_SPEED: f32 = 3.0;
+// ...and the most pitch or roll it keeps, radians a second, on everything but its wheels. the ramp
+// pushes a wheel well ahead of the centre of mass, so capping the climb alone still left the car
+// spinning nose up at 3 to 4 rad/s after a stair of a hill, and it went over backwards (2026-12-03,
+// gametest aCarDrivesUpAStepAndAHill). turning is left alone, and wheels keep their spin
+const LEDGE_TIP_SPIN: f32 = 1.0;
+// ...until this many steps after its last ramp contact
+const LEDGE_TIP_STEPS: u64 = 20;
+
+// a slab and a little slack; and how far the ramp over one leans back: about 17 degrees
+const HALF_STEP: f32 = 0.56;
+const HALF_STEP_LEAN: f32 = 0.3;
+
+// how high a ledge a wheel gets up: a standard wheel a full block, a large one two (owner 2026-11-07:
+// front wheels managed half blocks, rear ones barely, and full blocks should work too)
+fn wheel_climb(radius: f32) -> f32 {
+    if radius >= 0.75 { 2.0 } else { 1.0 }
+}
+
+// an invisible ramp: a tyre pressed against the face of a terrain step it may climb meets that face as
+// a 45 degree slope, so whatever pushes it (its own drive, or the car behind it) carries it up instead
+// of into a wall. a step taller than its climb stays a wall. the radius alone (0.53, 0.81) climbs far less
+fn ledge_ramp(sections: &SectionStore, bodies: &RigidBodySet, wheel: RigidBodyHandle, radius: f32,
+              point: Vec3, outward: Vec3) -> Option<Vec3> {
+    if outward.y > 0.7 || outward.y < -0.2 { return None; }
+    let flat = Vec3::new(outward.x, 0.0, outward.z).try_normalize()?;
+    let b = bodies.get(wheel)?;
+    // moving away from the step already: leave it alone
+    let v = b.linvel();
+    if Vec3::new(v.x, 0.0, v.z).dot(-flat) < -0.5 { return None; }
+    let bottom = b.translation().y - radius;
+    let probe = point - flat * 0.03;
+    let climb = wheel_climb(radius);
+    let mut y = bottom + 0.02;
+    let mut top = None;
+    while y <= bottom + climb + 0.1 {
+        if !sections.solid_point_at(Vec3::new(probe.x, y, probe.z)) { top = Some(y); break; }
+        y += 1.0 / 32.0;
+    }
+    let height = top? - bottom;
+    if height <= 0.05 || height > climb + 0.05 { return None; }
+    // a step is something to stand on. a railing, a fence or a wall post is a face with nothing behind
+    // it, and a tyre that took it for a step rolled up a bridge rail and over the side (owner 2026-11-10)
+    let behind = point - flat * 0.6;
+    if !sections.solid_point_at(Vec3::new(behind.x, top? - 0.06, behind.z)) { return None; }
+    // a 45 degree face eats half the speed of whatever rolls into it. fine for a full block, that is
+    // meant to be work, but a street is half steps all the way up a hill and every one of them was a
+    // thump (owner 2026-11-10). up to half a block the ramp is a shallow one the car just rolls over
+    let lean = if height <= HALF_STEP { HALF_STEP_LEAN } else { 1.0 };
+    Some((flat * lean + Vec3::Y).normalize())
+}
+
+// a contact on a side of a terrain box that has another solid block right behind it is a contact with
+// the inside of the ground. terrain is cut into 16^3 sections and merged into boxes, so a flat floor
+// still has walls at every seam, and a body standing across one rams them: anything wider than a block
+// stopped dead from any speed on flat ground. the boxes are a storage detail, the surface is the blocks
+fn inner_terrain_face(sections: &SectionStore, point: Vec3, outward: Vec3) -> bool {
+    let (ax, ay, az) = (outward.x.abs(), outward.y.abs(), outward.z.abs());
+    let dominant = ax.max(ay).max(az);
+    // a slanted normal says "box edge". it is a real edge only with air past it on every side it faces:
+    // at a seam in a flat floor one side is more floor, and a slightly tilted body snags on it just the
+    // same. the flat contact next to it keeps carrying the weight
+    if dominant < 0.9 {
+        let solid = |p: Vec3| sections.solid_point_at(p);
+        let sides = [Vec3::X * outward.x.signum(), Vec3::Y * outward.y.signum(), Vec3::Z * outward.z.signum()];
+        let facing = [ax > 0.2, ay > 0.2, az > 0.2];
+        let mut inner = point;
+        for (side, on) in sides.iter().zip(facing) { if on { inner -= *side * 0.02; } }
+        // an axis the normal does not face can still sit right on a box edge: a vertical edge on the
+        // floor line reads as air one way and ground the other
+        let wiggle = |on: bool| if on { [0.0f32, 0.0] } else { [-0.02f32, 0.02] };
+        let mut ground_seen = false;
+        for dx in wiggle(facing[0]) { for dy in wiggle(facing[1]) { for dz in wiggle(facing[2]) {
+            let spot = inner + Vec3::new(dx, dy, dz);
+            if !solid(spot) { continue; }
+            ground_seen = true;
+            if !sides.iter().zip(facing).any(|(side, on)| on && solid(spot + *side * 0.5)) { return false; }
+        }}}
+        return ground_seen;
+    }
+    let axis = if ax == dominant { Vec3::X } else if ay == dominant { Vec3::Y } else { Vec3::Z };
+    let across = axis * outward.dot(axis).signum() * 0.25;
+    // the point sits on a box edge more often than not, so try each side of the edge. the face is real
+    // as soon as one spot has ground behind it and air in front of it
+    let (u, v) = if ax == dominant { (Vec3::Y, Vec3::Z) } else if ay == dominant { (Vec3::X, Vec3::Z) } else { (Vec3::X, Vec3::Y) };
+    let solid = |p: Vec3| sections.solid_point_at(p);
+    let mut ground_seen = false;
+    for su in [-0.02f32, 0.02] { for sv in [-0.02f32, 0.02] {
+        let spot = point + u * su + v * sv;
+        if !solid(spot - across) { continue; }
+        ground_seen = true;
+        if !solid(spot + across) { return false; }
+    }}
+    ground_seen
+}
+
+// below this friction a surface is slippery, from this restitution on it is bouncy
+const SLIPPERY: f32 = 0.25;
+const BOUNCY: f32 = 0.6;
+
+// two surfaces meeting, [friction, restitution] each. rapier averages them, so an ice block on stone
+// still gripped at 0.36 and a slime block on the ground bounced at half strength. the slippery side
+// wins, and so does the bouncy one; plain materials keep the average they always had
+fn mix_surfaces(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
+    let slick = a[0].min(b[0]);
+    let spring = a[1].max(b[1]);
+    [if slick < SLIPPERY { slick } else { (a[0] + b[0]) * 0.5 },
+     if spring >= BOUNCY { spring } else { (a[1] + b[1]) * 0.5 }]
+}
+
+// the surface a contact touches: a body's collider or, without one, the world block under the point
+fn contact_surfaces(context: &ContactModificationContext, sections: &SectionStore) -> Option<[f32; 2]> {
+    let side = |handle: ColliderHandle| context.colliders.get(handle).map(|c| [c.friction(), c.restitution()]);
+    let terrain = |outward: Vec3| -> [f32; 2] {
+        let Some(first) = context.solver_contacts.first() else {
+            return [sections::TERRAIN_FRICTION, sections::TERRAIN_RESTITUTION];
+        };
+        let p = (first.anchor1 + first.anchor2) * 0.5 - outward * 0.05;
+        sections.material_at(p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32)
+            .unwrap_or([sections::TERRAIN_FRICTION, sections::TERRAIN_RESTITUTION])
+    };
+    match (context.rigid_body1, context.rigid_body2) {
+        (Some(_), Some(_)) => Some(mix_surfaces(side(context.collider1)?, side(context.collider2)?)),
+        (None, Some(_)) => Some(mix_surfaces(terrain(*context.normal), side(context.collider2)?)),
+        (Some(_), None) => Some(mix_surfaces(side(context.collider1)?, terrain(-*context.normal))),
+        (None, None) => None,
+    }
+}
+
+impl PhysicsHooks for AssemblyHooks<'_> {
+    fn modify_solver_contacts(&self, context: &mut ContactModificationContext) {
+        if let Some([friction, restitution]) = contact_surfaces(context, self.sections) {
+            *context.friction = friction;
+            *context.restitution = restitution;
+        }
+        for (wagon, other) in [(context.rigid_body1, context.rigid_body2), (context.rigid_body2, context.rigid_body1)] {
+            let Some((carrier, bed)) = wagon.and_then(|h| self.rails.get(&h)) else { continue };
+            if *carrier == other {
+                context.solver_contacts.retain(|contact| !bed.carries((contact.anchor1 + contact.anchor2) * 0.5));
+            }
+        }
+        let margin = [context.collider1, context.collider2].into_iter()
+            .filter(|c| self.wheels.contains_key(c)).count() as f32 * WHEEL_STREET_MARGIN;
+        for contact in context.solver_contacts.iter_mut() { contact.dist += margin; }
+        let outward = match (context.rigid_body1, context.rigid_body2) {
+            (None, Some(_)) => *context.normal,
+            (Some(_), None) => -*context.normal,
+            _ => return,
+        };
+        let sections = self.sections;
+        let tyre = if context.rigid_body1.is_some() { context.collider1 } else { context.collider2 };
+        if outward.y >= -0.2 {
+            if let Some(support) = self.street.get(&tyre) {
+                if let Some(first) = context.solver_contacts.first().copied() {
+                    let mut contact = first;
+                    let wheel_point = support.center - support.offset;
+                    let ground_point = support.center - support.normal * (support.center - support.point).dot(support.normal);
+                    if context.rigid_body1.is_none() {
+                        contact.anchor1 = ground_point;
+                        contact.anchor2 = wheel_point;
+                        *context.normal = support.normal;
+                    } else {
+                        contact.anchor1 = wheel_point;
+                        contact.anchor2 = ground_point;
+                        *context.normal = -support.normal;
+                    }
+                    contact.dist = (support.center - support.point - support.offset).dot(support.normal);
+                    context.solver_contacts.clear();
+                    context.solver_contacts.push(contact);
+                    return;
+                }
+            }
+        }
+        context.solver_contacts.retain(|contact| !inner_terrain_face(sections, (contact.anchor1 + contact.anchor2) * 0.5, outward));
+        let (tyre, wheel) = if context.rigid_body1.is_some() { (context.collider1, context.rigid_body1) }
+            else { (context.collider2, context.rigid_body2) };
+        let (Some(wheel), Some(&radius)) = (wheel, self.wheels.get(&tyre)) else { return };
+        let Some(first) = context.solver_contacts.first() else { return };
+        let point = (first.anchor1 + first.anchor2) * 0.5;
+        if let Some(ramp) = ledge_ramp(sections, context.bodies, wheel, radius, point, outward) {
+            // the normal points from collider 1 to collider 2: terrain first means outward as is
+            *context.normal = if context.rigid_body1.is_none() { ramp } else { -ramp };
+            let out = Vec3::new(ramp.x, 0.0, ramp.z).normalize_or_zero();
+            if let Ok(mut ramped) = self.ramped.lock() { ramped.insert(wheel, out); }
+        }
+    }
+
     fn filter_contact_pair(&self, context: &PairFilterContext) -> Option<SolverFlags> {
         let (Some(a), Some(b)) = (context.rigid_body1, context.rigid_body2)
             else { return Some(SolverFlags::COMPUTE_IMPULSES) };
@@ -204,7 +625,19 @@ impl PhysicsHooks for AssemblyHooks {
 pub struct KontraKtion {
     pub id:                i64,
     pub body:              RigidBodyHandle,
-    pub colliders:         Vec<ColliderHandle>,   // one per block, parallel to block_offsets (same index)
+    // small body: one per block, parallel to block_offsets (same index).
+    // body with a hull book: the chunk colliders, NOT parallel to anything. ask `hull` first
+    pub colliders:         Vec<ColliderHandle>,
+    pub hull:              Option<Box<HullBook>>,
+    // how far blocks reach from the body origin. walking every block for this each step costs a
+    // titan a millisecond for a number that only changes when a block does
+    pub reach:             Vec3,
+    pub reach_dirty:       bool,
+    // false only once a full search proved this hull is one connected piece. two nearby pieces need
+    // that search on every edit, a mined block can widen their gap past SPLIT_GAP
+    pub multi_piece:       bool,
+    // motion a frozen body gets back. None = not frozen
+    pub frozen_motion:     Option<(Vec3, Vec3)>,
     pub block_offsets:     Vec<[f32; 3]>,
     pub block_set:         HashSet<[i32; 3]>,
     pub break_mode:        BreakMode,
@@ -218,13 +651,25 @@ pub struct KontraKtion {
     pub aero_mode:         AeroMode,
     // happens to rest exactly on the world grid (detection only, body never gets moved)
     pub aligned:           bool,
+    // seconds it has stood still on the grid since it last moved, see REPARK_SECONDS
+    pub rest_time:         f32,
     // water displaced per block (jround key) — from KhysWeightBook buoyancy_volume. missing = 1.0
     pub buoy_volumes:      HashMap<[i32; 3], f32>,
+    // the air inside the hull (SetHullAir) and how much of it water has replaced, 0..1
+    pub air_cells:         Vec<[f32; 3]>,
+    pub air_mouths:        Vec<[f32; 3]>,
+    pub air_volume:        f32,
+    pub flood:             f32,
+    // a wagon on its rails does not collide with what carries the track
+    pub rail_bed:          Option<Box<RailBed>>,
     // a wheel block sets its local axle here. rapier friction is one scalar in every direction, so a
     // tyre slides sideways exactly as happily as it rolls — steered wheels turn and the car ploughs
     // straight on. this is what lets it bite. (local axle, share of sideways speed killed per step,
     // already weighted by how much of this body is actually tyre)
     pub wheel_axle:        Option<(Vec3, f32)>,
+    // the tyre's collider and radius (small bodies only), for the ledge ramp
+    pub wheel_radius:      f32,
+    pub wheel_collider:    Option<ColliderHandle>,
     // SetHeldPush — world frame, through the COM, applied every step
     pub held_force:        Vec3,
     pub held_torque:       Vec3,
@@ -241,6 +686,22 @@ pub struct KontraKtion {
 
 // blade pitch a flat plate gets while spinning in its own plane, rad. under the 0.30 stall
 const ROTOR_PITCH: f32 = 0.2;
+const REPARK_SECONDS: f32 = 0.5;
+
+// the buzz gate (rapier fork, `RigidBodyActivation::buzz_gate`): a loaded stack rocks a hair every
+// step and the strict gate refused it forever, so a standing tower paid full price until touched.
+// a body whose per-step drift stays under K x the strict gate and that never leaves BUZZ_REACH
+// blocks of where it started rocking earns the sleep timer at half rate. a pendulum or a slow
+// floater walks out of the reach and stays awake.
+// KHYS_BUZZ_K=<k> / KHYS_BUZZ_REACH=<blocks> override for A/B runs, K=0 = strict gate only
+fn buzz_gate() -> (f32, f32) {
+    static G: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
+    *G.get_or_init(|| {
+        let var = |name: &str, or: f32| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
+        (var("KHYS_BUZZ_K", 64.0), var("KHYS_BUZZ_REACH", BUZZ_REACH))
+    })
+}
+const BUZZ_REACH: f32 = 0.2;
 // blocks of forward travel per radian of prop spin: top speed a prop can pull to is PROP_PITCH * spin
 const PROP_PITCH: f32 = 0.6;
 
@@ -270,13 +731,17 @@ impl KontraKtion {
         let t = body.translation();
         let r = body.rotation();
         let center = Vec3::new(t.x, t.y, t.z);
-        let mut max = Vec3::ZERO;
-        for off in &self.block_offsets {
-            max.x = max.x.max(off[0].abs() + 0.5);
-            max.y = max.y.max(off[1].abs() + 0.5);
-            max.z = max.z.max(off[2].abs() + 0.5);
+        if self.reach_dirty {
+            let mut max = Vec3::ZERO;
+            for off in &self.block_offsets {
+                max.x = max.x.max(off[0].abs() + 0.5);
+                max.y = max.y.max(off[1].abs() + 0.5);
+                max.z = max.z.max(off[2].abs() + 0.5);
+            }
+            self.reach = max;
+            self.reach_dirty = false;
         }
-        self.obb = Obb::new(center, max, *r);
+        self.obb = Obb::new(center, self.reach, *r);
     }
 
     pub fn fragment(&self, bodies: &RigidBodySet, force: f32) -> Vec<Fragment> {
@@ -317,6 +782,7 @@ fn koper_cmd_name(cmd: &PhysicsCmd) -> &'static str {
             PhysicsCmd::ApplyImpulse { .. } => "ApplyImpulse",
             PhysicsCmd::ApplyImpulseGroup { .. } => "ApplyImpulseGroup",
             PhysicsCmd::ApplyImpulseAtPoint { .. } => "ApplyImpulseAtPoint",
+            PhysicsCmd::ApplyLocalImpulseAtPoint { .. } => "ApplyLocalImpulseAtPoint",
             PhysicsCmd::SetBlockMaterials { .. } => "SetBlockMaterials",
             PhysicsCmd::SetBlockShapes { .. } => "SetBlockShapes",
             PhysicsCmd::SetVelocity { .. } => "SetVelocity",
@@ -340,22 +806,36 @@ fn koper_cmd_name(cmd: &PhysicsCmd) -> &'static str {
             PhysicsCmd::SetPropReaction(..) => "SetPropReaction",
             PhysicsCmd::CreateRevoluteJoint { .. } => "CreateRevoluteJoint",
             PhysicsCmd::CreatePrismaticJoint { .. } => "CreatePrismaticJoint",
+            PhysicsCmd::CreateRopeJoint { .. } => "CreateRopeJoint",
             PhysicsCmd::JointSetBladeHandedness { .. } => "JointSetBladeHandedness",
+            PhysicsCmd::JointSetTurn { .. } => "JointSetTurn",
             PhysicsCmd::JointSetMotor { .. } => "JointSetMotor",
             PhysicsCmd::JointSetMotorPosition { .. } => "JointSetMotorPosition",
             PhysicsCmd::JointSetLimits { .. } => "JointSetLimits",
             PhysicsCmd::JointClearLimits { .. } => "JointClearLimits",
             PhysicsCmd::DestroyJoint { .. } => "DestroyJoint",
             PhysicsCmd::SetBuoyancy { .. } => "SetBuoyancy",
+            PhysicsCmd::SetHullAir { .. } => "SetHullAir",
             PhysicsCmd::SetWaterDensity { .. } => "SetWaterDensity",
             PhysicsCmd::UploadSectionFluids { .. } => "UploadSectionFluids",
             PhysicsCmd::SetFluidBlock { .. } => "SetFluidBlock",
+            PhysicsCmd::UploadSectionMaterials { .. } => "UploadSectionMaterials",
+            PhysicsCmd::SetTerrainMaterial { .. } => "SetTerrainMaterial",
             PhysicsCmd::SetHeldPush { .. } => "SetHeldPush",
             PhysicsCmd::ApplyAngularImpulse { .. } => "ApplyAngularImpulse",
             PhysicsCmd::SetGravityScale { .. } => "SetGravityScale",
             PhysicsCmd::SetBuoyancyScale { .. } => "SetBuoyancyScale",
+            PhysicsCmd::SetHullMinBlocks(..) => "SetHullMinBlocks",
+            PhysicsCmd::SetCellBuoyancy { .. } => "SetCellBuoyancy",
+            PhysicsCmd::SetCellMaterial { .. } => "SetCellMaterial",
+            PhysicsCmd::SetFrozen { .. } => "SetFrozen",
             PhysicsCmd::SetPushed { .. } => "SetPushed",
+            PhysicsCmd::SetNoContact { .. } => "SetNoContact",
+            PhysicsCmd::SetRailBed { .. } => "SetRailBed",
             PhysicsCmd::SetBlockMass { .. } => "SetBlockMass",
+            PhysicsCmd::SpawnRagdoll { .. } => "SpawnRagdoll",
+            PhysicsCmd::RagdollImpulse { .. } => "RagdollImpulse",
+            PhysicsCmd::DestroyRagdoll { .. } => "DestroyRagdoll",
         _ => "?",
     }
 }
@@ -366,6 +846,7 @@ pub static NEXT_KONTRA_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::Ato
 
 const GROUP_TERRAIN: Group = Group::GROUP_1;
 const GROUP_KONTRA:  Group = Group::GROUP_2;
+const GROUP_RAGDOLL: Group = Group::GROUP_3;
 // disconnected pieces only break off into their own kontra once they're this many blocks apart —
 // mining one block leaves a ~1-block gap so the structure stays welded as a single body
 const SPLIT_GAP: i32 = 5;
@@ -391,7 +872,17 @@ struct JointRec {
     hand: f32,
 }
 
+/// How much of a blade works in the medium around it. A joint's blade code is +-1 for air blades and
+/// +-2 for water blades, the sign is the hand. Air blades lose their pull as they go under, water
+/// blades only pull under water: a plane can no longer fly into a lake and out again on its props,
+/// and a boat screw does nothing in the air (owner 2026-11-16).
+fn blade_medium(hand: f32, wet: f32) -> f32 {
+    if hand.abs() > 1.5 { wet } else { 1.0 - wet }
+}
+
 pub struct KhysWorld {
+    // body size where per-block colliders give way to chunk colliders. config, see hull.rs
+    pub hull_min_blocks: usize,
     pipeline:         PhysicsPipeline,
     gravity:          Vec3,
     wind:             Vec3,   // global air velocity — relative wind = body vel - this. zero by default
@@ -402,6 +893,11 @@ pub struct KhysWorld {
     // last finite transform per body — the rollback target when a solver blow-up NaNs one
     last_good:        HashMap<RigidBodyHandle, ([f32; 3], [f32; 4])>,
     cmd_counts:       HashMap<&'static str, u64>,
+    slow_terrain_logged: Option<std::time::Instant>,
+    // what each held body was doing when its wait for terrain began, see step
+    held_motion: HashMap<RigidBodyHandle, (Vec3, Vec3)>,
+    // giants parked as Fixed until their terrain arrives, with the motion they get back then
+    waiting_giants: HashMap<RigidBodyHandle, (Vec3, Vec3)>,
     bodies:           RigidBodySet,
     colliders:        ColliderSet,
     impulse_joints:   ImpulseJointSet,
@@ -424,9 +920,20 @@ pub struct KhysWorld {
     fast_flight:      Option<f32>,
     terrain_y_bounds: Option<(i32,i32)>,
     step_count:       u64,
+    // bodies of a build that met a ledge ramp, and the step their tipping cap runs out
+    ledge_tip_until:  HashMap<RigidBodyHandle, u64>,
     // pending splits from block removal — drained by Java each tick
     pending_splits: Vec<(i64, Vec<Vec<[i32; 3]>>)>,
+    // real collision impacts above IMPACT_MIN_SPEED — drained by Java each tick
+    pending_impacts: Vec<ImpactEvent>,
+    // scratch of collect_impacts, kept between steps: this runs every step on every awake body, and
+    // hashing the handles instead cost 12% of the step at 4096 bodies
+    impact_scratch: ImpactScratch,
     joints:           HashMap<i64, JointRec>,
+    // pairs of kontras that never touch each other, as if jointed: the wagons of one train on its rails
+    no_contact:       HashSet<(i64, i64)>,
+    rope_joints:      HashMap<i64, (i64, i64, ImpulseJointHandle)>,
+    ragdolls:         HashMap<i64, Ragdoll>,
     // joint topology cache — rebuilding the parent/child graph every step was allocating five
     // collections 60×/s and going quadratic on joint count. bump `joint_topology_dirty` whenever
     // the joint set changes and it gets rebuilt once instead
@@ -441,6 +948,8 @@ pub struct KhysWorld {
     profile_acc:      [f64; 6],
     profile_samples:  u32,
     profile_out:      [f32; 6],
+    // the same six numbers for the step that just ran. an average hides the one step that ate 40 ms
+    profile_last:     [f32; 6],
     water_density:    f32, // displaced mass per full block of water volume — buoyancy scale
     // last KHYS_VALIDATE_ISLANDS result, so only the transition into a broken state gets logged
     islands_were_broken: bool,
@@ -457,18 +966,35 @@ impl KhysWorld {
         // correction would punt a resting kontra up → it bobs / on a block-break it launched. 4 still
         // recovers real penetration fast, just doesn't fling.
         params.normalized_max_corrective_velocity = 4.0;
+        // the same for bearings and slides. a bearing in the world holding a body jammed against the
+        // ground asked for up to 1000 rad/s, the ground answered it, and the body left at thousands of
+        // blocks/s. between two moving bodies the cap is loose: a loaded suspension arm needs 8 rad/s to
+        // hold its shape
+        params.static_max_joint_corrective_velocity = [4.0, 10.0];
+        params.max_joint_corrective_velocity = [20.0, 30.0];
+        // rapier 0.35 caps every body at 400 b/s and 45 degrees a step. fast flight runs at 1000 b/s
+        // and propellers spin way past that; clamp_runaway_bodies is the cap khysics answers to
+        params.normalized_max_linear_velocity = f32::MAX;
+        // joints are swept this many times a pass, contacts once: see `solve_pass`. the override is
+        // for benches only
+        params.num_joint_sweeps = std::env::var("KOPER_JOINT_SWEEPS").ok()
+            .and_then(|v| v.parse().ok()).unwrap_or(JOINT_SWEEPS);
 
         let bodies = RigidBodySet::new();
         Self {
+            hull_min_blocks:    hull::HULL_MIN_BLOCKS,
             pipeline:           PhysicsPipeline::new(),
             gravity:            Vec3::new(0.0, -28.0, 0.0),
             wind:               Vec3::ZERO,
             params,
-            islands:            { let mut i = IslandManager::new(); i.set_min_island_size(1); i },
+            islands:            IslandManager::new(),
             broad_phase:        BroadPhaseBvh::default(),
             narrow_phase:       NarrowPhase::new(),
             last_good:          HashMap::new(),
             cmd_counts:         HashMap::new(),
+            slow_terrain_logged: None,
+            held_motion: HashMap::new(),
+            waiting_giants: HashMap::new(),
             joint_order:        Vec::new(),
             joint_children:     HashMap::new(),
             joint_subtrees:     HashMap::new(),
@@ -477,6 +1003,7 @@ impl KhysWorld {
             profile_acc:        [0.0; 6],
             profile_samples:    0,
             profile_out:        [0.0; 6],
+            profile_last:       [0.0; 6],
             bodies,
             colliders:          ColliderSet::new(),
             impulse_joints:     ImpulseJointSet::new(),
@@ -495,8 +1022,14 @@ impl KhysWorld {
             fast_flight:        None,
             terrain_y_bounds:  None,
             step_count:         0,
+            ledge_tip_until:    HashMap::new(),
             pending_splits:     Vec::new(),
+            pending_impacts:    Vec::new(),
+            impact_scratch:     ImpactScratch::default(),
             joints:             HashMap::new(),
+            no_contact:         HashSet::new(),
+            rope_joints:        HashMap::new(),
+            ragdolls:           HashMap::new(),
             water_density:      1.0,
             islands_were_broken: false,
             self_contact_seen:   HashSet::new(),
@@ -522,6 +1055,7 @@ impl KhysWorld {
             PhysicsCmd::ApplyImpulse { id, imp }      => self.apply_impulse(id, imp),
             PhysicsCmd::ApplyImpulseGroup { id, imp } => self.apply_impulse_group(id, imp),
             PhysicsCmd::ApplyImpulseAtPoint { id, imp, point } => self.apply_impulse_at_point(id, imp, point),
+            PhysicsCmd::ApplyLocalImpulseAtPoint { id, imp, point } => self.apply_local_impulse_at_point(id, imp, point),
             PhysicsCmd::SetBlockMaterials { id, materials } => self.set_block_materials(id, &materials),
             PhysicsCmd::SetBlockShapes { id, shapes } => self.set_block_shapes(id, &shapes),
             PhysicsCmd::SetVelocity { id, v }         => self.set_velocity(id, v),
@@ -554,11 +1088,11 @@ impl KhysWorld {
             PhysicsCmd::RemoveBlock { id, local }   => { self.remove_block_at_local_offset(id, local); }
             PhysicsCmd::RemoveBlockExact { id, offset } => { self.remove_block_at_exact_offset(id, offset); }
             PhysicsCmd::SetFluids(data)             => self.set_fluids_raw(&data),
-            PhysicsCmd::UploadSection { pos, bits } => {
-                self.sections.upload(pos, bits, self.step_count);
+            PhysicsCmd::UploadSection { pos, bits, shapes } => {
+                self.sections.upload_shaped(pos, bits, shapes, self.step_count);
             }
-            PhysicsCmd::SetTerrainBlock { pos, solid } => {
-                self.sections.set_block(pos[0], pos[1], pos[2], solid);
+            PhysicsCmd::SetTerrainBlock { pos, solid, boxes } => {
+                self.sections.set_block_shaped(pos[0], pos[1], pos[2], solid, boxes);
             }
             PhysicsCmd::SetGravity { gx, gy, gz } => self.set_gravity(gx, gy, gz),
             PhysicsCmd::SetSleepAllowed { id, allowed } => self.set_sleep_allowed(id, allowed),
@@ -591,6 +1125,12 @@ impl KhysWorld {
                     if v.is_finite() {
                         // a body that had no wind of its own starts from the one it was flying in
                         if k.wind_target.is_none() { k.wind_now = self.wind; }
+                        // a resting body sleeps through aero, so a real change of its wind wakes it.
+                        // the slurry of tiny gusts does not, or nothing in the open would ever sleep
+                        let before = k.wind_target.unwrap_or(self.wind);
+                        if (v - before).length() > 0.5 {
+                            if let Some(b) = self.bodies.get_mut(k.body) { b.wake_up(true); }
+                        }
                         k.wind_target = Some(v);
                     } else {
                         k.wind_target = None;
@@ -617,10 +1157,24 @@ impl KhysWorld {
                 self.create_joint(joint_id, a, b, anchor_a, anchor_b, axis, true);
             }
             PhysicsCmd::JointSetBladeHandedness { joint_id, hand } => {
-                if hand != 1.0 && hand != -1.0 { return; }
+                // +-1 air blades, +-2 water blades; the sign is the blade hand (see blade_medium)
+                if ![1.0, -1.0, 2.0, -2.0].contains(&hand) { return; }
                 if let Some(rec) = self.joints.get_mut(&joint_id) {
                     if rec.prismatic { return; }
                     rec.hand = hand;
+                }
+                self.wake_joint(joint_id);
+            }
+            PhysicsCmd::JointSetTurn { joint_id, turn } => {
+                if !turn.iter().all(|v| v.is_finite()) { return; }
+                let q = Quat::from_xyzw(turn[0], turn[1], turn[2], turn[3]);
+                if q.length_squared() < 1.0e-8 { return; }
+                let q = q.normalize();
+                let Some(rec) = self.joints.get(&joint_id) else { return };
+                let handle = rec.handle;
+                if let Some(joint) = self.impulse_joints.get_mut(handle, true) {
+                    let frame1 = joint.data.local_frame1.rotation;
+                    joint.data.local_frame2.rotation = (q * frame1).normalize();
                 }
                 self.wake_joint(joint_id);
             }
@@ -688,18 +1242,57 @@ impl KhysWorld {
                     }
                 }
             }
+            PhysicsCmd::CreateRopeJoint { joint_id, a, b, anchor_a, anchor_b, length } => {
+                if a == b || !length.is_finite() || length <= 0.0 { return; }
+                let (Some(a_body), Some(b_body)) = (self.kontras.get(&a), self.kontras.get(&b)) else { return };
+                let rope = RopeJointBuilder::new(length)
+                    .local_anchor1(Vec3::from(anchor_a))
+                    .local_anchor2(Vec3::from(anchor_b))
+                    .contacts_enabled(true)
+                    .build();
+                let handle = self.impulse_joints.insert(a_body.body, b_body.body, rope, true);
+                self.rope_joints.insert(joint_id, (a, b, handle));
+            }
             PhysicsCmd::DestroyJoint(joint_id) => {
                 self.destroy_joint(joint_id);
             }
             PhysicsCmd::SetBuoyancy { id, entries } => {
                 if let Some(k) = self.kontras.get_mut(&id) {
                     k.buoy_volumes = entries.into_iter().collect();
+                    if let Some(book) = k.hull.as_mut() { book.forget_samples(); }
+                }
+            }
+            PhysicsCmd::SetHullAir { id, volume, cells, mouths } => {
+                if let Some(k) = self.kontras.get_mut(&id) {
+                    k.air_volume = if volume.is_finite() { volume.max(0.0) } else { 1.0 };
+                    // a hull with no way in left cannot hold water it took on through one
+                    if mouths.is_empty() || cells.is_empty() { k.flood = 0.0; }
+                    k.air_cells = cells;
+                    k.air_mouths = mouths;
                 }
             }
             PhysicsCmd::SetWaterDensity(d) => self.water_density = d.max(0.0),
-            PhysicsCmd::UploadSectionFluids { pos, bits } => self.sections.upload_fluids(pos, bits),
+            PhysicsCmd::SetCellBuoyancy { id, offset, volume } => {
+                if let Some(k) = self.kontras.get_mut(&id) {
+                    k.buoy_volumes.insert([jround(offset[0]), jround(offset[1]), jround(offset[2])], volume);
+                    if let Some(book) = k.hull.as_mut() { book.forget_samples(); }
+                }
+            }
+            PhysicsCmd::SetHullMinBlocks(blocks) => {
+                self.hull_min_blocks = if blocks <= 0 { usize::MAX } else { blocks as usize };
+            }
+            PhysicsCmd::SetFrozen { id, frozen } => self.set_frozen(id, frozen),
+            PhysicsCmd::SetCellMaterial { id, material, shapes } => self.set_cell_material(id, &material, &shapes),
+            PhysicsCmd::UploadSectionFluids { pos, bits } => {
+                if self.sections.upload_fluids(pos, bits) { self.wake_bodies_near_section(pos); }
+            }
+            PhysicsCmd::UploadSectionMaterials { pos, materials } => self.sections.upload_materials(pos, materials),
+            PhysicsCmd::SetTerrainMaterial { pos, material } => self.sections.set_material(pos[0], pos[1], pos[2], material),
             PhysicsCmd::SetFluidBlock { pos, fluid } => {
-                self.sections.set_fluid(pos[0], pos[1], pos[2], fluid);
+                if self.sections.set_fluid(pos[0], pos[1], pos[2], fluid) {
+                    let sec = [sections::sec_coord(pos[0]), sections::sec_coord(pos[1]), sections::sec_coord(pos[2])];
+                    self.wake_bodies_near_section(sec);
+                }
             }
             PhysicsCmd::SetHeldPush { id, force, torque } => {
                 let (f, t) = (Vec3::from(force), Vec3::from(torque));
@@ -733,9 +1326,23 @@ impl KhysWorld {
             PhysicsCmd::SetPushed { id, on } => {
                 if let Some(k) = self.kontras.get_mut(&id) { k.pushed = on; }
             }
+            PhysicsCmd::SetNoContact { a, b, on } => {
+                let pair = (a.min(b), a.max(b));
+                if on { self.no_contact.insert(pair); } else { self.no_contact.remove(&pair); }
+                self.no_contact.retain(|(x, y)| self.kontras.contains_key(x) && self.kontras.contains_key(y));
+            }
+            PhysicsCmd::SetRailBed { id, deck, up, points } => {
+                if let Some(k) = self.kontras.get_mut(&id) {
+                    k.rail_bed = if points.len() < 2 { None }
+                        else { Some(Box::new(RailBed { deck, up, points: points.into_iter().map(Vec3::from).collect() })) };
+                }
+            }
             PhysicsCmd::SetBlockMass { id, offset, mass } => {
                 self.set_block_mass(id, offset, mass);
             }
+            PhysicsCmd::SpawnRagdoll { id, bones, joints, vel, spin, center } => self.spawn_ragdoll(id, &bones, &joints, vel, spin, center),
+            PhysicsCmd::RagdollImpulse { id, vel, spin, center } => self.ragdoll_impulse(id, vel, spin, center),
+            PhysicsCmd::DestroyRagdoll { id } => self.destroy_ragdoll(id),
             PhysicsCmd::SelfRight { id } => {
                 if let Some(k) = self.kontras.get(&id) {
                     if let Some(b) = self.bodies.get_mut(k.body) {
@@ -766,26 +1373,83 @@ impl KhysWorld {
         let t_start = std::time::Instant::now();
 
         // re-mesh only the sections that changed — the rest keep their live contacts
-        self.sections.rebuild_dirty(
+        let (rebuilt, boxes) = self.sections.rebuild_dirty(
             &mut self.colliders, &mut self.islands, &mut self.bodies,
-            InteractionGroups::new(GROUP_TERRAIN, GROUP_KONTRA, InteractionTestMode::And));
+            InteractionGroups::new(GROUP_TERRAIN, GROUP_KONTRA | GROUP_RAGDOLL, InteractionTestMode::And));
+        let t_rebuild = t_start.elapsed();
+        let hulls: Vec<i64> = self.kontras.iter()
+            .filter(|(_, k)| k.hull.as_ref().is_some_and(|h| !h.dirty.is_empty())).map(|(id, _)| *id).collect();
+        let hull_chunks: usize = hulls.iter().filter_map(|id| self.kontras[id].hull.as_ref()).map(|h| h.dirty.len()).sum();
+        let hull_count = hulls.len();
+        for id in hulls { self.flush_hull(id); }
+        let t_hulls = t_start.elapsed();
         // Topology/spawn bounds must be current BEFORE the first readiness check.
         for k in self.kontras.values_mut() { k.sync_obb(&self.bodies); }
+        let t_obb = t_start.elapsed();
         // want-list housekeeping at 10Hz is plenty
+        let mut wanted_count = 0;
         if self.fast_flight.is_some() || self.step_count % 6 == 0 {
             let wanted = self.wanted_sections();
+            wanted_count = wanted.len();
             self.sections.update_wanted(&wanted, self.step_count,
                 &mut self.colliders, &mut self.islands, &mut self.bodies);
         }
 
         let t_sections = t_start.elapsed();
+        // the MechanikaCraft server (owner 2026-12-11) spent 3 s a step in this stage with 52 bodies and
+        // no player, and nothing said which part. a slow one is written down, at most once a second
+        if t_sections.as_secs_f64() > 0.05 && self.slow_terrain_logged.map_or(true, |t| t.elapsed().as_secs() >= 1) {
+            self.slow_terrain_logged = Some(std::time::Instant::now());
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+            let (held, missing) = self.sections.count();
+            let fastest = self.kontras.iter().filter_map(|(id, k)| self.bodies.get(k.body).map(|b| (*id, b)))
+                .map(|(id, b)| (id, b.linvel().length(), b.translation()))
+                .max_by(|a, b| a.1.total_cmp(&b.1));
+            slow_terrain_log(format_args!(
+                "step {} terrain stage {:.1} ms: section remesh {:.1} ({} sections, {} boxes), hull flush {:.1} ({} bodies, {} chunks), \
+                 obb {:.1}, wanted {:.1} ({} wanted, {} held, {} missing, fast flight {}), {} bodies, {} colliders, fastest {:?}",
+                self.step_count, ms(t_sections), ms(t_rebuild), rebuilt, boxes, ms(t_hulls) - ms(t_rebuild), hull_count, hull_chunks,
+                ms(t_obb) - ms(t_hulls), ms(t_sections) - ms(t_obb), wanted_count, held, missing, self.fast_flight.is_some(),
+                self.kontras.len(), self.colliders.len(), fastest));
+        }
         self.params.dt = dt;
         self.apply_water(dt);
         self.apply_aero(dt);
         self.apply_pushes(dt);
         let t_fluid = t_start.elapsed();
-        let held = self.hold_unprepared_flight(dt);
-        let hooks = AssemblyHooks { assembly: self.assemblies() };
+        let mut held = self.hold_unprepared_flight(dt);
+        held.extend(self.hold_ragdolls_without_terrain(dt));
+        self.hold_giants_without_terrain();
+        // a held body waits with the motion it had when the wait began. the server (owner 2026-12-11) had a plane
+        // held for minutes while its parts' velocity crept up to the 10000 b/s cap; once let go it was thrown off
+        let mut still_held = HashMap::new();
+        for entry in held.iter_mut() {
+            let kept = *self.held_motion.get(&entry.0).unwrap_or(&(entry.1, entry.2));
+            entry.1 = kept.0; entry.2 = kept.1;
+            still_held.insert(entry.0, kept);
+        }
+        self.held_motion = still_held;
+        let assembly = self.assemblies();
+        self.snapshot_awake_velocities();
+        let wheels: HashMap<ColliderHandle, f32> = self.kontras.values()
+            .filter_map(|k| k.wheel_collider.map(|tyre| (tyre, k.wheel_radius)))
+            .collect();
+        let street: HashMap<ColliderHandle, WheelStreetSupport> = wheels.iter().filter_map(|(handle, radius)| {
+            let collider = self.colliders.get(*handle)?;
+            let body = self.bodies.get(collider.parent()?)?;
+            let pose = body.position() * *collider.position_wrt_parent()?;
+            let axle = pose.rotation * Vec3::Y;
+            wheel_street_support(&self.sections, pose.translation, axle, *radius).map(|support| (*handle, support))
+        }).collect();
+        let ramped = std::sync::Mutex::new(HashMap::new());
+        let rails: HashMap<RigidBodyHandle, (Option<RigidBodyHandle>, &RailBed)> = self.kontras.values()
+            .filter_map(|k| {
+                let bed = k.rail_bed.as_deref()?;
+                let carrier = if bed.deck == 0 { None } else { Some(self.kontras.get(&bed.deck)?.body) };
+                Some((k.body, (carrier, bed)))
+            }).collect();
+        let hooks = AssemblyHooks { assembly: &assembly, sections: &self.sections, wheels: &wheels, street: &street, ramped: &ramped, rails: &rails };
+        let hinged = self.hinged_before_step();
         self.pipeline.step(
             self.gravity, &self.params,
             &mut self.islands, &mut self.broad_phase, &mut self.narrow_phase,
@@ -793,6 +1457,50 @@ impl KhysWorld {
             &mut self.impulse_joints, &mut self.multibody_joints,
             &mut self.ccd, &hooks, &(),
         );
+        self.hold_flung_hinges(hinged);
+        self.collect_impacts();
+        // a build that met a ledge ramp climbs it, it does not take off from it
+        let ramped = ramped.into_inner().unwrap_or_default();
+        if !ramped.is_empty() {
+            let groups: HashSet<u32> = ramped.keys().filter_map(|h| assembly.get(h).copied()).collect();
+            for (handle, body) in self.bodies.iter_mut() {
+                let mine = ramped.contains_key(&handle) || assembly.get(&handle).is_some_and(|g| groups.contains(g));
+                if !mine { continue; }
+                self.ledge_tip_until.insert(handle, self.step_count + LEDGE_TIP_STEPS);
+                let mut v = body.linvel();
+                // the ramp bounced the tyre back off the face at 2 to 3 blocks/s, ledge_ramp then took it for
+                // backing away and dropped the ramp, and a rear wheel fell back against the wall 8 times in a
+                // row while the front ones were already up (2026-12-06, aCarDrivesUpAStepAndAHill)
+                if let Some(out) = ramped.get(&handle) {
+                    let away = v.dot(*out);
+                    if away > 0.0 { v -= *out * away; }
+                }
+                if v.y > LEDGE_CLIMB_SPEED { v.y = LEDGE_CLIMB_SPEED; }
+                if v != body.linvel() { body.set_linvel(v, true); }
+            }
+        }
+        // the tipping cap holds on the ramp and for a moment after: the kick reaches the chassis through the
+        // wheel joints over the next steps, and with the cap on ramp steps only the car still reared to
+        // 4.9 rad/s two steps after the last ramp contact (2026-12-06)
+        if !self.ledge_tip_until.is_empty() {
+            let now = self.step_count;
+            self.ledge_tip_until.retain(|_, until| *until >= now);
+            if std::env::var_os("KOPERLIB_NO_LEDGE_TIP").is_none() {
+                let wheel_bodies: HashSet<RigidBodyHandle> = self.kontras.values()
+                    .filter(|k| k.wheel_collider.is_some()).map(|k| k.body).collect();
+                for handle in self.ledge_tip_until.keys() {
+                    if wheel_bodies.contains(handle) { continue; }
+                    let Some(body) = self.bodies.get_mut(*handle) else { continue };
+                    let w = body.angvel();
+                    let tip = Vec3::new(w.x, 0.0, w.z);
+                    let spin = tip.length();
+                    if spin > LEDGE_TIP_SPIN {
+                        let kept = tip * (LEDGE_TIP_SPIN / spin);
+                        body.set_angvel(Vec3::new(kept.x, w.y, kept.z), true);
+                    }
+                }
+            }
+        }
         for (h,v,w) in held {
             if let Some(b)=self.bodies.get_mut(h) {
                 b.set_body_type(RigidBodyType::Dynamic,true);
@@ -801,6 +1509,19 @@ impl KhysWorld {
         }
         let t_pipeline = t_start.elapsed();
         self.koper_unwrap_joints();
+        if !self.pipeline.quarantine().is_empty() {
+            khys_log(format_args!("QUARANTINE step {} bodies {:?} colliders {:?}", self.step_count,
+                self.pipeline.quarantine().bodies(), self.pipeline.quarantine().colliders()));
+        }
+        if self.step_count % 60 == 0 && std::env::var_os("KOPER_STEER_TRACE").is_some() {
+            for id in [35, 36] {
+                let Some(rec) = self.joints.get(&id) else { continue };
+                let Some(j) = self.impulse_joints.get(rec.handle) else { continue };
+                let a = &self.bodies[j.body1()];
+                let b = &self.bodies[j.body2()];
+                khys_log(format_args!("JOINT LIVE step {} id {} bodies {}/{} enabled {}/{}/{} type {:?}/{:?} motor {:?} limits {:?}", self.step_count, id, rec.a, rec.b, a.is_enabled(), b.is_enabled(), j.data.is_enabled(), a.body_type(), b.body_type(), j.data.motors[JointAxis::AngX as usize], j.data.limits[JointAxis::AngX as usize]));
+            }
+        }
         if KHYS_VALIDATE_ISLANDS {
             // Two parts of ONE creation must never touch: a bearing and its flush-mounted head share
             // a cell, so a single contact between them is a full block of penetration and the solver
@@ -812,7 +1533,7 @@ impl KhysWorld {
                 let (Some(p1), Some(p2)) = (
                     self.colliders.get(pair.collider1).and_then(|c| c.parent()),
                     self.colliders.get(pair.collider2).and_then(|c| c.parent())) else { continue };
-                let (Some(x), Some(y)) = (hooks.assembly.get(&p1), hooks.assembly.get(&p2))
+                let (Some(x), Some(y)) = (assembly.get(&p1), assembly.get(&p2))
                     else { continue };
                 if x != y { continue; }
                 let name = |h| self.kontras.iter().find(|(_, k)| k.body == h).map(|(id, _)| *id);
@@ -850,15 +1571,15 @@ impl KhysWorld {
         self.rescue_nan_bodies();
         self.clamp_runaway_bodies();
         self.anti_clip();
-        self.detect_grid_rest();
+        self.detect_grid_rest(dt);
         let t_end = t_start.elapsed();
         let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
-        self.profile_acc[0] += ms(t_end);
-        self.profile_acc[1] += ms(t_sections);
-        self.profile_acc[2] += ms(t_fluid) - ms(t_sections);
-        self.profile_acc[3] += ms(t_pipeline) - ms(t_fluid);
-        self.profile_acc[4] += ms(t_project) - ms(t_pipeline);
-        self.profile_acc[5] += ms(t_end) - ms(t_project);
+        let last = [ms(t_end), ms(t_sections), ms(t_fluid) - ms(t_sections), ms(t_pipeline) - ms(t_fluid),
+            ms(t_project) - ms(t_pipeline), ms(t_end) - ms(t_project)];
+        for i in 0..6 {
+            self.profile_acc[i] += last[i];
+            self.profile_last[i] = last[i] as f32;
+        }
         self.profile_samples += 1;
         if self.profile_samples >= 60 {
             for i in 0..6 {
@@ -948,6 +1669,31 @@ impl KhysWorld {
         }
     }
 
+    // bodies hanging on an undriven bearing in the world, and how fast they went before the solver ran
+    fn hinged_before_step(&self) -> Vec<(RigidBodyHandle, Vec3)> {
+        self.joints.values().filter(|rec| rec.b == 0 && !rec.prismatic).filter_map(|rec| {
+            let motor = self.impulse_joints.get(rec.handle)?.data.motor(JointAxis::AngX);
+            if motor.is_some_and(|m| m.max_force > 0.0) { return None; }
+            let handle = self.kontras.get(&rec.a)?.body;
+            let b = self.bodies.get(handle)?;
+            (b.is_dynamic() && !b.is_sleeping()).then(|| (handle, b.linvel()))
+        }).collect()
+    }
+
+    // the ground pressing such a body right next to its axle can only push it away by turning it, and a
+    // hand's width of lever made that 100 rad/s: the far end of a refinebot left at 900 blocks/s. nothing
+    // honest speeds a body up this much in one step, so it stops instead. putting it back where it was
+    // kept it jammed, and it burst out harder a few steps later
+    fn hold_flung_hinges(&mut self, before: Vec<(RigidBodyHandle, Vec3)>) {
+        const MOST_IN_A_STEP: f32 = 60.0; // blocks/s
+        for (handle, linvel) in before {
+            let Some(b) = self.bodies.get_mut(handle) else { continue };
+            if (b.linvel() - linvel).length() <= MOST_IN_A_STEP { continue; }
+            b.set_linvel(Vec3::ZERO, false);
+            b.set_angvel(Vec3::ZERO, false);
+        }
+    }
+
     fn clamp_runaway_bodies(&mut self) {
         // NOT a gameplay speed limit — koper decreed kontras may zapierdalac as fast as they
         // want. this only catches genuine physics explosions before they NaN the world.
@@ -971,6 +1717,20 @@ impl KhysWorld {
     // last full second of per-phase averages, ms
     pub fn profile(&self) -> [f32; 6] { self.profile_out }
 
+    // the step that just ran, same six phases, ms
+    pub fn profile_last(&self) -> [f32; 6] { self.profile_last }
+
+    // how much there is to simulate right now: bodies, awake bodies, joints, pairs in contact. walks
+    // every contact pair, so it is for the slow-motion report and not for every step
+    pub fn load_counts(&self) -> [f32; 4] {
+        [
+            self.kontras.len() as f32,
+            self.islands.active_bodies().count() as f32,
+            self.joints.len() as f32,
+            self.narrow_phase.contact_pairs().filter(|p| p.has_any_active_contact()).count() as f32,
+        ]
+    }
+
     pub fn step_count(&self) -> u64 { self.step_count }
 
     // one step turns a joint way less than half a turn, so the shortest way round is the real one here
@@ -978,7 +1738,7 @@ impl KhysWorld {
         for rec in self.joints.values_mut() {
             if rec.prismatic { continue; }
             let Some(j) = self.impulse_joints.get(rec.handle) else { continue };
-            let (Some(b1), Some(b2)) = (self.bodies.get(j.body1), self.bodies.get(j.body2)) else { continue };
+            let (Some(b1), Some(b2)) = (self.bodies.get(j.body1()), self.bodies.get(j.body2())) else { continue };
             let Some(angle) = j.data.as_revolute().map(|r| r.angle(b1.rotation(), b2.rotation())) else { continue };
             if !angle.is_finite() { continue; }
             if let Some(last) = rec.last_angle {
@@ -997,10 +1757,163 @@ impl KhysWorld {
         std::mem::take(&mut self.pending_splits)
     }
 
+    pub fn take_pending_impacts(&mut self) -> Vec<ImpactEvent> {
+        std::mem::take(&mut self.pending_impacts)
+    }
+
+    fn snapshot_awake_velocities(&mut self) {
+        let scratch = &mut self.impact_scratch;
+        scratch.awake.clear();
+        scratch.slot.fill(0);
+        for (handle, body) in self.bodies.iter() {
+            if !body.is_dynamic() || body.is_sleeping() { continue; }
+            let index = handle.into_raw_parts().0 as usize;
+            if index >= scratch.slot.len() { scratch.slot.resize(index + 1, 0); }
+            let (lv, av, com) = (body.linvel(), body.angvel(), body.center_of_mass());
+            scratch.awake.push(PreVelocity {
+                handle,
+                lin: Vec3::new(lv.x, lv.y, lv.z),
+                ang: Vec3::new(av.x, av.y, av.z),
+                com: Vec3::new(com.x, com.y, com.z),
+            });
+            scratch.slot[index] = scratch.awake.len() as u32;
+        }
+    }
+
+    fn map_impact_owners(&self, owner: &mut Vec<i64>) {
+        owner.clear();
+        let mut put = |handle: RigidBodyHandle, id: i64| {
+            let index = handle.into_raw_parts().0 as usize;
+            if index >= owner.len() { owner.resize(index + 1, 0); }
+            owner[index] = id;
+        };
+        for (&id, k) in &self.kontras { put(k.body, id); }
+        for (&rid, ragdoll) in &self.ragdolls {
+            for &bone in &ragdoll.bones { put(bone, -rid); }
+        }
+    }
+
+    fn collect_impacts(&mut self) {
+        if self.impact_scratch.awake.is_empty() { return; }
+        let mut scratch = std::mem::take(&mut self.impact_scratch);
+        let mut owners_ready = false;
+        let mut found: Vec<ImpactEvent> = Vec::new();
+        let mut emitted: HashSet<i64> = HashSet::new();
+        for pair in self.narrow_phase.contact_pairs() {
+            if !pair.has_any_active_contact() { continue; }
+            let (Some(c1), Some(c2)) = (self.colliders.get(pair.collider1), self.colliders.get(pair.collider2)) else { continue };
+            let (h1, h2) = (c1.parent(), c2.parent());
+            let (v1_opt, v2_opt) = (scratch.before(h1), scratch.before(h2));
+            if v1_opt.is_none() && v2_opt.is_none() { continue; }
+
+            let mut total_impulse = 0.0f32;
+            let mut best_impulse = 0.0f32;
+            let mut best_point = Vec3::ZERO;
+            let mut best_normal = Vec3::Y;
+            for manifold in &pair.manifolds {
+                let n = manifold.data.normal;
+                let normal = Vec3::new(n.x, n.y, n.z);
+                let sub_pos = c1.shape().as_compound()
+                    .and_then(|comp| comp.shapes().get(manifold.subshape1 as usize))
+                    .map(|(iso, _)| *c1.position() * *iso)
+                    .unwrap_or_else(|| *c1.position());
+                for point in &manifold.points {
+                    let imp = point.data.impulse.max(0.0);
+                    if imp <= 0.0 { continue; }
+                    total_impulse += imp;
+                    if imp > best_impulse {
+                        best_impulse = imp;
+                        let wp = sub_pos.transform_point(point.local_p1);
+                        best_point = Vec3::new(wp.x, wp.y, wp.z);
+                        best_normal = normal;
+                    }
+                }
+            }
+            if total_impulse <= 0.0 || !total_impulse.is_finite() { continue; }
+
+            let v1_p = v1_opt.map_or(Vec3::ZERO, |v| v.lin + v.ang.cross(best_point - v.com));
+            let v2_p = v2_opt.map_or(Vec3::ZERO, |v| v.lin + v.ang.cross(best_point - v.com));
+            let closing_speed = (v1_p - v2_p).dot(best_normal);
+            if !closing_speed.is_finite() || closing_speed < IMPACT_MIN_SPEED { continue; }
+
+            if !owners_ready { self.map_impact_owners(&mut scratch.owner); owners_ready = true; }
+            let (id1, id2) = (scratch.owner(h1), scratch.owner(h2));
+            // two unknown bodies, or two bones of one ragdoll
+            if id1 == id2 { continue; }
+
+            let (body_a, body_b, normal) = if id1 != 0 {
+                (id1, id2, best_normal)
+            } else {
+                (id2, id1, -best_normal)
+            };
+            emitted.insert(body_a);
+            if body_b != 0 { emitted.insert(body_b); }
+            found.push(ImpactEvent {
+                body_a, body_b,
+                x: best_point.x, y: best_point.y, z: best_point.z,
+                nx: normal.x, ny: normal.y, nz: normal.z,
+                impulse: total_impulse,
+                speed: closing_speed,
+            });
+        }
+        // Fallback for fast CCD/bouncing impacts (e.g. small custom-shape parts) where the solver
+        // reversed the body's velocity cleanly inside the step so no active contact impulse remained
+        // in narrow_phase after the bounce.
+        let dt = self.params.dt;
+        for i in 0..scratch.awake.len() {
+            let PreVelocity { handle, lin: v_before, .. } = scratch.awake[i];
+            let Some(body) = self.bodies.get(handle) else { continue };
+            let v_after = body.linvel();
+            let v_free = v_before + self.gravity * (dt * body.gravity_scale());
+            let dv = Vec3::new(v_after.x, v_after.y, v_after.z) - v_free;
+            let dv_len = dv.length();
+            if !dv_len.is_finite() || dv_len < 3.5 { continue; }
+            if !owners_ready { self.map_impact_owners(&mut scratch.owner); owners_ready = true; }
+            let id = scratch.owner(Some(handle));
+            if id == 0 || emitted.contains(&id) { continue; }
+            let touching = body.colliders().iter().any(|&c| self.narrow_phase.contact_pairs_with(c).next().is_some());
+            if !touching { continue; }
+            let normal = -dv / dv_len;
+            let t = body.translation();
+            let pt = Vec3::new(t.x, t.y, t.z) + normal * 0.5;
+            emitted.insert(id);
+            found.push(ImpactEvent {
+                body_a: id, body_b: 0,
+                x: pt.x, y: pt.y, z: pt.z,
+                nx: normal.x, ny: normal.y, nz: normal.z,
+                impulse: dv_len * body.mass(),
+                speed: dv_len,
+            });
+        }
+        self.impact_scratch = scratch;
+        if found.is_empty() { return; }
+        self.pending_impacts.extend(found);
+        if self.pending_impacts.len() > MAX_PENDING_IMPACTS {
+            self.pending_impacts.sort_by(|a, b| b.speed.total_cmp(&a.speed));
+            self.pending_impacts.truncate(MAX_PENDING_IMPACTS);
+        }
+    }
+
     // every section any kontra could touch soon: OBB world box + margin + velocity lookahead,
     // and a fat pad straight down so a falling kontra always has a floor waiting
     fn wanted_sections(&self) -> HashSet<[i32; 3]> {
         let mut wanted: HashSet<[i32; 3]> = HashSet::new();
+        for r in self.ragdolls.values() {
+            for h in &r.bones {
+                let Some(b) = self.bodies.get(*h) else { continue };
+                let t = b.translation();
+                let v = b.linvel() * 0.75;
+                let lo = Vec3::new(t.x, t.y, t.z) - Vec3::splat(3.0) + Vec3::new(v.x, v.y, v.z).min(Vec3::ZERO) - Vec3::new(0.0, 4.0, 0.0);
+                let hi = Vec3::new(t.x, t.y, t.z) + Vec3::splat(3.0) + Vec3::new(v.x, v.y, v.z).max(Vec3::ZERO);
+                for sx in sections::sec_coord(lo.x.floor() as i32)..=sections::sec_coord(hi.x.floor() as i32) {
+                    for sy in sections::sec_coord(lo.y.floor() as i32)..=sections::sec_coord(hi.y.floor() as i32) {
+                        for sz in sections::sec_coord(lo.z.floor() as i32)..=sections::sec_coord(hi.z.floor() as i32) {
+                            if self.terrain_y_bounds.map_or(true, |(min, max)| sy >= min && sy <= max) { wanted.insert([sx, sy, sz]); }
+                        }
+                    }
+                }
+            }
+        }
         for k in self.kontras.values() {
             let b = match self.bodies.get(k.body) { Some(b) => b, None => continue };
             let t = b.translation();
@@ -1021,7 +1934,12 @@ impl KhysWorld {
                 wanted.extend(keys.into_iter().filter(|key| self.terrain_y_bounds.map_or(true, |(min,max)|key[1]>=min && key[1]<=max)));
                 continue;
             }
-            let look = Vec3::new(v.x, v.y, v.z) * 0.75;
+            // the look-ahead is capped: a held body that had crept up to 10000 b/s asked for ten million
+            // sections a step on the server (owner 2026-12-11), and the java side can never serve that many,
+            // so the body never got its terrain and stayed held. 96 blocks is 0.75 s at 128 b/s
+            let mut look = Vec3::new(v.x, v.y, v.z) * 0.75;
+            if !look.is_finite() { look = Vec3::ZERO; }
+            if look.length() > LOOK_AHEAD_MAX { look = look.normalize() * LOOK_AHEAD_MAX; }
             let min = pos - ext - Vec3::splat(4.0) + look.min(Vec3::ZERO) - Vec3::new(0.0, 12.0, 0.0);
             let max = pos + ext + Vec3::splat(4.0) + look.max(Vec3::ZERO);
             let (sx0, sy0, sz0) = (sections::sec_coord(min.x.floor() as i32),
@@ -1030,11 +1948,136 @@ impl KhysWorld {
             let (sx1, sy1, sz1) = (sections::sec_coord(max.x.floor() as i32),
                                    sections::sec_coord(max.y.floor() as i32),
                                    sections::sec_coord(max.z.floor() as i32));
+            let (sy0, sy1) = self.terrain_y_bounds.map_or((sy0, sy1), |(lo, hi)| (sy0.max(lo), sy1.min(hi)));
             for sx in sx0..=sx1 { for sy in sy0..=sy1 { for sz in sz0..=sz1 {
                 wanted.insert([sx, sy, sz]);
             }}}
         }
         wanted
+    }
+
+    // a ragdoll must not move into cells whose terrain the engine has not been given yet: it would
+    // fall straight through the world. its bones wait, velocity kept, until those sections arrive
+    // a giant reaches over terrain the game has not given us (not uploaded yet, or chunks nobody loaded)
+    // and there is no floor in the engine there: it fell through the world and got culled. it waits with
+    // its motion kept, its whole machine with it. real games only: terrain_y_bounds says where terrain
+    // exists at all, and a bare engine world has no game feeding it sections
+    // a giant over terrain that has not arrived would fall through the world. its whole assembly waits as
+    // Fixed until the terrain is there and then goes on with the motion it had. it used to be made Fixed
+    // for each step and woken again after it with its kept speed, so a plane that had wandered out of the
+    // loaded chunks stayed awake for good: on MechanikaCraft (2026-12-15) one such parked plane kept the
+    // solver at 7-10 ms a step with nobody near
+    fn hold_giants_without_terrain(&mut self) {
+        let Some((y_min, y_max)) = self.terrain_y_bounds else {
+            self.release_waiting_giants(None);
+            return;
+        };
+        let groups = self.assemblies();
+        let group_of = |h: RigidBodyHandle| groups.get(&h).copied().unwrap_or(h.0.into_raw_parts().0);
+        self.waiting_giants.retain(|h, _| self.bodies.get(*h).is_some_and(|b| b.is_fixed()));
+        let mut blocked = HashSet::new();
+        let mut waiting = HashSet::new();
+        for k in self.kontras.values() {
+            // every body, not just giants: a crate loaded with the world fell into the ground before the
+            // chunks under it came in, and climbed out shaking once they did (owner 2026-12-18)
+            let Some(b) = self.bodies.get(k.body) else { continue };
+            let wait = self.waiting_giants.contains_key(&k.body);
+            if wait { waiting.insert(group_of(k.body)); }
+            else if !b.is_dynamic() || b.is_sleeping() { continue; }
+            if !self.giant_has_terrain(k, b, y_min, y_max) { blocked.insert(group_of(k.body)); }
+        }
+        let released: HashSet<u32> = waiting.difference(&blocked).copied().collect();
+        if !released.is_empty() { self.release_waiting_giants(Some(&released.iter().copied().collect())); }
+        if blocked.is_empty() { return; }
+        for k in self.kontras.values() {
+            if !blocked.contains(&group_of(k.body)) || k.frozen_motion.is_some() { continue; }
+            let Some(b) = self.bodies.get_mut(k.body) else { continue };
+            if !b.is_dynamic() { continue; }
+            self.waiting_giants.insert(k.body, (b.linvel(), b.angvel()));
+            b.set_body_type(RigidBodyType::Fixed, true);
+        }
+    }
+
+    // a giant is ready when most of the terrain around it is known. a titan is longer than a low render
+    // distance is wide, and half of one past the loaded chunks is normal flight
+    fn giant_has_terrain(&self, k: &KontraKtion, b: &RigidBody, y_min: i32, y_max: i32) -> bool {
+        let t = b.translation();
+        let r = b.rotation();
+        let m = glam::Mat3::from_quat(Quat::from_xyzw(r.x, r.y, r.z, r.w));
+        let h = k.obb.half;
+        let ext = Vec3::new(
+            m.x_axis.x.abs() * h.x + m.y_axis.x.abs() * h.y + m.z_axis.x.abs() * h.z,
+            m.x_axis.y.abs() * h.x + m.y_axis.y.abs() * h.y + m.z_axis.y.abs() * h.z,
+            m.x_axis.z.abs() * h.x + m.y_axis.z.abs() * h.y + m.z_axis.z.abs() * h.z,
+        );
+        let pos = Vec3::new(t.x, t.y, t.z);
+        let (lo, hi) = (pos - ext - Vec3::splat(1.0), pos + ext + Vec3::splat(1.0));
+        let (mut known, mut missing) = (0u32, 0u32);
+        for sx in sections::sec_coord(lo.x.floor() as i32)..=sections::sec_coord(hi.x.floor() as i32) {
+            for sz in sections::sec_coord(lo.z.floor() as i32)..=sections::sec_coord(hi.z.floor() as i32) {
+                for sy in sections::sec_coord(lo.y.floor() as i32)..=sections::sec_coord(hi.y.floor() as i32) {
+                    if sy < y_min || sy > y_max { continue; }
+                    if self.sections.has(&[sx, sy, sz]) { known += 1; } else { missing += 1; }
+                }
+            }
+        }
+        // a giant may hang past the loaded chunks, a small body has nothing to stand on until all of it is there
+        if k.hull.is_some() { missing <= known.saturating_mul(3) } else { missing == 0 }
+    }
+
+    // None lets every waiting giant go
+    fn release_waiting_giants(&mut self, groups: Option<&HashSet<u32>>) {
+        if self.waiting_giants.is_empty() { return; }
+        let assembly = if groups.is_some() { self.assemblies() } else { HashMap::new() };
+        let go: Vec<RigidBodyHandle> = self.waiting_giants.keys().copied().filter(|h| groups.map_or(true, |g|
+            g.contains(&assembly.get(h).copied().unwrap_or(h.0.into_raw_parts().0)))).collect();
+        for h in go {
+            let Some((v, w)) = self.waiting_giants.remove(&h) else { continue };
+            let Some(b) = self.bodies.get_mut(h) else { continue };
+            if !b.is_fixed() { continue; }
+            b.set_body_type(RigidBodyType::Dynamic, true);
+            b.set_linvel(v, true);
+            b.set_angvel(w, true);
+        }
+    }
+
+    fn hold_ragdolls_without_terrain(&mut self, dt: f32) -> Vec<(RigidBodyHandle, Vec3, Vec3)> {
+        let mut held = Vec::new();
+        let ids: Vec<i64> = self.ragdolls.keys().copied().collect();
+        for id in ids {
+            let mut keys = HashSet::new();
+            for h in &self.ragdolls[&id].bones {
+                let Some(b) = self.bodies.get(*h) else { continue };
+                let t = b.translation();
+                let v = b.linvel();
+                let p = Vec3::new(t.x, t.y, t.z);
+                let end = p + Vec3::new(v.x, v.y, v.z) * dt * 2.0;
+                let lo = p.min(end) - Vec3::splat(1.5);
+                let hi = p.max(end) + Vec3::splat(1.5);
+                for sx in sections::sec_coord(lo.x.floor() as i32)..=sections::sec_coord(hi.x.floor() as i32) {
+                    for sy in sections::sec_coord(lo.y.floor() as i32)..=sections::sec_coord(hi.y.floor() as i32) {
+                        for sz in sections::sec_coord(lo.z.floor() as i32)..=sections::sec_coord(hi.z.floor() as i32) {
+                            if self.terrain_y_bounds.map_or(true, |(min, max)| sy >= min && sy <= max) { keys.insert([sx, sy, sz]); }
+                        }
+                    }
+                }
+            }
+            let mut ready = true;
+            for key in keys {
+                if self.sections.sections.contains_key(&key) { continue; }
+                ready = false;
+                if !self.sections.missing.contains(&key) { self.sections.missing.push(key); }
+            }
+            if ready { continue; }
+            for h in &self.ragdolls[&id].bones {
+                if let Some(b) = self.bodies.get_mut(*h) {
+                    if !b.is_dynamic() { continue; }
+                    held.push((*h, b.linvel(), b.angvel()));
+                    b.set_body_type(RigidBodyType::Fixed, true);
+                }
+            }
+        }
+        held
     }
 
     fn hold_unprepared_flight(&mut self, dt: f32) -> Vec<(RigidBodyHandle,Vec3,Vec3)> {
@@ -1083,11 +2126,13 @@ impl KhysWorld {
         // "bearing loses its half" koper kept seeing
         let pinned: std::collections::HashSet<i64> = self.joints.values()
             .filter(|rec| rec.b == 0).map(|rec| rec.a).collect();
-        let sections = &self.sections;
-        let kontras  = &self.kontras;
-        let bodies   = &mut self.bodies;
+        let sections  = &self.sections;
+        let kontras   = &self.kontras;
+        let colliders = &self.colliders;
+        let bodies    = &mut self.bodies;
         for (id, k) in kontras.iter() {
-            if pinned.contains(id) { continue; }
+            // and a wagon's floor may dip into the bank its rails run over
+            if pinned.contains(id) || k.rail_bed.is_some() { continue; }
             let b = match bodies.get_mut(k.body) { Some(b) => b, None => continue };
             if b.is_sleeping() { continue; }
             let lv = b.linvel();
@@ -1097,7 +2142,31 @@ impl KhysWorld {
             let q = Quat::from_xyzw(r.x, r.y, r.z, r.w);
             let pos = Vec3::new(t.x, t.y, t.z);
             let mut worst = 0.0f32;
-            for off in &k.block_offsets {
+            if let Some(book) = k.hull.as_ref() {
+                // a titan answers from the corners of its merged boxes, a slice of chunks per pass.
+                // this is a rescue for something already gone wrong, a third of a second is fine,
+                // and it never reads a chunk with nothing solid around it
+                let slice = (self.step_count / 5) % 4;
+                for (index, (key, chunk)) in book.chunks.iter().enumerate() {
+                    if index as u64 % 4 != slice { continue; }
+                    let middle = Vec3::new(key[0] as f32 + 0.5, key[1] as f32 + 0.5, key[2] as f32 + 0.5) * 16.0;
+                    if !sections.any_solid_around(pos + q * middle, 15.0) { continue; }
+                    for off in &chunk.probes {
+                        let wp = pos + q * Vec3::from(*off);
+                        let (cx, cy, cz) = (wp.x.floor() as i32, wp.y.floor() as i32, wp.z.floor() as i32);
+                        if !sections.solid_at(cx, cy, cz) { continue; }
+                        let depth = (cy as f32 + 1.0) - wp.y;
+                        if depth > worst { worst = depth; }
+                    }
+                }
+            }
+            let plain_blocks: &[[f32; 3]] = if k.hull.is_some() { &[] } else { &k.block_offsets };
+            for (i, off) in plain_blocks.iter().enumerate() {
+                // a cell without collision (water the body carries) may sit in the ground: water spilled
+                // beside the hull came down into it and this lifted the whole body every five steps
+                if let Some(h) = k.colliders.get(i) {
+                    if colliders.get(*h).map_or(false, |c| !c.is_enabled()) { continue; }
+                }
                 let wp = pos + q * Vec3::from(*off);
                 let (cx, cy, cz) = (wp.x.floor() as i32, wp.y.floor() as i32, wp.z.floor() as i32);
                 if !sections.solid_at(cx, cy, cz) { continue; }
@@ -1119,21 +2188,28 @@ impl KhysWorld {
         }
     }
 
+    // a body that just moved has to stand still this long before it counts as parked again. a lift
+    // reversing at its stop stood for a quarter second, turned into world blocks, and turned back: every
+    // rider was dropped from the body and picked up again at each end, and the player sank into the plate
+    // in between (KL-134). a body that never moved since it was made is parked at once, as before
     // DETECTION ONLY — never touches the body. a kontra that happens to rest exactly on the
     // world grid (freshly assembled ones do, until their first real move) gets served to vanilla
     // as real solid blocks; anything rotated or offset stays on the SAT path. a 40° ramp is a
     // ramp, it stays a 40° ramp — no snapping, no sliding, koper said so and koper is right.
-    fn detect_grid_rest(&mut self) {
+    fn detect_grid_rest(&mut self, dt: f32) {
         for k in self.kontras.values_mut() {
             let b = match self.bodies.get(k.body) { Some(b) => b, None => continue };
-            if b.is_sleeping() { continue; } // keeps whatever state it fell asleep with
+            // keeps the state it fell asleep with. one still waiting out REPARK_SECONDS goes on counting
+            if b.is_sleeping() && (k.aligned || k.rest_time >= REPARK_SECONDS) { continue; }
             let lv = b.linvel();
             let av = b.angvel();
             if Vec3::new(lv.x, lv.y, lv.z).length() > 0.03
                 || Vec3::new(av.x, av.y, av.z).length() > 0.03 {
                 k.aligned = false;
+                k.rest_time = 0.0;
                 continue;
             }
+            k.rest_time = (k.rest_time + dt).min(REPARK_SECONDS);
             let r = b.rotation();
             let q = Quat::from_xyzw(r.x, r.y, r.z, r.w).normalize();
             let (qa, angle) = nearest_grid_quat(q);
@@ -1148,7 +2224,8 @@ impl KhysWorld {
             let off0 = match k.block_offsets.first() { Some(o) => Vec3::from(*o), None => continue };
             let w0 = pos + qa * off0; // qa not q — fp noise must not wobble the cell mapping
             let e = Vec3::new(frac01(w0.x) - 0.5, frac01(w0.y) - 0.5, frac01(w0.z) - 0.5);
-            k.aligned = e.x.abs() < eps && e.y.abs() < eps && e.z.abs() < eps;
+            let on_grid = e.x.abs() < eps && e.y.abs() < eps && e.z.abs() < eps;
+            k.aligned = on_grid && (k.aligned || k.rest_time >= REPARK_SECONDS);
         }
     }
 
@@ -1170,9 +2247,19 @@ impl KhysWorld {
             });
         }
         snap.missing_sections = self.sections.missing.clone();
+        snap.step = self.step_count;
+        for (id, r) in &self.ragdolls {
+            let mut out = Vec::with_capacity(r.bones.len() * RAGDOLL_BONE_LEN);
+            for h in &r.bones {
+                let Some(b) = self.bodies.get(*h) else { out.extend([0.0; RAGDOLL_BONE_LEN]); continue };
+                let (t, q, v, w) = (b.translation(), b.rotation(), b.linvel(), b.angvel());
+                out.extend([t.x, t.y, t.z, q.x, q.y, q.z, q.w, v.x, v.y, v.z, w.x, w.y, w.z]);
+            }
+            snap.ragdolls.insert(*id, out);
+        }
         for (jid, rec) in &self.joints {
             let j = match self.impulse_joints.get(rec.handle) { Some(j) => j, None => continue };
-            let (b1, b2) = match (self.bodies.get(j.body1), self.bodies.get(j.body2)) {
+            let (b1, b2) = match (self.bodies.get(j.body1()), self.bodies.get(j.body2())) {
                 (Some(b1), Some(b2)) => (b1, b2),
                 _ => continue,
             };
@@ -1231,9 +2318,11 @@ impl KhysWorld {
     #[allow(clippy::too_many_arguments)]
     fn blade_axial_torque(
         aero: &[AeroSurface], qrot: Quat, local_com: Vec3, center: Vec3, lin: Vec3, ang: Vec3,
-        wind: Vec3, axis: Vec3, hand: f32, density: f32, extreme: bool,
+        wind: Vec3, axis: Vec3, hand: f32, density: f32, extreme: bool, wet: f32, cavitation: f32,
     ) -> f32 {
         let mut torque = 0.0f32;
+        let medium = blade_medium(hand, wet);
+        if medium <= 0.02 { return 0.0; }
         for s in aero {
             if s.propeller <= 0.0 || s.area <= 0.0 { continue; }
             let normal = if s.chunky { axis } else { qrot * s.normal };
@@ -1242,9 +2331,13 @@ impl KhysWorld {
             let arm = qrot * (s.off - local_com);
             let blade_arm = qrot * (s.off - center);
             let radius = (blade_arm - axis * blade_arm.dot(axis)).length().max(0.25);
-            let incidence = (PROP_PITCH / radius).atan() * along.signum() * hand;
-            let force = Self::aero_panel_force(lin + ang.cross(arm) - wind, normal, s.area, s.cd, 2.0,
-                density, 1.0, extreme, None, 0.0, 1.0, incidence, s.propeller);
+            let incidence = (PROP_PITCH / radius).atan() * along.signum() * hand.signum();
+            // the medium the force loop gave these blades: `wet` of water, out of the wind, cavitating
+            let mut vel = lin + ang.cross(arm) - wind * (1.0 - wet);
+            let speed = vel.length();
+            if wet > 0.0 && speed > cavitation { vel *= 1.0 + (cavitation / speed - 1.0) * wet; }
+            let force = Self::aero_panel_force(vel, normal, s.area, s.cd, 2.0 * medium,
+                density, 1.0, extreme, None, 0.0, 1.0, incidence, s.propeller * medium);
             torque += arm.cross(force).dot(axis);
         }
         torque
@@ -1334,6 +2427,7 @@ impl KhysWorld {
         // to moon gravity got earth-strength buoyancy and every boat there jumped out of the water
         let g_mag = self.gravity.length();
         const WATER_DRAG: f32 = 2.5;
+        const HEAVE_DAMPING: f32 = 0.35;
 
         let fluids = &self.fluids;
         let sections = &self.sections;
@@ -1347,35 +2441,77 @@ impl KhysWorld {
 
         for k in kontras.values_mut() {
             let b = match bodies.get_mut(k.body) { Some(b) => b, None => continue };
-            if b.is_sleeping() { continue; }
+            if b.is_sleeping() {
+                // a hull asleep on the bottom still takes water through its mouths. without this the flood
+                // froze where the body fell asleep: feet in water, eyes in the dry part (owner 2026-11-21).
+                // a flood that moves wakes it, a flooded hull has less to float on
+                let before = k.flood;
+                let t = b.translation();
+                let r = b.rotation();
+                hull_flood(k, sections, fluids, Vec3::new(t.x, t.y, t.z), Quat::from_xyzw(r.x, r.y, r.z, r.w), dt);
+                if (k.flood - before).abs() > 1.0e-4 { b.wake_up(true); }
+                continue;
+            }
             let mut wet_blocks = 0usize;
             let t = b.translation();
             let pos = Vec3::new(t.x, t.y, t.z);
             let r = b.rotation();
             let q = Quat::from_xyzw(r.x, r.y, r.z, r.w);
-            let lv = b.linvel(); let lin = Vec3::new(lv.x, lv.y, lv.z);
-            let av = b.angvel(); let ang = Vec3::new(av.x, av.y, av.z);
 
+            // blades meet the water in apply_aero, as blades. the block drag below is for hulls: on a
+            // spinning propeller it was a brake of 1.5 per block for every block a second of tip speed,
+            // which stalled a submerged propeller and let one at the water line surge and stall in turns
+            let block_drag = if k.aero.iter().any(|s| s.propeller > 0.0) { 0.0 } else { WATER_DRAG };
+            hull_air_water(k, b, sections, fluids, pos, q, g_mag, rho, block_drag, dt);
+            let slip = hull_slip(k.block_offsets.len());
+            // one block's share of the body's weight, for the heave damping below
+            let block_mass = b.mass() / (k.block_offsets.len().max(1) as f32);
+            if k.hull.is_some() {
+                k.submerged = hull_water(k, b, sections, fluids, pos, q, g_mag, rho, block_drag);
+                continue;
+            }
             for off in &k.block_offsets {
                 let arm = q * Vec3::from(*off);
                 let wp = pos + arm;
-                let (cx, cy, cz) = (wp.x.floor() as i32, wp.y.floor() as i32, wp.z.floor() as i32);
-                let wet = sections.fluid_at(cx, cy, cz) || fluids.contains_key(&[cx, cy, cz]);
-                if !wet { continue; }
-                wet_blocks += 1;
-                // surface sits at the top of the highest wet cell; a wet cell above = fully under
-                let above = sections.fluid_at(cx, cy + 1, cz) || fluids.contains_key(&[cx, cy + 1, cz]);
-                let surface = if above { f32::INFINITY } else { cy as f32 + 0.9 };
+                // the block spans two cells up and down. it used to ask only the cell of its centre: a
+                // floater (8x lift for its weight) floats with its centre in the dry cell over the water,
+                // so up there it got nothing, fell in, got eight times its weight and jumped out again,
+                // forever (owner 2026-12-16, "the floater jumps on the water by itself"). now the water
+                // under its bottom face counts, from the lower of the two cells it reaches into
+                let (cx, cz) = (wp.x.floor() as i32, wp.z.floor() as i32);
+                let low = (wp.y - 0.5).floor() as i32;
+                let wet_at = |y: i32| sections.fluid_at(cx, y, cz) || fluids.contains_key(&[cx, y, cz]);
+                let surface = if wet_at(low + 1) {
+                    // surface sits at the top of the highest wet cell; a wet cell above = fully under
+                    if wet_at(low + 2) { f32::INFINITY } else { (low + 1) as f32 + 0.9 }
+                } else if wet_at(low) {
+                    low as f32 + 0.9
+                } else {
+                    continue;
+                };
                 let frac = (surface - (wp.y - 0.5)).clamp(0.0, 1.0);
+                if frac > 0.0 { wet_blocks += 1; }
                 if frac <= 0.0 { continue; }
                 let key = [jround(off[0]), jround(off[1]), jround(off[2])];
                 let vol = k.buoy_volumes.get(&key).copied().unwrap_or(1.0);
                 if vol <= 0.0 { continue; }
-                let v_pt = lin + ang.cross(arm);
+                let v_pt = b.velocity_at_point(wp);
                 let up = g_mag * rho * vol * frac * k.buoy_scale;
-                let drag = -v_pt * (rho * vol * frac * WATER_DRAG);
-                let f = Vec3::new(drag.x, up + drag.y, drag.z);
-                if f.is_finite() { b.add_force_at_point(f, wp, true); }
+                // drag goes with the size of the block, not with what it displaces: on a pack's mass
+                // scale a wooden block displaces five and a hull of them stood in the water like in tar
+                let drag = -Vec3::new(v_pt.x * slip, v_pt.y, v_pt.z * slip) * (rho * vol.min(1.0) * frac * block_drag);
+                // up and down, a block that lifts far more than it weighs (a floater: 8x) is a stiff
+                // spring, and buoyancy read a step late pumps it: the drag above, sized for a plank,
+                // could not take that out and a floater bobbed higher and higher (owner 2026-12-16).
+                // so at least HEAVE_DAMPING of what would stop it dead in one swing
+                let stiffness = g_mag * rho * vol * k.buoy_scale;
+                let heave = 2.0 * HEAVE_DAMPING * (stiffness * block_mass).max(0.0).sqrt();
+                let have = rho * vol.min(1.0) * frac * block_drag;
+                let extra = if block_drag > 0.0 { (heave - have).max(0.0) } else { 0.0 };
+                let f = Vec3::new(drag.x, up + drag.y - v_pt.y * extra, drag.z);
+                // false: sleepers are skipped above, and a strong wake every step keeps a resting
+                // floater from ever sleeping (see apply_aero)
+                if f.is_finite() { b.add_force_at_point(f, wp, false); }
             }
             k.submerged = if k.block_offsets.is_empty() { 0.0 }
                 else { wet_blocks as f32 / k.block_offsets.len() as f32 };
@@ -1406,6 +2542,14 @@ impl KhysWorld {
             if let Some(ka) = self.kontras.get(&rec.a) { root.entry(ka.body).or_insert(ka.body); }
             if let Some(kb) = self.kontras.get(&rec.b) { root.entry(kb.body).or_insert(kb.body); }
             let (Some(ka), Some(kb)) = (self.kontras.get(&rec.a), self.kontras.get(&rec.b)) else { continue };
+            let (ha, hb) = (ka.body, kb.body);
+            root.entry(ha).or_insert(ha);
+            root.entry(hb).or_insert(hb);
+            let (ra, rb) = (find(&mut root, ha), find(&mut root, hb));
+            if ra != rb { root.insert(ra, rb); }
+        }
+        for &(a, b) in &self.no_contact {
+            let (Some(ka), Some(kb)) = (self.kontras.get(&a), self.kontras.get(&b)) else { continue };
             let (ha, hb) = (ka.body, kb.body);
             root.entry(ha).or_insert(ha);
             root.entry(hb).or_insert(hb);
@@ -1721,6 +2865,10 @@ impl KhysWorld {
     }
 
     fn destroy_joint(&mut self, joint_id: i64) {
+        if let Some((_, _, handle)) = self.rope_joints.remove(&joint_id) {
+            self.impulse_joints.remove(handle, true);
+            return;
+        }
         let Some(rec) = self.joints.remove(&joint_id) else { return };
         self.joint_topology_dirty = true;
         self.impulse_joints.remove(rec.handle, true);
@@ -1756,6 +2904,19 @@ impl KhysWorld {
         #[allow(non_snake_case)]
         let G: f32 = self.gravity.length();
         const RHO0: f32 = 0.08; // khysics mass scale, not kilograms
+        // water against sea level air for wings, fins and blades. real water is 800 times air and
+        // nothing built from blocks would survive that; this is enough for a propeller to push a
+        // hull through water drag and for a rudder to turn it
+        const WATER_AERO: f32 = 6.0;
+        // a blade in water stops gaining force past this speed, like a propeller that cavitates. the
+        // force goes with speed squared, and a propeller that spun up in the air at a hundred radians
+        // a second and then dipped threw its boat out of the water (owner's outrigger boat, 2026-11-11)
+        const CAVITATION_SPEED: f32 = 10.0;
+        let cavitate = |vel: Vec3, wet: f32| -> Vec3 {
+            let speed = vel.length();
+            if wet <= 0.0 || speed <= CAVITATION_SPEED { return vel; }
+            vel * (1.0 + (CAVITATION_SPEED / speed - 1.0) * wet)
+        };
 
         let wind = self.wind;
         let self_up = (-self.gravity).try_normalize().unwrap_or(Vec3::Y);
@@ -1825,6 +2986,19 @@ impl KhysWorld {
             }
         }
         let sections = &self.sections;
+        let fluids = &self.fluids;
+        // a surface under water works in water: thicker than air and out of the wind. that is all a
+        // boat propeller, a rudder and a keel are, the same blades and fins as on a plane
+        // 0 in air, 1 under water, the share of the surface's own height that is under in between.
+        // all or nothing by cell made every blade that crossed the water line hit a wall of six times
+        // the density, and a propeller half out of the water shook its boat (owner 2026-11-11)
+        let wet_at = |at: Vec3| -> f32 {
+            let (x, y, z) = (at.x.floor() as i32, at.y.floor() as i32, at.z.floor() as i32);
+            let wet = |x: i32, y: i32, z: i32| sections.fluid_at(x, y, z) || fluids.contains_key(&[x, y, z]);
+            if !wet(x, y, z) { return 0.0; }
+            if wet(x, y + 1, z) { return 1.0; }
+            (y as f32 + 0.9 - (at.y - 0.5)).clamp(0.0, 1.0)
+        };
         let prop_reaction = self.prop_reaction;
         // part of each working rotor's drag torque handed back to the body its motor pushes against
         let mut counter_torque: Vec<(i64, Vec3)> = Vec::new();
@@ -1862,6 +3036,18 @@ impl KhysWorld {
                 RHO0 * self.atmosphere_scale * self.air_density
                     * (-(y - self.air_sea_level) / self.air_scale_height).exp().clamp(self.air_min_density, 1.25)
             };
+            // how wet a propeller is, as one number for all its blades. blade by blade, each one that
+            // came round into the water stopped the propeller and the next let it go: a propeller on
+            // the water line shook at its blade rate and walked its boat sideways like a paddle wheel
+            let prop_wet = if rotor_axis.contains_key(kontra_id) {
+                let (mut sum, mut blades) = (0.0f32, 0.0f32);
+                for s in &k.aero {
+                    if s.propeller <= 0.0 || s.area <= 0.0 { continue; }
+                    sum += wet_at(pos + qrot * (s.off - local_com));
+                    blades += 1.0;
+                }
+                if blades > 0.0 { Some(sum / blades) } else { None }
+            } else { None };
             let mut net_force = Vec3::ZERO;
             let mut net_torque = Vec3::ZERO;
             let mut radius = 1.0f32;
@@ -1992,7 +3178,8 @@ impl KhysWorld {
                     net_torque -= ang * (mass * 1.8);
                     // Low keeps its lumped wing but still transfers motor power through propeller blades.
                     if let Some(&(mount, hand)) = rotor_axis.get(kontra_id) {
-                        if blade_axis != Vec3::ZERO {
+                        let medium = blade_medium(hand, prop_wet.unwrap_or(0.0));
+                        if blade_axis != Vec3::ZERO && medium > 0.02 {
                             let spin_axis = blade_axis;
                             for surface in &k.aero {
                                 if surface.propeller <= 0.0 || surface.area <= 0.0 { continue; }
@@ -2003,10 +3190,10 @@ impl KhysWorld {
                                 radius = radius.max(arm.length());
                                 let blade_arm = qrot * (surface.off - rotor_centers[kontra_id]);
                                 let blade_radius = (blade_arm-mount*blade_arm.dot(mount)).length().max(0.25);
-                                let incidence = (PROP_PITCH/blade_radius).atan()*along.signum()*hand;
+                                let incidence = (PROP_PITCH/blade_radius).atan()*along.signum()*hand.signum();
                                 let force = Self::aero_panel_force(
-                                    lin+ang.cross(arm)-wind, normal, surface.area, surface.cd, 2.0,
-                                    density_at(pos.y+arm.y), 1.0, false, None, 0.0, 1.0, incidence, surface.propeller,
+                                    lin+ang.cross(arm)-wind, normal, surface.area, surface.cd, 2.0 * medium,
+                                    density_at(pos.y+arm.y), 1.0, false, None, 0.0, 1.0, incidence, surface.propeller * medium,
                                 );
                                 net_force += force;
                                 net_torque += spin_axis * arm.cross(force).dot(spin_axis);
@@ -2049,7 +3236,9 @@ impl KhysWorld {
                         if s.area <= 0.0 { continue; }
                         let arm = qrot * (s.off - local_com);
                         radius = radius.max(arm.length());
-                        let point_vel = lin + ang.cross(arm) - wind;
+                        let in_water = match prop_wet { Some(wet) if s.propeller > 0.0 => wet, _ => wet_at(pos + arm) };
+                        let point_vel = lin + ang.cross(arm) - wind * (1.0 - in_water);
+                        let point_vel = cavitate(point_vel, in_water);
                         // a plate lying flat in the plane it spins in is a propeller blade. blocks
                         // can't be twisted, so it gets a fixed blade pitch, signed so the push always
                         // runs along the spin axis: spin it the other way and it pulls instead.
@@ -2067,8 +3256,9 @@ impl KhysWorld {
                         // radius so every piece of it runs out of pull at the same forward speed,
                         // PROP_PITCH blocks per radian of spin. a flat 0.2 rad plate one block out ran
                         // out at ~12 m/s, slower than any wing needs, so nothing ever took off
+                        let medium = blade_medium(hand, in_water);
                         let propelling = rotor.is_some() && rotor_relative_spin[kontra_id].abs() > 1.0
-                            && along.abs() > 0.97 && s.propeller > 0.0;
+                            && along.abs() > 0.97 && s.propeller > 0.0 && medium > 0.02;
                         // tailplane decalage: a surface well behind the machine's centre of mass along the
                         // flight path flies a bit flatter than the wing. with both at the same angle a flat
                         // tail trims the plane at zero lift and it just dives. measured from the whole
@@ -2090,15 +3280,15 @@ impl KhysWorld {
                                 let blade_arm = qrot * (s.off - rotor_centers[kontra_id]);
                                 let mount = rotor.unwrap();
                                 let radius = (blade_arm - mount * blade_arm.dot(mount)).length().max(0.25);
-                                (PROP_PITCH / radius).atan() * along.signum() * hand
+                                (PROP_PITCH / radius).atan() * along.signum() * hand.signum()
                             }
                             Some(_) => 0.0,
                         };
                         let force = Self::aero_panel_force(
                             point_vel, normal, s.area, s.cd,
-                            if propelling { 2.0 } else { s.cl },
-                            density_at(pos.y + arm.y), aspect_ratio, false, None, 0.0, 1.0, incidence,
-                            if propelling { s.propeller } else { 0.0 },
+                            if propelling { 2.0 * medium } else { s.cl },
+                            { let air = density_at(pos.y + arm.y); air + (RHO0 * WATER_AERO - air) * in_water }, aspect_ratio, false, None, 0.0, 1.0, incidence,
+                            if propelling { s.propeller * medium } else { 0.0 },
                         );
                         net_force += force;
                         // an airframe feels every panel's lever arm: the tail keeps the nose into the
@@ -2133,12 +3323,39 @@ impl KhysWorld {
                     // a spinning rotor's blocks are blades, which the blade panels below already treat as
                     // thin airfoils. pressing on their faces like a brick's added a bluff disk's drag that
                     // ate the thrust: in extreme a prop pulled backwards at 28 b/s and no plane climbed
-                    for off in &k.block_offsets {
+                    if let Some(book) = k.hull.as_mut() {
+                        if !spinning_rotor {
+                            let keys: Vec<[i32; 3]> = book.chunks.keys().copied().collect();
+                            for key in keys {
+                                for patch in book.chunk_faces(key, &k.block_offsets, &k.block_set) {
+                                    let arm = qrot * (patch.off - local_com);
+                                    radius = radius.max(arm.length());
+                                    let in_water = wet_at(pos + arm);
+                                    let point_vel = lin + ang.cross(arm) - wind * (1.0 - in_water);
+                                    let rho = density_at(pos.y + arm.y);
+                                    let normal = qrot * patch.normal;
+                                    let normal_speed = point_vel.dot(normal);
+                                    let tangent = point_vel - normal * normal_speed;
+                                    let face_cd = if normal_speed >= 0.0 { 0.62 } else { 0.08 };
+                                    let pressure = -normal * (0.5 * rho * normal_speed * normal_speed.abs() * face_cd);
+                                    let skin = -tangent * (0.5 * rho * tangent.length() * 0.008);
+                                    let force = (pressure + skin) * patch.faces;
+                                    if force.is_finite() {
+                                        net_force += force;
+                                        net_torque += arm.cross(force);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let plain_blocks: &[[f32; 3]] = if k.hull.is_some() { &[] } else { &k.block_offsets };
+                    for off in plain_blocks {
                         if spinning_rotor { break; }
                         let key = [jround(off[0]), jround(off[1]), jround(off[2])];
                         let arm = qrot * (Vec3::from(*off) - local_com);
                         radius = radius.max(arm.length());
-                        let point_vel = lin + ang.cross(arm) - wind;
+                        let in_water = wet_at(pos + arm);
+                        let point_vel = lin + ang.cross(arm) - wind * (1.0 - in_water);
                         let rho = density_at(pos.y + arm.y);
                         for (step, local_normal) in FACE_DIRS {
                             let neighbour = [key[0] + step[0], key[1] + step[1], key[2] + step[2]];
@@ -2187,7 +3404,9 @@ impl KhysWorld {
                         let chord = (flow - normal * flow.dot(normal)).try_normalize().unwrap_or(Vec3::ZERO);
                         let arm = base_arm + chord * (0.16 * state.separation);
                         radius = radius.max(arm.length());
-                        let point_vel = lin + ang.cross(arm) - wind;
+                        let in_water = match prop_wet { Some(wet) if s.propeller > 0.0 => wet, _ => wet_at(pos + arm) };
+                        let point_vel = lin + ang.cross(arm) - wind * (1.0 - in_water);
+                        let point_vel = cavitate(point_vel, in_water);
 
                         let cluster = cluster_id[index];
                         let panel_span = if cluster != usize::MAX { cluster_span[cluster] } else { 1.0 };
@@ -2221,8 +3440,9 @@ impl KhysWorld {
                         // Split left/right wing halves share their chord station and remain main wings.
                         // A smaller region well fore/aft becomes a stabilizer with a little downforce.
                         let along = normal.dot(spin_axis);
+                        let medium = blade_medium(hand, in_water);
                         let propelling = rotor.is_some() && rotor_relative_spin[kontra_id].abs() > 1.0
-                            && along.abs() > 0.97 && s.propeller > 0.0;
+                            && along.abs() > 0.97 && s.propeller > 0.0 && medium > 0.02;
                         // a stabilizer is a smaller region well fore/aft of the main wing ON THIS BODY, or, as in
                         // correct, a surface well behind the body's centre along the flight path. a plane whose
                         // wings sit on their own jointed bodies has only the tailplane on its fuselage, and that
@@ -2240,18 +3460,18 @@ impl KhysWorld {
                                 let blade_arm = qrot * (s.off - rotor_centers[kontra_id]);
                                 let mount = rotor.unwrap();
                                 let blade_radius = (blade_arm - mount * blade_arm.dot(mount)).length().max(0.25);
-                                (PROP_PITCH / blade_radius).atan() * along.signum() * hand
+                                (PROP_PITCH / blade_radius).atan() * along.signum() * hand.signum()
                             }
                             Some(_) => 0.0,
                         };
                         let force = Self::aero_panel_force(
                             point_vel, normal, s.area * elliptic, s.cd,
-                            if propelling { 2.0 } else { s.cl },
-                            density_at(pos.y + arm.y), panel_aspect, true,
+                            if propelling { 2.0 * medium } else { s.cl },
+                            { let air = density_at(pos.y + arm.y); air + (RHO0 * WATER_AERO - air) * in_water }, panel_aspect, true,
                             // the lagged angle is a wing's dynamic stall. a blade sweeps round fifty times a
                             // second and spun up into its own lag: the prop chattered between 0 and 46 rad/s
                             if propelling { None } else { Some(state.alpha) }, state.separation, induced_scale, incidence,
-                            if propelling { s.propeller } else { 0.0 },
+                            if propelling { s.propeller * medium } else { 0.0 },
                         );
                         net_force += force;
                         if propelling {
@@ -2324,12 +3544,16 @@ impl KhysWorld {
                     let axis = blade_axis;
                     let center = rotor_centers[kontra_id];
                     let extreme = k.aero_mode == AeroMode::Extreme;
-                    let rho = density_at(pos.y);
+                    // in water the load is six times steeper. read with air's density the slope was a sixth
+                    // of the real one, the step overshot, and a propeller in water flipped between a
+                    // standstill and ten radians a second every four ticks (owner's boat, 2026-11-11)
+                    let wet = prop_wet.unwrap_or(0.0);
+                    let rho = { let air = density_at(pos.y); air + (RHO0 * WATER_AERO - air) * wet };
                     let nudge = (rel_spin.abs() * 0.02).max(0.5);
                     let base = Self::blade_axial_torque(&k.aero, qrot, local_com, center, lin, ang,
-                        wind, axis, hand, rho, extreme);
+                        wind, axis, hand, rho, extreme, wet, CAVITATION_SPEED);
                     let nudged = Self::blade_axial_torque(&k.aero, qrot, local_com, center, lin,
-                        ang + axis * nudge, wind, axis, hand, rho, extreme);
+                        ang + axis * nudge, wind, axis, hand, rho, extreme, wet, CAVITATION_SPEED);
                     // a rising slope is left explicit: it is the stalled blade braking harder as it slows,
                     // which the zero guard below keeps from overshooting
                     let slope = ((nudged - base) / nudge).min(0.0);
@@ -2398,8 +3622,12 @@ impl KhysWorld {
                 .min(torque_cap / net_torque.length().max(torque_cap));
             net_force *= final_scale;
             net_torque *= final_scale;
-            if net_force.is_finite() { b.add_force(net_force, true); }
-            if net_torque.is_finite() { b.add_torque(net_torque, true); }
+            // wake_up false: the body is already awake (sleepers are skipped above), and a strong wake
+            // here would restart rapier's sleep timer every step. a floater resting on water or a hull
+            // standing in wind then never sleeps and costs a full solve forever. a body the force
+            // really moves stays awake on its own velocity
+            if net_force.is_finite() { b.add_force(net_force, false); }
+            if net_torque.is_finite() { b.add_torque(net_torque, false); }
             // the motor turns the prop against this drag and pushes the airframe the other way just as
             // hard. game props turn several times slower than real ones for the same power, so that
             // reaction is several times larger than on a real aircraft and ate half the ailerons.
@@ -2583,6 +3811,9 @@ impl KhysWorld {
             act.normalized_linear_threshold = 0.02;
             act.angular_threshold = 0.02;
             act.time_until_sleep = 1.0;
+            (act.buzz_gate, act.buzz_reach) = buzz_gate();
+            // rotors and wheels live past rapier's 45 degrees-per-step cap
+            b.set_allow_fast_rotation(true);
         }
 
         let offsets: Vec<[f32; 3]> = block_positions.iter()
@@ -2591,11 +3822,7 @@ impl KhysWorld {
 
         // one cuboid collider per block at its fixed local offset — frame never recomputed.
         // per-block masses sum to total_mass; Rapier derives body mass + COM from the colliders
-        let mut col_handles = Vec::with_capacity(offsets.len());
-        for (i, off) in offsets.iter().enumerate() {
-            let m = masses.get(i).copied().unwrap_or(total_mass / offsets.len() as f32).max(0.01);
-            col_handles.push(self.colliders.insert_with_parent(block_collider(*off, m), body_handle, &mut self.bodies));
-        }
+        let (col_handles, hull_book) = self.spawn_block_colliders(body_handle, &offsets, masses, total_mass);
 
         // MUST be jround(offset) basis like everything else (add/remove/split/aero occlusion all key
         // that way). raw world positions here meant: any block placed later landed thousands of cells
@@ -2609,6 +3836,11 @@ impl KhysWorld {
             id,
             body: body_handle,
             colliders: col_handles,
+            hull: hull_book,
+            reach: Vec3::ZERO,
+            reach_dirty: true,
+            multi_piece: true,
+            frozen_motion: None,
             block_offsets: offsets,
             block_set,
             break_mode: BreakMode::Bounce,
@@ -2620,8 +3852,16 @@ impl KhysWorld {
             aero_state: Vec::new(),
             aero_mode: AeroMode::Correct,
             aligned: false,
+            rest_time: REPARK_SECONDS,
             buoy_volumes: HashMap::new(),
+            air_cells: Vec::new(),
+            air_mouths: Vec::new(),
+            rail_bed: None,
+            air_volume: 1.0,
+            flood: 0.0,
             wheel_axle: None,
+            wheel_radius: 0.0,
+            wheel_collider: None,
             held_force: Vec3::ZERO,
             held_torque: Vec3::ZERO,
             pushed: false,
@@ -2630,6 +3870,7 @@ impl KhysWorld {
             wind_target: None,
             wind_now: Vec3::ZERO,
         });
+        self.flush_hull(id);
     }
 
     pub fn spawn_kontraktion_from_offsets(
@@ -2654,13 +3895,12 @@ impl KhysWorld {
             act.normalized_linear_threshold = 0.02;
             act.angular_threshold = 0.02;
             act.time_until_sleep = 1.0;
+            (act.buzz_gate, act.buzz_reach) = buzz_gate();
+            // rotors and wheels live past rapier's 45 degrees-per-step cap
+            b.set_allow_fast_rotation(true);
         }
 
-        let mut col_handles = Vec::with_capacity(offsets.len());
-        for (i, off) in offsets.iter().enumerate() {
-            let m = masses.get(i).copied().unwrap_or(total_mass / offsets.len() as f32).max(0.01);
-            col_handles.push(self.colliders.insert_with_parent(block_collider(*off, m), body_handle, &mut self.bodies));
-        }
+        let (col_handles, hull_book) = self.spawn_block_colliders(body_handle, &offsets, masses, total_mass);
 
         let block_set: HashSet<[i32; 3]> = offsets.iter()
             .map(|o| [jround(o[0]), jround(o[1]), jround(o[2])])
@@ -2670,6 +3910,11 @@ impl KhysWorld {
             id,
             body: body_handle,
             colliders: col_handles,
+            hull: hull_book,
+            reach: Vec3::ZERO,
+            reach_dirty: true,
+            multi_piece: true,
+            frozen_motion: None,
             block_offsets: offsets,
             block_set,
             break_mode: BreakMode::Bounce,
@@ -2681,8 +3926,16 @@ impl KhysWorld {
             aero_state: Vec::new(),
             aero_mode: AeroMode::Correct,
             aligned: false,
+            rest_time: REPARK_SECONDS,
             buoy_volumes: HashMap::new(),
+            air_cells: Vec::new(),
+            air_mouths: Vec::new(),
+            rail_bed: None,
+            air_volume: 1.0,
+            flood: 0.0,
             wheel_axle: None,
+            wheel_radius: 0.0,
+            wheel_collider: None,
             held_force: Vec3::ZERO,
             held_torque: Vec3::ZERO,
             pushed: false,
@@ -2691,6 +3944,106 @@ impl KhysWorld {
             wind_target: None,
             wind_now: Vec3::ZERO,
         });
+        self.flush_hull(id);
+    }
+
+    fn spawn_block_colliders(&mut self, body: RigidBodyHandle, offsets: &[[f32; 3]], masses: &[f32],
+                             total_mass: f32) -> (Vec<ColliderHandle>, Option<Box<HullBook>>) {
+        let mass_of = |i: usize| masses.get(i).copied().unwrap_or(total_mass / offsets.len() as f32).max(0.01);
+        if offsets.len() >= self.hull_min_blocks {
+            let cells = (0..offsets.len()).map(|i| HullCell::plain(mass_of(i))).collect();
+            return (Vec::new(), Some(Box::new(HullBook::new(offsets, cells))));
+        }
+        let mut handles = Vec::with_capacity(offsets.len());
+        for (i, off) in offsets.iter().enumerate() {
+            handles.push(self.colliders.insert_with_parent(block_collider(*off, mass_of(i)), body, &mut self.bodies));
+        }
+        (handles, None)
+    }
+
+    // rebuild the chunk colliders a block edit dirtied. handles get reused so the contacts of every
+    // untouched material in the chunk stay alive, and a chunk that went empty just drops out
+    pub(crate) fn flush_hull(&mut self, id: i64) {
+        let Some(k) = self.kontras.get_mut(&id) else { return };
+        let body = k.body;
+        let Some(book) = k.hull.as_mut() else { return };
+        if book.dirty.is_empty() { return; }
+        // an edit opens or closes faces of the neighbouring chunks too
+        for chunk in book.chunks.values_mut() { chunk.faces = None; }
+        let dirty: Vec<[i32; 3]> = book.dirty.drain().collect();
+        for key in dirty {
+            let built = book.build_chunk(key, &k.block_offsets);
+            let chunk = book.chunks.entry(key).or_default();
+            let mut old = std::mem::take(&mut chunk.colliders);
+            chunk.probes.clear();
+            chunk.lumps = None;
+            for part in built {
+                chunk.probes.extend_from_slice(&part.probes);
+                let handle = match old.pop() {
+                    Some(handle) => {
+                        if let Some(c) = self.colliders.get_mut(handle) {
+                            c.set_shape(SharedShape::compound(part.shapes));
+                            c.set_friction(part.friction);
+                            c.set_restitution(part.restitution);
+                            c.set_mass_properties(part.mass_props);
+                        }
+                        handle
+                    }
+                    None => {
+                        let collider = ColliderBuilder::new(SharedShape::compound(part.shapes))
+                            .mass_properties(part.mass_props)
+                            .friction(part.friction).restitution(part.restitution)
+                            .collision_groups(InteractionGroups::new(GROUP_KONTRA, GROUP_TERRAIN | GROUP_KONTRA | GROUP_RAGDOLL, InteractionTestMode::And))
+                            .active_events(ActiveEvents::COLLISION_EVENTS)
+                            .active_hooks(ActiveHooks::FILTER_CONTACT_PAIRS | ActiveHooks::MODIFY_SOLVER_CONTACTS)
+                            .build();
+                        self.colliders.insert_with_parent(collider, body, &mut self.bodies)
+                    }
+                };
+                chunk.colliders.push(handle);
+            }
+            for handle in old { self.colliders.remove(handle, &mut self.islands, &mut self.bodies, false); }
+        }
+        k.colliders = book.chunks.values().flat_map(|c| c.colliders.iter().copied()).collect();
+        if let Some(b) = self.bodies.get_mut(body) {
+            b.recompute_mass_properties_from_colliders(&self.colliders);
+        }
+    }
+
+    // a body that grew past the line trades its per-block colliders for chunks, keeping every block's
+    // mass and material. only ever this way: shrinking back would rebuild contacts for nothing
+    fn adopt_hull(&mut self, id: i64) {
+        let Some(k) = self.kontras.get_mut(&id) else { return };
+        if k.hull.is_some() || k.block_offsets.len() < self.hull_min_blocks { return; }
+        let mut cells = Vec::with_capacity(k.colliders.len());
+        let mut customs: Vec<(usize, Vec<(Pose, SharedShape)>)> = Vec::new();
+        for (index, handle) in k.colliders.iter().enumerate() {
+            let Some(c) = self.colliders.get(*handle) else { cells.push(HullCell::plain(1.0)); continue };
+            let mut cell = HullCell::plain(c.mass().max(0.01));
+            cell.friction = c.friction();
+            cell.restitution = c.restitution();
+            cell.enabled = c.is_enabled();
+            let unit_cube = c.shape().as_cuboid().is_some_and(|b| (b.half_extents - Vec3::splat(0.5)).abs().max_element() < 1.0e-5);
+            let off = Vec3::from(k.block_offsets[index]);
+            let pose = c.position_wrt_parent().copied().unwrap_or_default();
+            if !unit_cube || (pose.translation - off).abs().max_element() > 1.0e-5 {
+                let local = Pose::from_translation(-off) * pose;
+                // a micro cell is a compound already, and a hull chunk is one too. parry aborts the
+                // whole process on a compound inside a compound, so the cell comes apart into its boxes
+                let parts = match c.shape().as_compound() {
+                    Some(compound) => compound.shapes().iter().map(|(part, shape)| (local * *part, shape.clone())).collect(),
+                    None => vec![(local, c.shared_shape().clone())],
+                };
+                customs.push((index, parts));
+            }
+            cells.push(cell);
+        }
+        let mut book = HullBook::new(&k.block_offsets, cells);
+        for (index, parts) in customs { book.set_custom(index, parts); }
+        let handles = std::mem::take(&mut k.colliders);
+        k.hull = Some(Box::new(book));
+        for handle in handles { self.colliders.remove(handle, &mut self.islands, &mut self.bodies, false); }
+        self.flush_hull(id);
     }
 
     // held pushes, then the Java pusher. runs after water + aero so the pusher sees what khysics
@@ -2724,11 +4077,18 @@ impl KhysWorld {
 
     pub fn set_block_mass(&mut self, id: i64, offset: [f32; 3], mass: f32) {
         if !mass.is_finite() { return; }
-        let Some(k) = self.kontras.get(&id) else { return };
-        let Some(idx) = k.block_offsets.iter().position(|o|
-            *o == offset) else { return };
-        let (handle, body) = (k.colliders[idx], k.body);
-        if let Some(c) = self.colliders.get_mut(handle) { c.set_mass(mass.max(0.01)); }
+        let Some(k) = self.kontras.get_mut(&id) else { return };
+        let body = k.body;
+        if let Some(book) = k.hull.as_mut() {
+            let Some(idx) = book.find_exact(&k.block_offsets, offset) else { return };
+            book.cells[idx].mass = mass.max(0.01);
+            book.touch(offset);
+        } else {
+            let Some(idx) = k.block_offsets.iter().position(|o|
+                *o == offset) else { return };
+            let handle = k.colliders[idx];
+            if let Some(c) = self.colliders.get_mut(handle) { c.set_mass(mass.max(0.01)); }
+        }
         if let Some(b) = self.bodies.get_mut(body) { b.wake_up(true); }
         self.clear_joint_warmstarts_for_body(id);
     }
@@ -2812,13 +4172,33 @@ impl KhysWorld {
                 let impulse = Vec3::from(imp);
                 let world_point = Vec3::from(point);
                 if impulse.is_finite() && world_point.is_finite() {
+                    let impulse = impulse.clamp_length_max(b.mass() * MAX_BLOW_SPEED);
                     b.apply_impulse_at_point(impulse, world_point, true);
                 }
             }
         }
     }
 
+    pub fn apply_local_impulse_at_point(&mut self, id: i64, imp: [f32; 3], point: [f32; 3]) {
+        let impulse = Vec3::from(imp);
+        let point = Vec3::from(point);
+        if !impulse.is_finite() || !point.is_finite() { return; }
+        let Some(k) = self.kontras.get(&id) else { return };
+        let Some(b) = self.bodies.get_mut(k.body) else { return };
+        let impulse = b.rotation() * impulse;
+        // Keep the arm local until rotation: world-coordinate subtraction loses it far from spawn.
+        let arm = b.rotation() * (point - b.local_center_of_mass());
+        b.apply_impulse(impulse, true);
+        b.apply_torque_impulse(arm.cross(impulse), true);
+    }
+
+    // material slot 2 is the wheel: 0 not a wheel, 1 the standard wheel, any other positive value
+    // its radius in blocks. 1 stays the standard one so recorded replays keep their wheels
     pub fn set_block_materials(&mut self, id: i64, materials: &[[f32; 15]]) {
+        if self.kontras.get(&id).is_some_and(|k| k.hull.is_some()) {
+            self.set_hull_materials(id, materials);
+            return;
+        }
         let Some(k) = self.kontras.get_mut(&id) else { return };
         // a skipped push leaves every collider on its old material: a stone slot can stay a
         // disabled liquid slot and nothing physical collides with that block any more
@@ -2852,11 +4232,13 @@ impl KhysWorld {
         k.colliders = reordered_colliders;
 
         let mut axle: Option<(Vec3, f32)> = None;
+        let mut tyre: Option<(ColliderHandle, f32)> = None;
         for (handle, material) in k.colliders.iter().zip(materials) {
             if let Some(collider) = self.colliders.get_mut(*handle) {
                 collider.set_friction(material[0].max(0.0));
                 collider.set_restitution(material[1].clamp(0.0, 1.0));
                 collider.set_shape(SharedShape::cuboid(0.5, 0.5, 0.5));
+                collider.set_contact_skin(0.0);
                 collider.set_position_wrt_parent(Pose::from_translation(Vec3::new(
                     material[9], material[10], material[11])));
                 // liquid cargo keeps a slot so wire indices stay aligned, but cannot make contact
@@ -2882,9 +4264,9 @@ impl KhysWorld {
                         }
                     }
                     if !parts.is_empty() { collider.set_shape(SharedShape::compound(parts)); }
-                } else if material[2] > 0.5 {
-                    // Rubber sits a hair proud of a one-block chassis so the chassis does not scrape.
-                    collider.set_shape(SharedShape::cylinder(0.125, 0.53));
+                } else if material[2] > 0.0 {
+                    collider.set_shape(SharedShape::cylinder(0.125, wheel_radius(material[2])));
+                    tyre = Some((*handle, wheel_radius(material[2])));
                     let axis = Vec3::new(material[3], material[4], material[5])
                         .try_normalize().unwrap_or(Vec3::Y);
                     axle = Some((axis, material[0]));
@@ -2901,10 +4283,77 @@ impl KhysWorld {
         }
         // one tyre bolted into a twenty block hull must not drag the whole hull sideways as if the hull
         // were the tyre. weight the bite by how much of this body is actually wheel
-        let wheels = materials.iter().filter(|m| m[2] > 0.5).count();
+        let wheels = materials.iter().filter(|m| m[2] > 0.0).count();
         let share = if materials.is_empty() { 0.0 } else { wheels as f32 / materials.len() as f32 };
         k.wheel_axle = axle.map(|(ax, friction)|
             (ax, (friction * 0.25).clamp(0.0, 0.8) * share));
+        if let Some((handle, _)) = tyre {
+            if let Some(collider) = self.colliders.get_mut(handle) { collider.set_contact_skin(WHEEL_STREET_MARGIN); }
+        }
+        k.wheel_collider = tyre.map(|t| t.0);
+        k.wheel_radius = tyre.map_or(0.0, |t| t.1);
+    }
+
+    // one block of a giant: same 15 floats plus its shape boxes, without touching the other 199 999
+    pub fn set_cell_material(&mut self, id: i64, material: &[f32; 15], shapes: &[[f32; 11]]) {
+        let Some(k) = self.kontras.get_mut(&id) else { return };
+        let Some(book) = k.hull.as_mut() else { return };
+        let off = [material[12], material[13], material[14]];
+        let Some(index) = book.find_exact(&k.block_offsets, off) else {
+            eprintln!("[Khysics] ERROR block material not applied: kontra {id} has no block at offset {off:?}, collision of that block is wrong");
+            return;
+        };
+        apply_hull_material(book, index, off, material);
+        if !shapes.is_empty() { book.set_custom(index, shape_boxes(shapes.iter())); }
+        book.touch(off);
+    }
+
+    // the same 15 floats as below, written to the block book instead of per-block colliders
+    fn set_hull_materials(&mut self, id: i64, materials: &[[f32; 15]]) {
+        let Some(k) = self.kontras.get_mut(&id) else { return };
+        let Some(book) = k.hull.as_mut() else { return };
+        if materials.len() != k.block_offsets.len() {
+            eprintln!("[Khysics] ERROR block materials not applied: kontra {} sent {} materials for {} blocks, collision of its blocks is wrong",
+                id, materials.len(), k.block_offsets.len());
+            return;
+        }
+        // back into wire order. this scan used to be a linear search per block, 40 billion compares
+        // on a 200k hull. + 0.0 folds -0.0 into 0.0 so the bits compare the way == did
+        let bits = |o: [f32; 3]| [(o[0] + 0.0).to_bits(), (o[1] + 0.0).to_bits(), (o[2] + 0.0).to_bits()];
+        let mut by_offset: HashMap<[u32; 3], Vec<u32>> = HashMap::with_capacity(materials.len());
+        for (index, off) in k.block_offsets.iter().enumerate().rev() {
+            by_offset.entry(bits(*off)).or_default().push(index as u32);
+        }
+        let mut order = Vec::with_capacity(materials.len());
+        for material in materials {
+            let key = [material[12], material[13], material[14]];
+            let Some(index) = by_offset.get_mut(&bits(key)).and_then(|slots| slots.pop()) else {
+                eprintln!("[Khysics] ERROR block materials not applied: kontra {} has no block at offset {:?}, collision of its blocks is wrong",
+                    id, key);
+                return;
+            };
+            order.push(index as usize);
+        }
+        k.block_offsets = order.iter().map(|i| k.block_offsets[*i]).collect();
+        let mut cells: Vec<HullCell> = order.iter().map(|i| book.cells[*i]).collect();
+        std::mem::swap(&mut cells, &mut book.cells);
+        book.reindex(&k.block_offsets);
+
+        let mut axle: Option<(Vec3, f32)> = None;
+        let mut wheels = 0usize;
+        for (index, material) in materials.iter().enumerate() {
+            let off = k.block_offsets[index];
+            apply_hull_material(book, index, off, material);
+            if material[6].round() as usize != 2 && material[6].round() as usize != 4 && material[2] > 0.0 {
+                let axis = Vec3::new(material[3], material[4], material[5]).try_normalize().unwrap_or(Vec3::Y);
+                axle = Some((axis, material[0]));
+                wheels += 1;
+            }
+        }
+        book.mark_all_dirty();
+        k.reach_dirty = true;
+        let share = if materials.is_empty() { 0.0 } else { wheels as f32 / materials.len() as f32 };
+        k.wheel_axle = axle.map(|(ax, friction)| (ax, (friction * 0.25).clamp(0.0, 0.8) * share));
     }
 
     // Sideways grip. Rapier friction is one scalar in every direction, so a tyre is just as happy
@@ -2923,13 +4372,21 @@ impl KhysWorld {
             if !touching { continue; }
             // what the ground pushed back with last step: the load this tyre carries
             let mut load = 0.0f32;
+            let mut grip_load = 0.0f32;
             for handle in &k.colliders {
                 for pair in narrow.contact_pairs_with(*handle) {
                     for manifold in &pair.manifolds {
-                        for point in &manifold.points { load += point.data.impulse.abs(); }
+                        // the friction the hook settled on: a tyre on ice barely bites sideways either
+                        let slick = (manifold.data.friction / SLIPPERY).clamp(0.0, 1.0);
+                        for point in &manifold.points {
+                            load += point.data.impulse.abs();
+                            grip_load += point.data.impulse.abs() * slick;
+                        }
                     }
                 }
             }
+            if load <= 0.0 { continue; }
+            let grip = grip * (grip_load / load);
             let Some(b) = bodies.get_mut(k.body) else { continue };
             let r = b.rotation();
             let Some(axle) = (Quat::from_xyzw(r.x, r.y, r.z, r.w) * axle_local).try_normalize()
@@ -2955,23 +4412,23 @@ impl KhysWorld {
     pub fn set_block_shapes(&mut self, id: i64, shapes: &[[f32; 11]]) {
         let Some(k) = self.kontras.get(&id) else { return };
         let mut parts: Vec<Vec<(Pose, SharedShape)>> =
-            (0..k.colliders.len()).map(|_| Vec::new()).collect();
+            (0..k.block_offsets.len()).map(|_| Vec::new()).collect();
         for shape in shapes {
             let index = shape[0].round() as isize;
             if index < 0 || index as usize >= parts.len() { continue; }
-            let half = Vec3::new(shape[4].abs(), shape[5].abs(), shape[6].abs());
-            if half.min_element() <= 1.0e-4 { continue; }
-            let mut rotation = Quat::from_xyzw(shape[7], shape[8], shape[9], shape[10]);
-            if !rotation.is_finite() || rotation.length_squared() < 1.0e-8 {
-                rotation = Quat::IDENTITY;
-            } else {
-                rotation = rotation.normalize();
-            }
-            parts[index as usize].push((
-                Pose::from_parts(Vec3::new(shape[1], shape[2], shape[3]), rotation),
-                SharedShape::cuboid(half.x, half.y, half.z),
-            ));
+            parts[index as usize].extend(shape_boxes(std::iter::once(shape)));
         }
+        if self.kontras.get(&id).is_some_and(|k| k.hull.is_some()) {
+            let Some(k) = self.kontras.get_mut(&id) else { return };
+            let Some(book) = k.hull.as_mut() else { return };
+            for (index, compound) in parts.into_iter().enumerate() {
+                if compound.is_empty() { continue; }
+                book.set_custom(index, compound);
+                book.touch(k.block_offsets[index]);
+            }
+            return;
+        }
+        let Some(k) = self.kontras.get(&id) else { return };
         for (index, compound) in parts.into_iter().enumerate() {
             if compound.is_empty() { continue; }
             if let Some(collider) = self.colliders.get_mut(k.colliders[index]) {
@@ -3006,7 +4463,10 @@ impl KhysWorld {
     }
 
     pub fn set_parked(&mut self, id: i64, parked: bool) {
-        if let Some(k) = self.kontras.get(&id) {
+        if let Some(k) = self.kontras.get_mut(&id) {
+            self.waiting_giants.remove(&k.body);
+            // parked while frozen far from everyone: thawing it gave it its old motion back and it left the lift
+            k.frozen_motion = None;
             if let Some(body) = self.bodies.get_mut(k.body) {
                 body.set_linvel(Vec3::ZERO, false);
                 body.set_angvel(Vec3::ZERO, false);
@@ -3022,8 +4482,44 @@ impl KhysWorld {
         }
     }
 
+    // not parked: a parked body means to be at rest. this one keeps its motion for when it wakes up, so a
+    // plane left behind by everyone is still flying when someone catches up with it
+    pub fn set_frozen(&mut self, id: i64, frozen: bool) {
+        let Some(k) = self.kontras.get_mut(&id) else { return };
+        let Some(body) = self.bodies.get_mut(k.body) else { return };
+        if frozen {
+            // a giant waiting for terrain is already Fixed: the lift takes it over with the motion it waits with
+            if let Some(motion) = self.waiting_giants.remove(&k.body) {
+                if k.frozen_motion.is_none() { k.frozen_motion = Some(motion); }
+                return;
+            }
+            if k.frozen_motion.is_some() || !body.is_dynamic() { return; }
+            k.frozen_motion = Some((body.linvel(), body.angvel()));
+            body.set_body_type(RigidBodyType::Fixed, true);
+        } else if let Some((linear, angular)) = k.frozen_motion.take() {
+            body.set_body_type(RigidBodyType::Dynamic, true);
+            body.set_linvel(linear, true);
+            body.set_angvel(angular, true);
+        }
+    }
+
     pub fn set_gravity(&mut self, gx: f32, gy: f32, gz: f32) {
         self.gravity = Vec3::new(gx, gy, gz);
+    }
+
+    // a sleeping body skips aero and buoyancy entirely, so a change in the water around it has to
+    // wake it, or a floater stays hovering over a drained pool
+    fn wake_bodies_near_section(&mut self, sec: [i32; 3]) {
+        let lo = Vec3::new(sec[0] as f32, sec[1] as f32, sec[2] as f32) * sections::SEC as f32;
+        let hi = lo + Vec3::splat(sections::SEC as f32);
+        for k in self.kontras.values() {
+            let Some(b) = self.bodies.get_mut(k.body) else { continue };
+            if !b.is_sleeping() { continue; }
+            let t = b.translation();
+            let c = Vec3::new(t.x, t.y, t.z);
+            let reach = k.reach.length() + 1.0;
+            if (c.clamp(lo, hi) - c).length() <= reach { b.wake_up(true); }
+        }
     }
 
     pub fn set_sleep_allowed(&mut self, id: i64, allowed: bool) {
@@ -3054,10 +4550,82 @@ impl KhysWorld {
             for joint_id in joint_ids {
                 self.destroy_joint(joint_id);
             }
+            // RigidBodySet removes the corresponding Rapier constraints with the body.
+            self.rope_joints.retain(|_, (a, b, _)| *a != id && *b != id);
             for col in &k.colliders {
                 self.colliders.remove(*col, &mut self.islands, &mut self.bodies, false);
             }
             self.bodies.remove(k.body, &mut self.islands, &mut self.colliders,
+                               &mut self.impulse_joints, &mut self.multibody_joints, true);
+        }
+    }
+
+    // ragdolls: a box per bone, ball joints between them. bones meet terrain and kontras but not
+    // each other or other ragdolls, and never join a kontra assembly
+    pub fn spawn_ragdoll(&mut self, id: i64, bones: &[RagdollBone], joints: &[RagdollJoint],
+                         vel: [f32; 3], spin: [f32; 3], center: [f32; 3]) {
+        self.destroy_ragdoll(id);
+        let (v, w, c) = (Vec3::from(vel), Vec3::from(spin), Vec3::from(center));
+        let mut handles = Vec::with_capacity(bones.len());
+        for bone in bones {
+            let p = Vec3::from(bone.pos);
+            let q = Quat::from_xyzw(bone.rot[0], bone.rot[1], bone.rot[2], bone.rot[3]).normalize();
+            let rb = RigidBodyBuilder::dynamic()
+                .pose(Pose::from_parts(p, q))
+                .linvel(v + w.cross(p - c))
+                .angvel(w)
+                .ccd_enabled(true)
+                .linear_damping(0.05 * self.atmosphere_scale)
+                .angular_damping(0.6)
+                .sleeping(false)
+                // a body shoves a ragdoll, a ragdoll never shoves a body back. a 212 kg spider wedged
+                // under a 14 kg tyre threw the owner's car 20 blocks up and through the ground
+                .dominance_group(-1)
+                .build();
+            let h = self.bodies.insert(rb);
+            let half = Vec3::from(bone.half).max(Vec3::splat(0.03));
+            let col = ColliderBuilder::cuboid(half.x, half.y, half.z)
+                .mass(bone.mass.max(0.1)).friction(0.9).restitution(0.05)
+                .collision_groups(InteractionGroups::new(GROUP_RAGDOLL, GROUP_TERRAIN | GROUP_KONTRA, InteractionTestMode::And))
+                .build();
+            self.colliders.insert_with_parent(col, h, &mut self.bodies);
+            handles.push(h);
+        }
+        for j in joints {
+            let (Some(&a), Some(&b)) = (handles.get(j.parent), handles.get(j.child)) else { continue };
+            let lim = [-j.swing, j.swing];
+            let joint = SphericalJointBuilder::new()
+                .local_anchor1(Vec3::from(j.anchor_parent))
+                .local_anchor2(Vec3::from(j.anchor_child))
+                .contacts_enabled(false)
+                .limits(JointAxis::AngX, lim)
+                .limits(JointAxis::AngY, lim)
+                .limits(JointAxis::AngZ, lim)
+                .build();
+            self.impulse_joints.insert(a, b, joint, true);
+        }
+        self.ragdolls.insert(id, Ragdoll { bones: handles });
+    }
+
+    pub fn ragdoll_impulse(&mut self, id: i64, vel: [f32; 3], spin: [f32; 3], center: [f32; 3]) {
+        let Some(r) = self.ragdolls.get(&id) else { return };
+        let (v, w, c) = (Vec3::from(vel), Vec3::from(spin), Vec3::from(center));
+        for h in &r.bones {
+            if let Some(b) = self.bodies.get_mut(*h) {
+                let p = b.translation();
+                let p = Vec3::new(p.x, p.y, p.z);
+                let lv = b.linvel();
+                b.set_linvel(Vec3::new(lv.x, lv.y, lv.z) + v + w.cross(p - c), true);
+                let av = b.angvel();
+                b.set_angvel(Vec3::new(av.x, av.y, av.z) + w, true);
+            }
+        }
+    }
+
+    pub fn destroy_ragdoll(&mut self, id: i64) {
+        let Some(r) = self.ragdolls.remove(&id) else { return };
+        for h in r.bones {
+            self.bodies.remove(h, &mut self.islands, &mut self.colliders,
                                &mut self.impulse_joints, &mut self.multibody_joints, true);
         }
     }
@@ -3083,14 +4651,20 @@ impl KhysWorld {
         // Java resolves the mass of the exact state being added. A running body average made tiny
         // technical parts weigh as much as their cargo and prevented unloaded springs rebounding.
         let m = if mass.is_finite() { mass.max(0.01) } else { 1.0 };
-        // insert ONE collider at its fixed local offset — every other block's collider (and its
-        // contacts) stays put, so the body doesn't re-solve and jolt
-        let nh = self.colliders.insert_with_parent(block_collider(local_off, m), body_handle, &mut self.bodies);
         if let Some(k) = self.kontras.get_mut(&kontra_id) {
             k.block_set.insert([jround(local_off[0]), jround(local_off[1]), jround(local_off[2])]);
             k.block_offsets.push(local_off);
-            k.colliders.push(nh);
+            k.reach_dirty = true;
+            if let Some(book) = k.hull.as_mut() {
+                book.push(&k.block_offsets, HullCell::plain(m));
+            } else {
+                // insert ONE collider at its fixed local offset — every other block's collider (and its
+                // contacts) stays put, so the body doesn't re-solve and jolt
+                let nh = self.colliders.insert_with_parent(block_collider(local_off, m), body_handle, &mut self.bodies);
+                k.colliders.push(nh);
+            }
         }
+        self.adopt_hull(kontra_id);
         // Changing a body's mass is a physical event. A settled suspension head may already be
         // asleep; without this, newly attached cargo can hang at full extension forever.
         if let Some(body) = self.bodies.get_mut(body_handle) {
@@ -3103,8 +4677,11 @@ impl KhysWorld {
     pub fn remove_block_at_local_offset(&mut self, kontra_id: i64, local: [i32; 3]) -> bool {
         // jround matches Java's Math.round(float) — they agree on half-integer ties
         let idx = match self.kontras.get(&kontra_id) {
-            Some(k) => k.block_offsets.iter().position(|o|
-                jround(o[0]) == local[0] && jround(o[1]) == local[1] && jround(o[2]) == local[2]),
+            Some(k) => match k.hull.as_ref() {
+                Some(book) => book.find_cell(&k.block_offsets, local),
+                None => k.block_offsets.iter().position(|o|
+                    jround(o[0]) == local[0] && jround(o[1]) == local[1] && jround(o[2]) == local[2]),
+            },
             None => return false,
         };
         let idx = match idx { Some(i) => i, None => return false };
@@ -3115,17 +4692,25 @@ impl KhysWorld {
     fn remove_block_at_index(&mut self, kontra_id: i64, idx: usize) -> bool {
 
         // pull just this block's collider + its parallel offset; the rest keep their contacts → no twitch
+        let removed_cell;
         let removed = {
             let k = self.kontras.get_mut(&kontra_id).unwrap();
+            if let Some(book) = k.hull.as_mut() { book.swap_remove(&k.block_offsets, idx); }
             let offset = k.block_offsets.swap_remove(idx);
+            k.reach_dirty = true;
             let local = [jround(offset[0]), jround(offset[1]), jround(offset[2])];
-            if !k.block_offsets.iter().any(|o| [jround(o[0]), jround(o[1]), jround(o[2])] == local) {
+            let still_there = match k.hull.as_ref() {
+                Some(book) => book.find_cell(&k.block_offsets, local).is_some(),
+                None => k.block_offsets.iter().any(|o| [jround(o[0]), jround(o[1]), jround(o[2])] == local),
+            };
+            if !still_there {
                 k.block_set.remove(&local);
                 k.buoy_volumes.remove(&local);
             }
-            k.colliders.swap_remove(idx)
+            removed_cell = local;
+            if k.hull.is_some() { None } else { Some(k.colliders.swap_remove(idx)) }
         };
-        self.colliders.remove(removed, &mut self.islands, &mut self.bodies, false);
+        if let Some(removed) = removed { self.colliders.remove(removed, &mut self.islands, &mut self.bodies, false); }
         if let Some(body_handle) = self.kontras.get(&kontra_id).map(|k| k.body) {
             if let Some(body) = self.bodies.get_mut(body_handle) {
                 body.wake_up(true);
@@ -3140,6 +4725,12 @@ impl KhysWorld {
 
         // connectivity: only pieces that ended up ≥ SPLIT_GAP from the main body break off — everything
         // closer stays welded into one kontra (so mining a block doesn't spawn a second contraption)
+        {
+            // giants only: a small build still gets the exact search, which also notices a nearby
+            // piece that just drifted past the split gap
+            let k = self.kontras.get(&kontra_id).unwrap();
+            if k.hull.is_some() && !k.multi_piece && still_one_piece(&k.block_set, removed_cell) { return true; }
+        }
         let block_set = self.kontras.get(&kontra_id).unwrap().block_set.clone();
         let components = find_connected_components(&block_set);
         let far_split: Vec<Vec<[i32; 3]>> = if components.len() > 1 {
@@ -3149,6 +4740,9 @@ impl KhysWorld {
                 .map(|(_, c)| c.clone())
                 .collect()
         } else { Vec::new() };
+        if let Some(k) = self.kontras.get_mut(&kontra_id) {
+            k.multi_piece = components.len() - far_split.len() > 1;
+        }
 
         if !far_split.is_empty() {
             let split_blocks: HashSet<[i32; 3]> = far_split.iter().flatten().cloned().collect();
@@ -3156,12 +4750,14 @@ impl KhysWorld {
             let mut dropped = Vec::new();
             if let Some(k) = self.kontras.get_mut(&kontra_id) {
                 let mut i = 0;
+                k.reach_dirty = true;
                 while i < k.block_offsets.len() {
                     let key = [jround(k.block_offsets[i][0]), jround(k.block_offsets[i][1]), jround(k.block_offsets[i][2])];
                     if split_blocks.contains(&key) {
+                        if let Some(book) = k.hull.as_mut() { book.swap_remove(&k.block_offsets, i); }
                         k.block_offsets.swap_remove(i);
                         k.block_set.remove(&key);
-                        dropped.push(k.colliders.swap_remove(i));
+                        if k.hull.is_none() { dropped.push(k.colliders.swap_remove(i)); }
                     } else {
                         i += 1;
                     }
@@ -3175,7 +4771,10 @@ impl KhysWorld {
 
     pub fn remove_block_at_exact_offset(&mut self, kontra_id: i64, offset: [f32; 3]) -> bool {
         let Some(index) = self.kontras.get(&kontra_id)
-            .and_then(|k| k.block_offsets.iter().position(|o| *o == offset)) else { return false };
+            .and_then(|k| match k.hull.as_ref() {
+                Some(book) => book.find_exact(&k.block_offsets, offset),
+                None => k.block_offsets.iter().position(|o| *o == offset),
+            }) else { return false };
         self.remove_block_at_index(kontra_id, index)
     }
 
@@ -3243,19 +4842,164 @@ fn body_state(b: &RigidBody, k: &KontraKtion, gravity: Vec3, dt: f32) -> [f32; B
     s[35] = uf.x; s[36] = uf.y; s[37] = uf.z;
     s[38] = b.gravity_scale();
     s[39] = k.buoy_scale;
+    s[40] = k.flood;
     for x in s.iter_mut() { if !x.is_finite() { *x = 0.0; } }
     s
+}
+
+// sideways and forward, water drags on a hull's skin, not on every block inside it: the share of the
+// per-block drag a body of this many blocks keeps, falling like surface over volume. one drag per
+// block made a boat of 368 blocks crawl at a block and a half a second whatever pushed it. up and
+// down the full drag stays, that is what stops a hull bobbing and rocking forever
+fn hull_slip(blocks: usize) -> f32 {
+    (blocks.max(1) as f32).powf(-1.0 / 3.0)
+}
+
+// seconds for a hull to fill through fully sunk mouths, and to run dry again once they are all out.
+// a boat that dips a corner takes a little water and sheds it; one that rolls over goes down
+const HULL_FLOOD_SECONDS: f32 = 4.0;
+const HULL_DRAIN_SECONDS: f32 = 20.0;
+
+// water in or out through the mouths, the open cells right above the hull air
+fn hull_flood(k: &mut KontraKtion, sections: &SectionStore, fluids: &HashMap<[i32; 3], f32>, pos: Vec3, q: Quat, dt: f32) {
+    if k.air_cells.is_empty() || k.air_mouths.is_empty() { return; }
+    let wet_at = |x: i32, y: i32, z: i32| sections.fluid_at(x, y, z) || fluids.contains_key(&[x, y, z]);
+    let mut under = 0usize;
+    for off in &k.air_mouths {
+        let wp = pos + q * Vec3::from(*off);
+        if wet_at(wp.x.floor() as i32, wp.y.floor() as i32, wp.z.floor() as i32) { under += 1; }
+    }
+    if under > 0 {
+        k.flood += dt / HULL_FLOOD_SECONDS * under as f32 / k.air_mouths.len() as f32;
+    } else {
+        k.flood -= dt / HULL_DRAIN_SECONDS;
+    }
+    k.flood = k.flood.clamp(0.0, 1.0);
+}
+
+// the air a hull holds. every air cell under water pushes up like a block that weighs nothing, which
+// is what makes a boat a boat: before this only the planks displaced water, so walls added weight and
+// no lift. water comes in through the mouths, the open cells above the air, and takes the lift away
+#[allow(clippy::too_many_arguments)]
+fn hull_air_water(k: &mut KontraKtion, b: &mut RigidBody, sections: &SectionStore,
+                  fluids: &HashMap<[i32; 3], f32>, pos: Vec3, q: Quat, g_mag: f32, rho: f32, water_drag: f32, dt: f32) {
+    if k.air_cells.is_empty() { return; }
+    let wet_at = |x: i32, y: i32, z: i32| sections.fluid_at(x, y, z) || fluids.contains_key(&[x, y, z]);
+    hull_flood(k, sections, fluids, pos, q, dt);
+    let dry = 1.0 - k.flood;
+    if dry <= 0.0 { return; }
+    for off in &k.air_cells {
+        let wp = pos + q * Vec3::from(*off);
+        let (cx, cy, cz) = (wp.x.floor() as i32, wp.y.floor() as i32, wp.z.floor() as i32);
+        if !wet_at(cx, cy, cz) { continue; }
+        let surface = if wet_at(cx, cy + 1, cz) { f32::INFINITY } else { cy as f32 + 0.9 };
+        let frac = (surface - (wp.y - 0.5)).clamp(0.0, 1.0);
+        if frac <= 0.0 { continue; }
+        let up = g_mag * rho * k.air_volume * frac * dry * k.buoy_scale;
+        // the air lifted and nothing braked it, so only the planks damped a hull and a ship set down on
+        // water hopped for ages (owner 2026-11-28). up and down only: the water does not rub the air
+        // inside when the hull sails sideways, the planks carry that drag
+        let drag = -b.velocity_at_point(wp).y * rho * k.air_volume.min(1.0) * frac * dry * water_drag;
+        let f = up + drag;
+        if f.is_finite() { b.add_force_at_point(Vec3::new(0.0, f, 0.0), wp, false); }
+    }
+}
+
+// buoyancy of a hull book, one sample per 4^3 corner of a chunk. same force law as the per-block pass,
+// a sample just spreads its waterline over its own height. chunks away from any water cost one lookup
+#[allow(clippy::too_many_arguments)]
+fn hull_water(k: &mut KontraKtion, b: &mut RigidBody, sections: &SectionStore,
+              fluids: &HashMap<[i32; 3], f32>, pos: Vec3, q: Quat,
+              g_mag: f32, rho: f32, water_drag: f32) -> f32 {
+    let total = k.block_offsets.len().max(1) as f32;
+    let slip = hull_slip(k.block_offsets.len());
+    let wet_at = |x: i32, y: i32, z: i32| sections.fluid_at(x, y, z) || fluids.contains_key(&[x, y, z]);
+    let Some(book) = k.hull.as_mut() else { return 0.0 };
+    let keys: Vec<[i32; 3]> = book.chunks.keys().copied().collect();
+    let (buoy_volumes, offsets, buoy_scale) = (&k.buoy_volumes, &k.block_offsets, k.buoy_scale);
+    let mut wet_blocks = 0.0f32;
+    for key in keys {
+        let middle = Vec3::new(key[0] as f32 + 0.5, key[1] as f32 + 0.5, key[2] as f32 + 0.5) * 16.0;
+        if fluids.is_empty() && !sections.any_fluid_around(pos + q * middle, 15.0) { continue; }
+        let lumps = book.chunk_lumps(key, offsets, |cell| buoy_volumes.get(&cell).copied().unwrap_or(1.0));
+        for lump in lumps {
+            let arm = q * lump.off;
+            let wp = pos + arm;
+            let half = lump.height * 0.5;
+            let (cx, cz) = (wp.x.floor() as i32, wp.z.floor() as i32);
+            let (lo, hi) = ((wp.y - half).floor() as i32, (wp.y + half).floor() as i32);
+            let Some(top) = (lo..=hi).rev().find(|cy| wet_at(cx, *cy, cz)) else { continue };
+            let surface = if top == hi && wet_at(cx, hi + 1, cz) { f32::INFINITY } else { top as f32 + 0.9 };
+            let frac = ((surface - (wp.y - half)) / lump.height).clamp(0.0, 1.0);
+            if frac <= 0.0 || lump.volume <= 0.0 { continue; }
+            wet_blocks += lump.blocks * frac;
+            let v_pt = b.velocity_at_point(wp);
+            let up = g_mag * rho * lump.volume * frac * buoy_scale;
+            let drag = -Vec3::new(v_pt.x * slip, v_pt.y, v_pt.z * slip) * (rho * lump.volume.min(lump.blocks) * frac * water_drag);
+            let f = Vec3::new(drag.x, up + drag.y, drag.z);
+            if f.is_finite() { b.add_force_at_point(f, wp, false); }
+        }
+    }
+    wet_blocks / total
+}
+
+fn shape_boxes<'a>(shapes: impl Iterator<Item = &'a [f32; 11]>) -> Vec<(Pose, SharedShape)> {
+    let mut parts = Vec::new();
+    for shape in shapes {
+        let half = Vec3::new(shape[4].abs(), shape[5].abs(), shape[6].abs());
+        if half.min_element() <= 1.0e-4 { continue; }
+        let mut rotation = Quat::from_xyzw(shape[7], shape[8], shape[9], shape[10]);
+        if !rotation.is_finite() || rotation.length_squared() < 1.0e-8 {
+            rotation = Quat::IDENTITY;
+        } else {
+            rotation = rotation.normalize();
+        }
+        parts.push((
+            Pose::from_parts(Vec3::new(shape[1], shape[2], shape[3]), rotation),
+            SharedShape::cuboid(half.x, half.y, half.z),
+        ));
+    }
+    parts
+}
+
+// friction, restitution, liquid slot, collider offset, micro cells and wheel of one hull block
+fn apply_hull_material(book: &mut HullBook, index: usize, off: [f32; 3], material: &[f32; 15]) {
+    book.clear_custom(index);
+    let cell = &mut book.cells[index];
+    cell.friction = material[0].max(0.0);
+    cell.restitution = material[1].clamp(0.0, 1.0);
+    cell.enabled = material[6] >= 0.0;
+    cell.delta = Vec3::new(material[9], material[10], material[11]) - Vec3::from(off);
+    let resolution = material[6].round() as usize;
+    if resolution == 2 || resolution == 4 {
+        let cells = material[7].to_bits() as u64 | ((material[8].to_bits() as u64) << 32);
+        let size = 1.0 / resolution as f32;
+        let half = size * 0.5;
+        let mut parts = Vec::new();
+        for y in 0..resolution { for z in 0..resolution { for x in 0..resolution {
+            let bit = x + resolution * (z + resolution * y);
+            if cells & (1u64 << bit) == 0 { continue; }
+            parts.push((Pose::from_translation(Vec3::new(
+                -0.5 + (x as f32 + 0.5) * size, -0.5 + (y as f32 + 0.5) * size, -0.5 + (z as f32 + 0.5) * size)),
+                SharedShape::cuboid(half, half, half)));
+        }}}
+        if !parts.is_empty() { book.set_custom(index, parts); }
+    } else if material[2] > 0.0 {
+        let axis = Vec3::new(material[3], material[4], material[5]).try_normalize().unwrap_or(Vec3::Y);
+        book.set_custom(index, vec![(Pose::from_parts(Vec3::ZERO, Quat::from_rotation_arc(Vec3::Y, axis)),
+            SharedShape::cylinder(0.125, wheel_radius(material[2])))]);
+    }
 }
 
 fn block_collider(off: [f32; 3], mass: f32) -> Collider {
     ColliderBuilder::cuboid(0.5, 0.5, 0.5)
         .translation(Vec3::new(off[0], off[1], off[2]))
         .mass(mass).friction(0.8).restitution(0.0)
-        .collision_groups(InteractionGroups::new(GROUP_KONTRA, GROUP_TERRAIN | GROUP_KONTRA, InteractionTestMode::And))
+        .collision_groups(InteractionGroups::new(GROUP_KONTRA, GROUP_TERRAIN | GROUP_KONTRA | GROUP_RAGDOLL, InteractionTestMode::And))
         .active_events(ActiveEvents::COLLISION_EVENTS)
         // without this flag the assembly filter is never consulted and parts of one creation keep
         // shoving each other apart
-        .active_hooks(ActiveHooks::FILTER_CONTACT_PAIRS)
+        .active_hooks(ActiveHooks::FILTER_CONTACT_PAIRS | ActiveHooks::MODIFY_SOLVER_CONTACTS)
         .build()
 }
 
@@ -3291,7 +5035,52 @@ fn nearest_grid_quat(q: Quat) -> (Quat, f32) {
     (best, 2.0 * best_dot.clamp(-1.0, 1.0).acos())
 }
 
-// flood fill to find connected components in a block set (6-connectivity)
+// A weld can cross a face, an edge, or a corner of adjacent grid cells.
+const WELD_NEIGHBOURS: [[i32; 3]; 26] = [
+    [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1],
+    [1, 1, 0], [1, -1, 0], [-1, 1, 0], [-1, -1, 0],
+    [1, 0, 1], [1, 0, -1], [-1, 0, 1], [-1, 0, -1],
+    [0, 1, 1], [0, 1, -1], [0, -1, 1], [0, -1, -1],
+    [1, 1, 1], [1, 1, -1], [1, -1, 1], [1, -1, -1],
+    [-1, 1, 1], [-1, 1, -1], [-1, -1, 1], [-1, -1, -1],
+];
+
+// removing one block can only split the piece it belonged to, and only if its former neighbours no
+// longer reach each other. they almost always still do, around a corner, so a short walk answers
+// without hashing the whole hull on every mined block. false = "don't know", run the full search
+fn still_one_piece(blocks: &HashSet<[i32; 3]>, removed: [i32; 3]) -> bool {
+    const WALK_LIMIT: usize = 4096;
+    let neighbours: Vec<[i32; 3]> = WELD_NEIGHBOURS.iter()
+        .map(|d| [removed[0]+d[0], removed[1]+d[1], removed[2]+d[2]])
+        .filter(|n| blocks.contains(n)).collect();
+    if neighbours.is_empty() { return true; }
+    if neighbours.len() == 1 { return true; }
+    let mut seen: HashSet<[i32; 3]> = HashSet::new();
+    let mut queue = VecDeque::from([neighbours[0]]);
+    seen.insert(neighbours[0]);
+    while let Some(cur) = queue.pop_front() {
+        if neighbours.iter().all(|n| seen.contains(n)) { return true; }
+        if seen.len() >= WALK_LIMIT { return false; }
+        for d in WELD_NEIGHBOURS {
+            let next = [cur[0]+d[0], cur[1]+d[1], cur[2]+d[2]];
+            if blocks.contains(&next) && seen.insert(next) { queue.push_back(next); }
+        }
+    }
+    neighbours.iter().all(|n| seen.contains(n))
+}
+
+#[cfg(test)]
+#[test]
+fn body_components_follow_edge_and_corner_chains() {
+    let connected = HashSet::from([[0, 0, 0], [1, 1, 0], [2, 2, 1], [3, 3, 2], [4, 4, 3], [5, 5, 4]]);
+    assert_eq!(find_connected_components(&connected).len(), 1);
+
+    let mut separated = connected;
+    separated.remove(&[2, 2, 1]);
+    assert_eq!(find_connected_components(&separated).len(), 2);
+    assert!(!still_one_piece(&separated, [2, 2, 1]));
+}
+
 fn find_connected_components(blocks: &HashSet<[i32; 3]>) -> Vec<Vec<[i32; 3]>> {
     let mut visited: HashSet<[i32; 3]> = HashSet::new();
     let mut components: Vec<Vec<[i32; 3]>> = Vec::new();
@@ -3305,7 +5094,7 @@ fn find_connected_components(blocks: &HashSet<[i32; 3]>) -> Vec<Vec<[i32; 3]>> {
 
         while let Some(cur) = queue.pop_front() {
             component.push(cur);
-            for [dx, dy, dz] in [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]] {
+            for [dx, dy, dz] in WELD_NEIGHBOURS {
                 let nb = [cur[0]+dx, cur[1]+dy, cur[2]+dz];
                 if blocks.contains(&nb) && !visited.contains(&nb) {
                     visited.insert(nb);
@@ -3321,6 +5110,18 @@ fn find_connected_components(blocks: &HashSet<[i32; 3]>) -> Vec<Vec<[i32; 3]>> {
 // true if every block of `a` is ≥ gap (Chebyshev distance) from every block of `b` — i.e. far apart.
 // early-outs the moment a close pair is found, so the common "still touching" case is cheap.
 fn component_gap_ge(a: &[[i32; 3]], b: &[[i32; 3]], gap: i32) -> bool {
+    // two big halves of a titan that really came apart are the slow case of the pair loop below,
+    // ten billion compares. look around the smaller piece in the bigger one's set instead
+    if a.len().saturating_mul(b.len()) > 1_000_000 {
+        let (small, big) = if a.len() < b.len() { (a, b) } else { (b, a) };
+        let big: HashSet<[i32; 3]> = big.iter().copied().collect();
+        for p in small {
+            for dx in 1 - gap..gap { for dy in 1 - gap..gap { for dz in 1 - gap..gap {
+                if big.contains(&[p[0] + dx, p[1] + dy, p[2] + dz]) { return false; }
+            }}}
+        }
+        return true;
+    }
     for pa in a {
         for pb in b {
             let d = (pa[0]-pb[0]).abs().max((pa[1]-pb[1]).abs()).max((pa[2]-pb[2]).abs());
@@ -3330,9 +5131,138 @@ fn component_gap_ge(a: &[[i32; 3]], b: &[[i32; 3]], gap: i32) -> bool {
     true
 }
 
+// Rubber sits a hair proud of a one-block chassis so the chassis does not scrape.
+pub const STANDARD_WHEEL_RADIUS: f32 = 0.53;
+
+fn wheel_radius(slot: f32) -> f32 {
+    if (slot - 1.0).abs() < 1.0e-6 { STANDARD_WHEEL_RADIUS } else { slot }
+}
+
 #[cfg(test)]
 mod aero_tests {
     use super::*;
+
+    #[test]
+    fn nested_sport_suspension_keeps_its_locked_rotation_under_offset_wheel_load() {
+        for nested in [false, true] {
+            let mut world = KhysWorld::new();
+            world.spawn_kontraktion_from_offsets(1, vec![[0.0; 3]], &[40.0], 0, [0.0, 100.0, 0.0]);
+            world.spawn_kontraktion_from_offsets(2, vec![[0.0; 3], [0.0, -1.0, 0.0]], &[0.05, 0.53], 0, [0.0, 100.5, 0.0]);
+            world.spawn_kontraktion_from_offsets(3,
+                vec![[0.0; 3], [0.0, -1.0, 0.0], [0.0, -1.0, -1.0], [0.0, -1.0, -2.0]],
+                &[0.25, 0.375, 0.375, 4.0], 0, [0.25, 100.0, 0.25]);
+            world.spawn_kontraktion_from_offsets(4,
+                vec![[0.0; 3], [0.0, 0.0, -0.81275]], &[0.05, 14.0], 0, [0.0, 99.25, -0.3125]);
+            world.set_block_shapes(2, &[
+                [0.0, 0.0, -0.5625, 0.0, 0.1875, 0.03125, 0.1875, 0.0, 0.0, 0.0, 1.0],
+                [1.0, 0.0, 0.4625, 0.0, 0.0625, 0.03125, 0.0625, 0.0, 0.0, 0.0, 1.0],
+                [1.0, 0.0, 0.396875, 0.0, 0.11875, 0.06875, 0.11875, 0.0, 0.0, 0.0, 1.0],
+            ]);
+            world.set_block_shapes(3, &[
+                [0.0, 0.0, 0.0, 0.0, 0.125, 0.0625, 0.125, 0.0, 0.0, 0.0, 1.0],
+                [3.0, -0.25, 0.25, 0.96875, 0.1875, 0.1875, 0.03125, 0.0, 0.0, 0.0, 1.0],
+            ]);
+            for (_, collider) in world.colliders.iter_mut() {
+                collider.set_collision_groups(InteractionGroups::none());
+            }
+            if nested {
+                world.process_cmd(PhysicsCmd::CreateRevoluteJoint {
+                    joint_id: 10, a: 1, b: 2, anchor_a: [0.0; 3], anchor_b: [0.0, -0.5, 0.0], axis: [0.0, -1.0, 0.0],
+                });
+                world.process_cmd(PhysicsCmd::JointSetLimits { joint_id: 10, min: -0.005, max: 0.005 });
+            }
+            world.process_cmd(PhysicsCmd::CreatePrismaticJoint {
+                joint_id: 11, a: if nested { 2 } else { 1 }, b: 3,
+                anchor_a: if nested { [0.0, -1.0, 0.0] } else { [0.0, -0.5, 0.0] },
+                anchor_b: [-0.25, -0.5, -0.25], axis: [0.0, -1.0, 0.0],
+            });
+            world.process_cmd(PhysicsCmd::JointSetLimits { joint_id: 11, min: -0.25, max: 0.0 });
+            world.process_cmd(PhysicsCmd::JointSetMotorPosition {
+                joint_id: 11, target_pos: 0.0, stiffness: 7531.587, damping: 1472.317,
+                max_force: 43102.492, force_based: true,
+            });
+            world.process_cmd(PhysicsCmd::CreateRevoluteJoint {
+                joint_id: 12, a: 3, b: 4, anchor_a: [-0.25, -0.75, -1.0625],
+                anchor_b: [0.0, 0.0, -0.5], axis: [0.0, 0.0, -1.0],
+            });
+            world.set_parked(1, true);
+            if !nested {
+                world.set_parked(2, true);
+                world.set_transform(2, [20.0, 100.5, 0.0], [0.0, 0.0, 0.0, 1.0]);
+            }
+            for _ in 0..600 {
+                let saved_joints = if std::env::var_os("KOPER_SUSPENSION_TEST_NO_PROJECT").is_some() {
+                    Some(std::mem::take(&mut world.joints))
+                } else { None };
+                world.step(1.0 / 60.0);
+                if let Some(joints) = saved_joints { world.joints = joints; }
+            }
+            let a = world.bodies.get(world.kontras[&if nested { 2 } else { 1 }].body).unwrap();
+            let b = world.bodies.get(world.kontras[&3].body).unwrap();
+            let relative = a.rotation().inverse() * b.rotation();
+            let angle = 2.0 * relative.xyz().length().atan2(relative.w.abs());
+            eprintln!("nested={nested} locked_angle={angle} a_rot={:?} b_rot={:?} a_vel={:?} b_vel={:?}", a.rotation(), b.rotation(), a.angvel(), b.angvel());
+            assert!(angle < 0.03, "nested={nested}: locked spring rotation sagged by {angle} radians");
+        }
+    }
+
+    // a bearing in the world on a body it cannot turn straight: the ground is in the way
+    #[test]
+    fn a_world_bearing_on_a_jammed_body_does_not_throw_it() {
+        for tipped in [30.0f32, 90.0, 150.0] {
+            let mut world = KhysWorld::new();
+            world.gravity = Vec3::new(0.0, -28.0, 0.0);
+            for sx in -1..=1 { for sy in -1..=1 { for sz in -1..=1 {
+                world.sections.upload([sx, sy, sz], Box::new([if sy < 0 { u64::MAX } else { 0 }; 64]), 0);
+            } } }
+            let offsets: Vec<[f32; 3]> = (0..16).map(|i| [(i & 1) as f32 - 0.5, (i >> 1 & 1) as f32 - 0.5, (i >> 2) as f32 - 1.5]).collect();
+            world.spawn_kontraktion_from_offsets(1, offsets, &[0.53; 16], 0, [2.0, 1.0, 1.0]);
+            world.process_cmd(PhysicsCmd::CreateRevoluteJoint {
+                joint_id: 5, a: 1, b: 0, anchor_a: [-1.4375, -0.5, -0.5], anchor_b: [0.5625, 0.5, 0.5], axis: [1.0, 0.0, 0.0],
+            });
+            let turn = Quat::from_rotation_z(tipped.to_radians());
+            let at = Vec3::new(0.5625, 0.5, 0.5) - turn * Vec3::new(-1.4375, -0.5, -0.5);
+            world.set_transform(1, at.to_array(), turn.to_array());
+            let mut fastest = 0.0f32;
+            for _ in 0..240 {
+                world.step(1.0 / 60.0);
+                fastest = fastest.max(world.bodies.get(world.kontras[&1].body).unwrap().linvel().length());
+            }
+            assert!(fastest < 40.0, "tipped {tipped}: thrown at {fastest} blocks/s");
+        }
+    }
+
+    #[test]
+    fn an_undriven_world_hinge_does_not_jump_to_hundreds_in_one_step() {
+        for (force, kept) in [(0.0f32, false), (5000.0, true)] {
+            let mut world = KhysWorld::new();
+            world.spawn_kontraktion_from_offsets(1, vec![[0.0; 3], [4.0, 0.0, 0.0]], &[1.0; 2], 0, [0.0, 100.0, 0.0]);
+            world.process_cmd(PhysicsCmd::CreateRevoluteJoint {
+                joint_id: 5, a: 1, b: 0, anchor_a: [0.0; 3], anchor_b: [0.0, 100.0, 0.0], axis: [0.0, 1.0, 0.0],
+            });
+            if force > 0.0 { world.process_cmd(PhysicsCmd::JointSetMotor { joint_id: 5, target_vel: 50.0, max_force: force }); }
+            let before = world.hinged_before_step();
+            let body = world.kontras[&1].body;
+            world.bodies.get_mut(body).unwrap().set_linvel(Vec3::new(0.0, 0.0, 300.0), true);
+            world.hold_flung_hinges(before);
+            let speed = world.bodies.get(body).unwrap().linvel().length();
+            assert_eq!(speed > 100.0, kept, "motor force {force}: {speed} blocks/s");
+        }
+    }
+
+    // a scrap plate weighs 8 grams, and a hammer blow meant for a block sent it off at 1700 blocks/s
+    #[test]
+    fn a_blow_moves_a_tiny_body_no_faster_than_the_cap() {
+        let mut world = KhysWorld::new();
+        world.spawn_kontraktion_from_offsets(1, vec![[0.0; 3]], &[0.008], 0, [0.0, 100.0, 0.0]);
+        world.spawn_kontraktion_from_offsets(2, vec![[0.0; 3]], &[2.0], 0, [20.0, 100.0, 0.0]);
+        world.process_cmd(PhysicsCmd::ApplyImpulseAtPoint { id: 1, imp: [14.0, 0.0, 0.0], point: [0.0, 100.0, 0.0] });
+        world.process_cmd(PhysicsCmd::ApplyImpulseAtPoint { id: 2, imp: [14.0, 0.0, 0.0], point: [20.0, 100.0, 0.0] });
+        let speed = |world: &KhysWorld, id: i64| world.bodies.get(world.kontras[&id].body).unwrap().linvel().x;
+        assert!(speed(&world, 1) > 1.0 && speed(&world, 1) <= MAX_BLOW_SPEED * 1.01, "{}", speed(&world, 1));
+        let heavy = world.bodies.get(world.kontras[&2].body).unwrap().mass();
+        assert!((speed(&world, 2) - 14.0 / heavy).abs() < 0.01, "a normal blow changed: {}", speed(&world, 2));
+    }
 
     fn wing() -> AeroSurface {
         AeroSurface {
@@ -3445,7 +5375,7 @@ mod aero_tests {
     }
 
     // fill a slab of water via the section fluid path, y in [wy0, wy1]
-    fn flood(world: &mut KhysWorld, wy0: i32, wy1: i32) {
+    pub(super) fn flood(world: &mut KhysWorld, wy0: i32, wy1: i32) {
         for sx in -2..=2 { for sz in -2..=2 {
             for sy in sections::sec_coord(wy0)..=sections::sec_coord(wy1) {
                 world.sections.upload([sx, sy, sz], Box::new([0u64; 64]), 0);
@@ -3479,6 +5409,27 @@ mod aero_tests {
         }
     }
 
+    // a floater block lifts eight times its weight and floats with its centre over the water's cell (owner
+    // 2026-12-16): it has to settle there, not jump out and fall back in forever
+    #[test]
+    fn a_strong_floater_settles_with_its_centre_over_the_water_cell() {
+        let mut world = KhysWorld::new();
+        flood(&mut world, 0, 40);
+        world.spawn_kontraktion_from_offsets(1, vec![[0.0, 0.0, 0.0]], &[0.6], 0, [8.5, 41.5, 8.5]);
+        world.kontras.get_mut(&1).unwrap().buoy_volumes.insert([0, 0, 0], 5.0);
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        for i in 0..900 {
+            world.step(1.0 / 60.0);
+            if i >= 600 {
+                let y = world.bodies.get(world.kontras[&1].body).unwrap().translation().y;
+                lo = lo.min(y);
+                hi = hi.max(y);
+            }
+        }
+        assert!(hi - lo < 0.05, "the floater still bobs {lo}..{hi}");
+        assert!(lo > 40.0 && hi < 41.6, "the floater rests at {lo}..{hi}, not on the surface");
+    }
+
     #[test]
     fn floater_settles_instead_of_bobbing_forever() {
         let mut world = KhysWorld::new();
@@ -3487,6 +5438,48 @@ mod aero_tests {
         for _ in 0..900 { world.step(1.0 / 60.0); }
         let v = world.bodies.get(world.kontras[&1].body).unwrap().linvel().length();
         assert!(v < 0.5, "still bobbing at |v|={v}");
+    }
+
+    // buoyancy used to restart rapier's sleep timer every step, so nothing resting on water ever slept
+    // (1000 floaters in the khysload bench: 46 ms per step, 12 asleep). a settled floater must sleep,
+    // and draining the water under it must wake it so it falls instead of hovering
+    #[test]
+    fn resting_floater_sleeps_and_wakes_when_the_water_drains() {
+        let mut world = KhysWorld::new();
+        flood(&mut world, 0, 40);
+        world.spawn_kontraktion_from_offsets(1, vec![[0.0, 0.0, 0.0]], &[0.5], 0, [8.0, 50.0, 8.0]);
+        for _ in 0..1800 { world.step(1.0 / 60.0); }
+        let handle = world.kontras[&1].body;
+        assert!(world.bodies.get(handle).unwrap().is_sleeping(), "a floater at rest never fell asleep");
+        let floating_y = world.bodies.get(handle).unwrap().translation().y;
+
+        for sx in -2..=2 { for sz in -2..=2 {
+            for sy in sections::sec_coord(0)..=sections::sec_coord(40) {
+                world.process_cmd(PhysicsCmd::UploadSectionFluids { pos: [sx, sy, sz], bits: Box::new([0u64; 64]) });
+            }
+        }}
+        assert!(!world.bodies.get(handle).unwrap().is_sleeping(), "draining the pool did not wake the floater");
+        for _ in 0..120 { world.step(1.0 / 60.0); }
+        let y = world.bodies.get(handle).unwrap().translation().y;
+        assert!(y < floating_y - 5.0, "the floater hovers at y={y} over a drained pool (floated at {floating_y})");
+    }
+
+    #[test]
+    fn water_drag_uses_velocity_at_the_mass_center() {
+        let mut world = KhysWorld::new();
+        world.gravity = Vec3::ZERO;
+        flood(&mut world, 0, 40);
+        world.spawn_kontraktion_from_offsets(1, vec![[0.0, 8.0, 0.0]], &[1.0], 0, [8.0, 12.0, 8.0]);
+
+        let handle = world.kontras[&1].body;
+        let body = &mut world.bodies[handle];
+        body.recompute_mass_properties_from_colliders(&world.colliders);
+        assert!((body.local_center_of_mass().y - 8.0).abs() < 1e-4);
+        body.set_angvel(Vec3::new(0.0, 0.0, 1.0), true);
+        world.apply_water(1.0 / 60.0);
+
+        let force = world.bodies[handle].user_force();
+        assert!(force.length() < 1e-4, "water pushed a stationary mass center: {force:?}");
     }
 
     #[test]
@@ -3705,6 +5698,194 @@ mod aero_tests {
         assert!((body.translation() - Vec3::new(4.0, 20.0, 7.0)).length() < 0.003);
         assert!(body.angvel().y.abs() > 6.0, "wheel motor did not reach its target speed");
         assert!(Vec3::new(body.angvel().x, 0.0, body.angvel().z).length() < 0.003);
+    }
+
+    // a floor of stone at y -1 and bottom slabs at y 0 from z = from_z on
+    fn slab_world(from_z: usize) -> KhysWorld {
+        let mut world = KhysWorld::new();
+        let mut floor = Box::new([0u64; 64]);
+        for z in 0..16usize { for x in 0..16usize {
+            let idx = (15 * 16 + z) * 16 + x;
+            floor[idx >> 6] |= 1u64 << (idx & 63);
+        }}
+        world.sections.upload([0, -1, 0], floor, 0);
+        let mut shapes: HashMap<u16, Vec<[f32; 6]>> = HashMap::new();
+        for z in from_z..16usize { for x in 0..16usize {
+            shapes.insert(((0 * 16 + z) * 16 + x) as u16, vec![[0.0, 0.0, 0.0, 1.0, 0.5, 1.0]]);
+        }}
+        world.sections.upload_shaped([0, 0, 0], Box::new([0u64; 64]), shapes, 0);
+        world
+    }
+
+    // a slab was a whole cube to physics: everything parked half a block above slabs
+    #[test]
+    fn a_block_rests_on_a_slab_not_half_a_block_above_it() {
+        let mut world = slab_world(0);
+        world.spawn_kontraktion_from_offsets(1, vec![[0.0, 0.0, 0.0]], &[10.0], 0, [8.5, 1.6, 8.5]);
+        for _ in 0..180 { world.step(1.0 / 60.0); }
+        let y = world.bodies.get(world.kontras[&1].body).unwrap().translation().y;
+        assert!((y - 1.0).abs() < 0.05, "a block on a bottom slab rests at y={y}, the slab top is 0.5 so it belongs at 1.0");
+    }
+
+    // and a slab was a full block step, so nothing drove up onto one
+    #[test]
+    fn a_car_drives_up_onto_slabs() {
+        let mut world = slab_world(12);
+        world.spawn_kontraktion_from_offsets(1, vec![[0.0, 0.0, 0.0]], &[20.0], 0, [8.0, 0.6, 6.0]);
+        let wheels = [
+            (2, [7.0, 0.6, 5.0], [-1.0, 0.0, -1.0]),
+            (3, [9.0, 0.6, 5.0], [ 1.0, 0.0, -1.0]),
+            (4, [7.0, 0.6, 7.0], [-1.0, 0.0,  1.0]),
+            (5, [9.0, 0.6, 7.0], [ 1.0, 0.0,  1.0]),
+        ];
+        for (index, (id, position, chassis_anchor)) in wheels.into_iter().enumerate() {
+            world.spawn_kontraktion_from_offsets(id, vec![[0.0, 0.0, 0.0]], &[4.0], 0, position);
+            world.set_block_materials(id, &[[1.5, 0.0, 0.8125, 1.0, 0.0, 0.0,
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]]);
+            let joint_id = 20 + index as i64;
+            world.process_cmd(PhysicsCmd::CreateRevoluteJoint {
+                joint_id, a: 1, b: id, anchor_a: chassis_anchor, anchor_b: [0.0, 0.0, 0.0], axis: [1.0, 0.0, 0.0],
+            });
+            world.process_cmd(PhysicsCmd::JointSetMotor { joint_id, target_vel: 6.0, max_force: 800.0 });
+        }
+        // on flat stone the chassis rides at about 0.6; up on the slabs half a block higher
+        let mut best = (0.0f32, 0.0f32);
+        for _ in 0..360 {
+            world.step(1.0 / 60.0);
+            let t = world.bodies.get(world.kontras[&1].body).unwrap().translation();
+            if t.z > 15.0 { break; }
+            if t.z > 13.5 { best = (t.z, t.y); }
+        }
+        assert!(best.0 > 13.5 && best.1 > 0.95, "the car did not get up onto the slabs: chassis over them at z={} y={}", best.0, best.1);
+    }
+
+    fn half_step_street(grade: f32) -> KhysWorld {
+        let mut world = KhysWorld::new();
+        let run = (0.5 / grade) as i32;
+        let end = 12 + 16 * run;
+        for sy in -1..=1 { for sz in -1..=6 {
+            let mut solid = Box::new([0u64; 64]);
+            let mut shapes = HashMap::new();
+            for y in 0..16 { for z in 0..16 { for x in 0..16 {
+                let wz = sz * 16 + z;
+                let steps = if wz < 12 { 0 } else if wz < end { (wz - 12) / run + 1 }
+                    else if wz < end + 8 { 16 }
+                    else { (16 - (wz - end - 8) / run).max(0) };
+                let top = steps as f32 * 0.5;
+                let wy = (sy * 16 + y) as f32;
+                let index = ((y * 16 + z) * 16 + x) as usize;
+                if wy + 1.0 <= top {
+                    solid[index >> 6] |= 1u64 << (index & 63);
+                } else if wy < top {
+                    shapes.insert(index as u16, vec![[0.0, 0.0, 0.0, 1.0, top - wy, 1.0]]);
+                }
+            }}}
+            world.sections.upload_shaped([0, sy, sz], solid, shapes, 0);
+        }}
+        world.spawn_kontraktion_from_offsets(1, vec![[0.0, 0.0, 0.0]], &[20.0], 0, [8.0, 1.2, 5.0]);
+        for (index, (id, x, z)) in [(2, -1.0, -2.0), (3, 1.0, -2.0), (4, -1.0, 2.0), (5, 1.0, 2.0)].into_iter().enumerate() {
+            world.spawn_kontraktion_from_offsets(id, vec![[0.0, 0.0, 0.0]], &[4.0], 0, [8.0 + x, 0.6, 5.0 + z]);
+            world.set_block_materials(id, &[[1.5, 0.0, 1.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]]);
+            world.process_cmd(PhysicsCmd::CreateRevoluteJoint { joint_id: 80 + index as i64, a: 1, b: id,
+                anchor_a: [x, -0.6, z], anchor_b: [0.0, 0.0, 0.0], axis: [1.0, 0.0, 0.0] });
+        }
+        world
+    }
+
+    #[test]
+    fn a_car_keeps_rolling_up_and_down_a_half_step_street() {
+        let mut failures = Vec::new();
+        for grade in [0.25, 0.5] { for target in [6.0, 16.75] {
+            let mut world = half_step_street(grade);
+            for id in 80..84 { world.process_cmd(PhysicsCmd::JointSetMotor { joint_id: id, target_vel: target, max_force: 800.0 }); }
+            let end = 12.0 + 8.0 / grade;
+            let descent = end + 8.0;
+            let mut min_up = f32::MAX;
+            let mut min_down = f32::MAX;
+            let mut max_vy = 0.0f32;
+            let mut final_z = 0.0;
+            for step in 0..2400 {
+                if step % 300 == 0 {
+                    // The game streams these again when wanted; this finite native fixture has no Java slurper.
+                    let terrain: Vec<_> = world.sections.sections.iter()
+                        .map(|(key, section)| (*key, section.bits.clone(), section.shapes.clone())).collect();
+                    for (key, bits, shapes) in terrain {
+                        world.sections.upload_shaped(key, bits, shapes, world.step_count);
+                    }
+                }
+                world.step(1.0 / 60.0);
+                let b = &world.bodies[world.kontras[&1].body];
+                let z = b.translation().z;
+                final_z = z;
+                if z > 16.0 && z < end - 3.0 { min_up = min_up.min(b.linvel().z); }
+                if z > descent + 4.0 && z < descent + 8.0 / grade - 3.0 { min_down = min_down.min(b.linvel().z); }
+                if z > 16.0 && z < descent + 8.0 / grade { max_vy = max_vy.max(b.linvel().y.abs()); }
+                if z > descent + 8.0 / grade + 3.0 { break; }
+            }
+            eprintln!("street grade={grade} target={target}: z={final_z:.3} min_up={min_up:.3} min_down={min_down:.3} max_vy={max_vy:.3}");
+            if final_z <= descent + 8.0 / grade || min_up == f32::MAX || min_down == f32::MAX || min_up <= target * 0.53 * 0.6 || min_down <= target * 0.53 * 0.6
+                || max_vy > target * 0.53 * grade + 1.5 {
+                let b = &world.bodies[world.kontras[&1].body];
+                eprintln!("failed chassis pos={:?} rot={:?} vel={:?} spin={:?}", b.translation(), b.rotation(), b.linvel(), b.angvel());
+                failures.push((grade, target, final_z, min_up, min_down));
+            }
+        }}
+        assert!(failures.is_empty(), "street traversal lost rolling speed: {failures:?}");
+    }
+
+    #[test]
+    fn street_prediction_preserves_flat_and_offset_tyre_contact_height() {
+        for terrain in [false, true] { for vertical in [false, true] {
+            let mut world = if terrain { slab_world(0) } else { KhysWorld::new() };
+            if !terrain {
+                world.spawn_kontraktion_from_offsets(2, vec![[0.0, 0.0, 0.0]], &[20.0], 0, [8.0, 0.0, 8.0]);
+                world.bodies[world.kontras[&2].body].set_body_type(RigidBodyType::Fixed, true);
+            }
+            world.spawn_kontraktion_from_offsets(1, vec![[0.0, 0.0, 0.0]], &[4.0], 0, [8.0, 2.0, 8.0]);
+            world.set_block_materials(1, &[[1.5, 0.0, 1.0, if vertical { 0.0 } else { 1.0 }, if vertical { 1.0 } else { 0.0 }, 0.0,
+                0.0, 0.0, 0.0, 0.25, 0.2, 0.25, 0.0, 0.0, 0.0]]);
+            // Lock orientation to isolate collider size and offset from a disc falling onto its rim.
+            world.bodies[world.kontras[&1].body].lock_rotations(true, true);
+            for _ in 0..240 { world.step(1.0 / 60.0); }
+            let y = world.bodies[world.kontras[&1].body].translation().y;
+            let expected = if vertical { 0.425 } else { 0.83 };
+            assert!((y - expected).abs() < 0.025,
+                "prediction inflated or misplaced the tyre: terrain={terrain} vertical={vertical} y={y} expected={expected}");
+        }}
+    }
+
+    #[test]
+    fn street_support_rejects_narrow_rails_and_tall_walls() {
+        let mut erased_obstacles = Vec::new();
+        for (radius, rail_min, rail_max) in [(0.53, 0.5, 1.0), (0.8125, 1.3, 1.5)] {
+            let mut world = half_step_street(0.25);
+            let section = world.sections.sections.get_mut(&[0, 0, 0]).unwrap();
+            for x in 0..16 {
+                section.shapes.get_mut(&((12 * 16 + x) as u16)).unwrap()
+                    .push([0.0, rail_min, 0.1, 1.0, rail_max, 0.2]);
+            }
+            if wheel_street_support(&world.sections, Vec3::new(8.5, radius, 11.7), Vec3::X, radius).is_some() {
+                erased_obstacles.push(format!("off-center rail radius={radius} rail={rail_min}..{rail_max}"));
+            }
+        }
+        let mut overhang = half_step_street(0.25);
+        for x in 0..16 { overhang.sections.set_block(x, 1, 12, true); }
+        if wheel_street_support(&overhang.sections, Vec3::new(8.5, 1.3, 11.7), Vec3::X, 0.8125).is_some() {
+            erased_obstacles.push("full-cube overhang y=1..2".to_owned());
+        }
+        assert!(erased_obstacles.is_empty(), "street interpolation erased obstacles: {erased_obstacles:?}");
+        for (height, min_z, max_z) in [(0.75, 0.375, 0.625), (3.0, 0.0, 1.0)] {
+            let mut world = slab_world(16);
+            let mut shapes = HashMap::new();
+            for x in 0..16 { for y in 0..height.ceil() as i32 {
+                shapes.insert(((y * 16 + 12) * 16 + x) as u16,
+                    vec![[0.0, 0.0, min_z, 1.0, (height - y as f32).min(1.0), max_z]]);
+            }}
+            world.sections.upload_shaped([0, 0, 0], Box::new([0; 64]), shapes, 0);
+            assert!(wheel_street_support(&world.sections, Vec3::new(8.5, 0.53, 11.5), Vec3::X, 0.53).is_none(),
+                "street interpolation smoothed a rail or wall: height={height}");
+        }
     }
 
     #[test]
@@ -3967,8 +6148,8 @@ mod aero_tests {
             if let Some(l) = joint["limits"].as_array() {
                 world.process_cmd(PhysicsCmd::JointSetLimits { joint_id, min: f(&l[0]), max: f(&l[1]) });
             }
-            if joint["blade_hand"].as_f64() == Some(-1.0) {
-                world.process_cmd(PhysicsCmd::JointSetBladeHandedness { joint_id, hand: -1.0 });
+            if let Some(hand) = joint["blade_hand"].as_f64().filter(|h| *h != 1.0) {
+                world.process_cmd(PhysicsCmd::JointSetBladeHandedness { joint_id, hand: hand as f32 });
             }
             world.process_cmd(PhysicsCmd::JointSetMotor { joint_id, target_vel: f(&joint["motor_vel"]), max_force: f(&joint["motor_force"]) });
             // KOPER_SCENE_MOTOR=vel:force switches the drive on the way mechanics dream does, for a
@@ -4121,6 +6302,7 @@ mod aero_tests {
         // KOPER_SCENE_NO_AERO: the same scene with the air switched off, to split aerodynamics from
         // joints, wheels and ground
         if std::env::var("KOPER_SCENE_NO_AERO").is_ok() { world.atmosphere_scale = 0.0; }
+        let mut fastest: HashMap<i64, (f32, i32)> = HashMap::new();
         for i in 0..240 {
             // the game re-sends every motor once per server tick, three physics steps apart
             if resend && i % 3 == 0 {
@@ -4134,10 +6316,37 @@ mod aero_tests {
                 for sx in -1..=1i32 { for sz in -1..=1i32 {
                     let mut floor = Box::new([0u64; 64]);
                     for z in 0..16usize { for x in 0..16usize { let idx = (15 * 16 + z) * 16 + x; floor[idx >> 6] |= 1u64 << (idx & 63); } }
-                    world.process_cmd(PhysicsCmd::UploadSection { pos: [sx, -1, sz], bits: floor });
+                    world.process_cmd(PhysicsCmd::UploadSection { pos: [sx, -1, sz], bits: floor, shapes: HashMap::new() });
                 } }
             }
             world.step(1.0 / 60.0);
+            // KOPER_SCENE_CONTACTS=n: for the first n steps, the fastest bodies and the contacts pushing hardest
+            if i < std::env::var("KOPER_SCENE_CONTACTS").ok().and_then(|v| v.parse().ok()).unwrap_or(0) {
+                let mut speeds: Vec<(f32, i64)> = world.kontras.iter().map(|(id, k)| (world.bodies.get(k.body).unwrap().linvel().length(), *id)).collect();
+                speeds.sort_by(|a, b| b.0.total_cmp(&a.0));
+                println!("CONTACTS step {i} fastest {:?}", &speeds[..speeds.len().min(4)]);
+                let owner = |c: ColliderHandle| world.colliders.get(c).and_then(|c| c.parent())
+                    .and_then(|b| world.kontras.iter().find(|(_, k)| k.body == b)).map_or(0, |(id, _)| *id);
+                let mut hits = Vec::new();
+                for pair in world.narrow_phase.contact_pairs() {
+                    for m in &pair.manifolds { for pt in &m.points {
+                        hits.push((pt.data.impulse, owner(pair.collider1), owner(pair.collider2), pt.dist, m.data.normal));
+                    } }
+                }
+                hits.sort_by(|a, b| b.0.total_cmp(&a.0));
+                for (impulse, a, b, dist, n) in hits.iter().take(5) {
+                    println!("   {a} - {b} impulse {impulse:.2} dist {dist:.4} normal ({:.2} {:.2} {:.2})", n.x, n.y, n.z);
+                }
+                hits.sort_by(|a, b| a.3.total_cmp(&b.3));
+                for (impulse, a, b, dist, n) in hits.iter().take(4) {
+                    println!("   deepest {a} - {b} impulse {impulse:.2} dist {dist:.4} normal ({:.2} {:.2} {:.2})", n.x, n.y, n.z);
+                }
+            }
+            for (id, k) in &world.kontras {
+                let speed = world.bodies.get(k.body).unwrap().linvel().length();
+                let top = fastest.entry(*id).or_insert((0.0f32, 0));
+                if speed > top.0 { *top = (speed, i); }
+            }
             if i % 10 == 0 {
                 let c = world.bodies.get(world.kontras[&first].body).unwrap().clone();
                 let snap = world.build_snapshot();
@@ -4224,6 +6433,9 @@ mod aero_tests {
                     c.angvel().x, c.angvel().y, c.angvel().z, wheels);
             }
         }
+        let mut fastest: Vec<_> = fastest.into_iter().collect();
+        fastest.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+        for (id, (speed, step)) in fastest.iter().take(4) { println!("SCENE fastest: body {id} {speed:.1} b/s at step {step}"); }
         if std::env::var("KOPER_SCENE_TIME").is_ok() {
             eprintln!("SCENE TIME 240 steps in {:.1} ms ({:.2} ms/step)", timer.elapsed().as_secs_f64()*1000.0, timer.elapsed().as_secs_f64()*1000.0/240.0);
         }
@@ -4258,6 +6470,26 @@ mod aero_tests {
             "wheel kept sliding along its own axle at {} blocks/s — no sideways grip", v.x);
         assert!(v.z.abs() > 3.5,
             "wheel lost its rolling speed too ({}), grip must not brake the car", v.z);
+    }
+
+    // the same wheel on world ice: no bite, it keeps drifting along its axle like a car on a frozen lake
+    #[test]
+    fn a_wheel_on_ice_slides_sideways() {
+        let mut world = KhysWorld::new();
+        let mut floor = Box::new([0u64; 64]);
+        for z in 0..16usize { for x in 0..16usize {
+            let idx = (15 * 16 + z) * 16 + x;
+            floor[idx >> 6] |= 1u64 << (idx & 63);
+        }}
+        world.sections.upload([0, -1, 0], floor, 0);
+        for x in 0..16 { for z in 0..16 { world.sections.set_material(x, -1, z, Some([0.03, 0.0])); } }
+        world.spawn_kontraktion_from_offsets(1, vec![[0.0, 0.0, 0.0]], &[8.0], 0, [8.0, 0.5, 8.0]);
+        world.set_block_materials(1, &[[1.5, 0.0, 1.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]]);
+        world.process_cmd(PhysicsCmd::SetVelocity { id: 1, v: [6.0, 0.0, 6.0] });
+        for _ in 0..6 { world.step(1.0 / 60.0); }
+        let v = world.bodies.get(world.kontras[&1].body).unwrap().linvel();
+        assert!(v.x.abs() > 3.0, "a wheel on ice lost its sideways slide down to {} blocks/s", v.x);
     }
 
     // the lift: a body on a vertical rail to the world, told to go up by a position motor
@@ -4385,6 +6617,70 @@ mod aero_tests {
             }}
             world.sections.upload([sx, sy, sz], bits, 0);
         }}
+    }
+
+    // a one-block body pushed along the floor at 6 b/s; how far it got after 3 s
+    fn slide_distance(world: &mut KhysWorld) -> f32 {
+        world.spawn_kontraktion_from_offsets(1, vec![[0.0, 0.0, 0.0]], &[1.0], 0, [0.0, 100.5, 0.0]);
+        for _ in 0..30 { world.step(1.0 / 60.0); }
+        world.process_cmd(PhysicsCmd::SetVelocity { id: 1, v: [6.0, 0.0, 0.0] });
+        for _ in 0..180 { world.step(1.0 / 60.0); }
+        world.bodies.get(world.kontras[&1].body).unwrap().translation().x
+    }
+
+    fn ice_floor(world: &mut KhysWorld, wy: i32) {
+        for x in -16..48 { for z in -8..8 { world.sections.set_material(x, wy, z, Some([0.02, 0.0])); } }
+    }
+
+    #[test]
+    fn a_body_slides_far_on_world_ice_and_stops_on_ground() {
+        let mut plain = KhysWorld::new();
+        ground(&mut plain, 99);
+        let on_ground = slide_distance(&mut plain);
+        let mut icy = KhysWorld::new();
+        ground(&mut icy, 99);
+        ice_floor(&mut icy, 99);
+        let on_ice = slide_distance(&mut icy);
+        assert!(on_ground < 2.0, "a block pushed at 6 b/s on plain ground slid {on_ground} blocks");
+        assert!(on_ice > 8.0 && on_ice > on_ground * 5.0,
+            "on ice it slid {on_ice} blocks, on ground {on_ground}: world ice does not reach the solver");
+    }
+
+    #[test]
+    fn an_ice_block_body_slides_on_plain_ground() {
+        let mut world = KhysWorld::new();
+        ground(&mut world, 99);
+        world.spawn_kontraktion_from_offsets(1, vec![[0.0, 0.0, 0.0]], &[1.0], 0, [0.0, 100.5, 0.0]);
+        let handle = world.kontras[&1].colliders[0];
+        world.colliders.get_mut(handle).unwrap().set_friction(0.02);
+        for _ in 0..30 { world.step(1.0 / 60.0); }
+        world.process_cmd(PhysicsCmd::SetVelocity { id: 1, v: [6.0, 0.0, 0.0] });
+        for _ in 0..180 { world.step(1.0 / 60.0); }
+        let x = world.bodies.get(world.kontras[&1].body).unwrap().translation().x;
+        assert!(x > 8.0, "a body of ice slid only {x} blocks on stone: rapier's average still grips it");
+    }
+
+    #[test]
+    fn a_body_bounces_off_world_slime_and_lands_dead_on_ground() {
+        let peak_after_bounce = |slime: bool| {
+            let mut world = KhysWorld::new();
+            ground(&mut world, 99);
+            if slime { for x in -4..4 { for z in -4..4 { world.sections.set_material(x, 99, z, Some([0.6, 0.9])); } } }
+            world.spawn_kontraktion_from_offsets(1, vec![[0.0, 0.0, 0.0]], &[1.0], 0, [0.0, 106.5, 0.0]);
+            let mut landed = false;
+            let mut peak = f32::MIN;
+            for _ in 0..180 {
+                world.step(1.0 / 60.0);
+                let b = world.bodies.get(world.kontras[&1].body).unwrap();
+                if b.translation().y < 101.0 { landed = true; }
+                if landed { peak = peak.max(b.translation().y); }
+            }
+            peak
+        };
+        let ground_peak = peak_after_bounce(false);
+        let slime_peak = peak_after_bounce(true);
+        assert!(ground_peak < 101.0, "a block dropped on ground bounced to {ground_peak}");
+        assert!(slime_peak > 102.5, "a block dropped on slime only came back up to {slime_peak}");
     }
 
     // base body origin sits between its two blocks; the head shares the bearing's cell (flush mount)
@@ -4626,8 +6922,8 @@ mod aero_tests {
     fn joint_travel(world: &KhysWorld, joint_id: i64) -> f32 {
         let rec = world.joints.get(&joint_id).expect("joint gone");
         let j = world.impulse_joints.get(rec.handle).expect("joint handle gone");
-        let a = world.bodies.get(j.body1).unwrap().translation();
-        let b = world.bodies.get(j.body2).unwrap().translation();
+        let a = world.bodies.get(j.body1()).unwrap().translation();
+        let b = world.bodies.get(j.body2()).unwrap().translation();
         b.y - a.y
     }
 
@@ -4996,12 +7292,12 @@ mod aero_tests {
             report(&world, "settled");
 
             // place the lift block: one cell flips solid in the same section
-            world.process_cmd(PhysicsCmd::SetTerrainBlock { pos: [8, 100, 4], solid: true });
+            world.process_cmd(PhysicsCmd::SetTerrainBlock { pos: [8, 100, 4], solid: true, boxes: Vec::new() });
             for _ in 0..180 { world.step(1.0 / 60.0); }
             report(&world, "after lift PLACED");
 
             // break it again
-            world.process_cmd(PhysicsCmd::SetTerrainBlock { pos: [8, 100, 4], solid: false });
+            world.process_cmd(PhysicsCmd::SetTerrainBlock { pos: [8, 100, 4], solid: false, boxes: Vec::new() });
             for _ in 0..180 { world.step(1.0 / 60.0); }
             report(&world, "after lift BROKEN");
         }
@@ -5147,6 +7443,20 @@ mod aero_tests {
             - Vec3::new(0.5, 0.125, -0.25)).length() < 1.0e-5);
         let aabb = collider.shape().compute_local_aabb();
         assert!((aabb.extents() - Vec3::new(1.06, 0.25, 1.06)).length() < 1.0e-5);
+    }
+
+    #[test]
+    fn wheel_material_radius_sizes_the_cylinder() {
+        let mut world = KhysWorld::new();
+        world.spawn_kontraktion_from_offsets(
+            1, vec![[0.0, 0.0, 0.0]], &[8.0], 0, [0.0, 5.0, 0.0]);
+        world.set_block_materials(1, &[[
+            1.5, 0.0, 0.8125, 1.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ]]);
+        let collider = world.colliders.get(world.kontras[&1].colliders[0]).unwrap();
+        let aabb = collider.shape().compute_local_aabb();
+        assert!((aabb.extents() - Vec3::new(1.625, 0.25, 1.625)).length() < 1.0e-5);
     }
 
     #[test]
@@ -5309,6 +7619,74 @@ mod aero_tests {
     }
 
     #[test]
+    fn local_impulse_keeps_its_direction_and_lever_arm_at_the_live_pose() {
+        for origin in [[0.0, 100.0, 0.0], [6600.0, 200.0, 2600.0], [20_000_000.0, 200.0, 20_000_000.0]] {
+            for rotation in [Quat::IDENTITY, Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)] {
+                let mut world = KhysWorld::new();
+                world.gravity = Vec3::ZERO;
+                world.spawn_kontraktion_from_offsets(1, vec![[0.25, -0.5, 0.125]], &[4.0], 0, [0.0, 100.0, 0.0]);
+                let handle = world.kontras[&1].body;
+                world.bodies.get_mut(handle).unwrap().recompute_mass_properties_from_colliders(&world.colliders);
+                world.set_transform(1, origin, rotation.to_array());
+                world.process_cmd(PhysicsCmd::ApplyLocalImpulseAtPoint {
+                    id: 1, imp: [12.0, 0.0, 0.0], point: [0.25, 0.5, 0.125],
+                });
+                let body = world.bodies.get(handle).unwrap();
+                assert!((body.linvel() - rotation * Vec3::new(3.0, 0.0, 0.0)).length() < 0.001,
+                    "local impulse pointed away from the live pose at {origin:?}");
+                // A unit cube of mass 4 has inertia 2/3; a one-block arm gives -12 angular impulse.
+                assert!((body.angvel() - Vec3::new(0.0, 0.0, -18.0)).length() < 0.001,
+                    "local lever arm changed at {origin:?}: {:?}", body.angvel());
+            }
+        }
+    }
+
+    #[test]
+    fn local_impulse_rejects_non_finite_vectors() {
+        let mut world = KhysWorld::new();
+        world.spawn_kontraktion_from_offsets(1, vec![[0.0, 0.0, 0.0]], &[4.0], 0, [0.0, 100.0, 0.0]);
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for component in 0..3 {
+                let mut vector = [0.0; 3];
+                vector[component] = invalid;
+                world.process_cmd(PhysicsCmd::ApplyLocalImpulseAtPoint { id: 1, imp: vector, point: [0.0; 3] });
+                world.process_cmd(PhysicsCmd::ApplyLocalImpulseAtPoint { id: 1, imp: [12.0, 0.0, 0.0], point: vector });
+            }
+        }
+        let body = world.bodies.get(world.kontras[&1].body).unwrap();
+        assert_eq!(body.linvel(), Vec3::ZERO);
+        assert_eq!(body.angvel(), Vec3::ZERO);
+    }
+
+    #[test]
+    fn rope_couplings_pull_a_chain_and_follow_body_lifetime() {
+        let mut world = KhysWorld::new();
+        world.gravity = Vec3::ZERO;
+        for id in 1..=3 {
+            world.spawn_kontraktion_from_offsets(id, vec![[0.0, 0.0, 0.0]], &[1.0], 0,
+                [(id - 1) as f32 * 5.0, 100.0, 0.0]);
+        }
+        for a in 1..=2 {
+            world.process_cmd(PhysicsCmd::CreateRopeJoint {
+                joint_id: 10 + a, a, b: a + 1,
+                anchor_a: [1.0, 0.0, 0.0], anchor_b: [-1.0, 0.0, 0.0], length: 4.0,
+            });
+        }
+        let first = world.kontras[&1].body;
+        let third = world.kontras[&3].body;
+        world.bodies[first].set_linvel(Vec3::new(-12.0, 0.0, 0.0), true);
+        for _ in 0..120 { world.step(1.0 / 60.0); }
+        let a = world.bodies[first].translation().x;
+        let c = world.bodies[third].translation().x;
+        assert!(c < 8.0, "the last body was never pulled: x={c}");
+        assert!(c - a <= 12.2, "rope limit failed: {}", c - a);
+
+        world.destroy_contraption(2);
+        assert!(world.rope_joints.is_empty());
+        world.step(1.0 / 60.0);
+    }
+
+    #[test]
     fn destroying_a_jointed_kontra_keeps_the_world_alive() {
         let mut world = KhysWorld::new();
         world.spawn_kontraktion_from_offsets(1, vec![[0.0, 0.0, 0.0]], &[1.0], 0, [0.0, 100.0, 0.0]);
@@ -5446,6 +7824,74 @@ mod aero_tests {
         assert!((y - 100.0).abs() < 0.5, "pusher failed to hold the body, y={y}");
     }
 
+    // the wagons of one train on its rails never push each other apart (owner's recording 2026-11-24)
+    #[test]
+    fn no_contact_bodies_overlap_without_pushing_apart() {
+        let spread = |no_contact: bool| {
+            let mut world = KhysWorld::new();
+            world.gravity = Vec3::ZERO;
+            // two blocks half inside each other
+            world.spawn_kontraktion_from_offsets(11, vec![[0.0, 0.0, 0.0]], &[3.0], 0, [0.0, 100.0, 0.0]);
+            world.spawn_kontraktion_from_offsets(12, vec![[0.0, 0.0, 0.0]], &[3.0], 0, [0.5, 100.0, 0.0]);
+            if no_contact { world.process_cmd(PhysicsCmd::SetNoContact { a: 12, b: 11, on: true }); }
+            for _ in 0..60 { world.step(1.0 / 60.0); }
+            let x = |id: i64| world.bodies.get(world.kontras[&id].body).unwrap().translation().x;
+            x(12) - x(11)
+        };
+        let apart = spread(false);
+        let together = spread(true);
+        assert!(apart > 0.9, "overlapping bodies should push apart, gap {apart}");
+        assert!((together - 0.5).abs() < 1e-3, "no-contact bodies moved apart to {together}");
+    }
+
+    // dropped from many heights, so every phase of "how far over the slime did the step find it" is in there
+    #[test]
+    fn slime_throws_a_body_back_from_any_height() {
+        let mut flat = Vec::new();
+        for i in 0..24 {
+            let mut world = slab_world(0);
+            for x in 0..4 { for z in 0..4 {
+                world.process_cmd(PhysicsCmd::SetTerrainMaterial { pos: [x, 0, z], material: Some([0.8, 0.8]) });
+            }}
+            let start = 4.5 + i as f32 * 0.037;
+            world.spawn_kontraktion_from_offsets(31, vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], &[1.0, 1.0], 0, [1.5, start, 1.5]);
+            let (mut low, mut rise) = (f32::MAX, 0f32);
+            for _ in 0..180 {
+                world.step(1.0 / 60.0);
+                let y = world.bodies.get(world.kontras[&31].body).unwrap().translation().y;
+                low = low.min(y);
+                rise = rise.max(y - low);
+            }
+            if rise < 0.6 { flat.push((start, rise)); }
+        }
+        assert!(flat.is_empty(), "no bounce off slime from {flat:?}");
+    }
+
+    // a wagon's nose reaches into the bank of a ramp (under the rail line) and passes, a wall above it stops it
+    #[test]
+    fn a_wagon_on_rails_passes_its_track_bed_and_not_a_wall() {
+        let reached = |wall: bool, bed: bool| {
+            let mut world = slab_world(0);
+            world.gravity = Vec3::ZERO;
+            // the step in front of it: one block high, or five
+            for y in 0..if wall { 5 } else { 1 } { for z in -2..3 {
+                world.process_cmd(PhysicsCmd::SetTerrainBlock { pos: [6, 1 + y, z], solid: true, boxes: Vec::new() });
+            }}
+            world.spawn_kontraktion_from_offsets(21, vec![[0.0, 0.0, 0.0]], &[3.0], 0, [2.5, if wall { 4.0 } else { 1.55 }, 0.5]);
+            if bed { world.process_cmd(PhysicsCmd::SetRailBed { id: 21, deck: 0, up: 1.0,
+                points: vec![[-4.0, 1.0, 0.5], [4.0, 1.0, 0.5], [6.0, 2.0, 0.5], [20.0, 2.0, 0.5]] }); }
+            for _ in 0..90 {
+                let body = world.kontras[&21].body;
+                world.bodies.get_mut(body).unwrap().set_linvel(Vec3::new(4.0, 0.0, 0.0), true);
+                world.step(1.0 / 60.0);
+            }
+            world.bodies.get(world.kontras[&21].body).unwrap().translation().x
+        };
+        assert!(reached(false, false) < 6.2, "the step should stop a plain body, x {}", reached(false, false));
+        assert!(reached(false, true) > 7.5, "the bed under the rails stopped its wagon, x {}", reached(false, true));
+        assert!(reached(true, true) < 6.2, "a wall over the rails let the wagon through, x {}", reached(true, true));
+    }
+
     #[test]
     fn an_angular_impulse_spins_without_moving() {
         let mut world = lone_block(Vec3::ZERO, 1.0);
@@ -5489,6 +7935,83 @@ mod aero_tests {
         assert!(y_of(&world) < 34.0, "a zero buoyancy block still floats at {}", y_of(&world));
     }
 
+    // a 5x5 tub two walls high, too heavy for its own planks: 57 blocks displace 57, weigh 62.7
+    fn tub(world: &mut KhysWorld, y: f32, mouths: bool) { tub_of(world, 5, 5, 2, y, mouths); }
+
+    // a w x l tub with walls h high, planks a bit heavier than water
+    fn tub_of(world: &mut KhysWorld, w: i32, l: i32, h: i32, y: f32, mouths: bool) {
+        let mut offsets = Vec::new();
+        for x in 0..w { for z in 0..l { offsets.push([x as f32, 0.0, z as f32]); } }
+        for hy in 1..=h { for x in 0..w { for z in 0..l {
+            if x == 0 || x == w - 1 || z == 0 || z == l - 1 { offsets.push([x as f32, hy as f32, z as f32]); }
+        } } }
+        let masses = vec![1.1; offsets.len()];
+        world.spawn_kontraktion_from_offsets(1, offsets, &masses, 0, [8.0, y, 8.0]);
+        let (mut cells, mut open) = (Vec::new(), Vec::new());
+        for x in 1..w - 1 { for z in 1..l - 1 {
+            for hy in 1..=h { cells.push([x as f32, hy as f32, z as f32]); }
+            open.push([x as f32, (h + 1) as f32, z as f32]);
+        } }
+        world.process_cmd(PhysicsCmd::SetHullAir { id: 1, volume: 1.0, cells, mouths: if mouths { open } else { Vec::new() } });
+    }
+
+    #[test]
+    fn a_hull_floats_on_the_air_it_holds() {
+        let mut bare = KhysWorld::new();
+        flood(&mut bare, 0, 40);
+        tub(&mut bare, 41.0, true);
+        bare.process_cmd(PhysicsCmd::SetHullAir { id: 1, volume: 1.0, cells: Vec::new(), mouths: Vec::new() });
+        for _ in 0..900 { bare.step(1.0 / 60.0); }
+        assert!(y_of(&bare) < 30.0, "a tub heavier than its planks floats without its air, y {}", y_of(&bare));
+
+        let mut world = KhysWorld::new();
+        flood(&mut world, 0, 40);
+        tub(&mut world, 41.0, true);
+        for _ in 0..900 { world.step(1.0 / 60.0); }
+        assert!(y_of(&world) > 37.0, "a tub does not float on its air, y {}", y_of(&world));
+        assert!(world.kontras[&1].flood < 0.05, "a floating tub took on water: {}", world.kontras[&1].flood);
+        let r = world.bodies.get(world.kontras[&1].body).unwrap().rotation();
+        let up = Quat::from_xyzw(r.x, r.y, r.z, r.w) * Vec3::Y;
+        assert!(up.y > 0.98, "the floating tub does not sit level: up.y {}", up.y);
+    }
+
+    // owner 2026-11-28: a ship set down on water hopped for a very long time. the air it floats on gave
+    // lift and no drag, so only the planks damped it: a spring with almost no damper
+    #[test]
+    fn a_hull_dropped_on_water_settles_instead_of_bobbing() {
+        // a small tub, a ship-sized one (mostly air) and a long one four walls high
+        for (w, l, h) in [(5, 5, 2), (9, 15, 3), (7, 21, 4)] {
+            let mut world = KhysWorld::new();
+            flood(&mut world, 0, 40);
+            tub_of(&mut world, w, l, h, 42.0, false);
+            let mut ys = Vec::new();
+            for _ in 0..900 { world.step(1.0 / 60.0); ys.push(y_of(&world)); }
+            let swing = |from: usize, to: usize| {
+                let part = &ys[from..to];
+                part.iter().cloned().fold(f32::MIN, f32::max) - part.iter().cloned().fold(f32::MAX, f32::min)
+            };
+            let (early, late) = (swing(60, 240), swing(360, 600));
+            eprintln!("bob {w}x{l}x{h}: swing 1-4 s {early:.3}, 6-10 s {late:.3}, final y {:.3}", ys[899]);
+            assert!(late < 0.05, "a {w}x{l}x{h} hull still bobs {late:.3} blocks 6-10 s after the drop (1-4 s: {early:.3})");
+        }
+    }
+
+    #[test]
+    fn an_open_hull_under_water_floods_and_a_sealed_one_rises() {
+        let mut open = KhysWorld::new();
+        flood(&mut open, 0, 40);
+        tub(&mut open, 20.0, true);
+        for _ in 0..900 { open.step(1.0 / 60.0); }
+        assert!(open.kontras[&1].flood > 0.99, "an open hull deep under water stayed dry: {}", open.kontras[&1].flood);
+        assert!(y_of(&open) < 15.0, "a flooded hull did not sink, y {}", y_of(&open));
+
+        let mut sealed = KhysWorld::new();
+        flood(&mut sealed, 0, 40);
+        tub(&mut sealed, 20.0, false);
+        for _ in 0..900 { sealed.step(1.0 / 60.0); }
+        assert!(y_of(&sealed) > 30.0, "sealed air did not lift its hull, y {}", y_of(&sealed));
+    }
+
     #[test]
     fn block_mass_can_change_in_place() {
         let mut world = lone_block(Vec3::ZERO, 1.0);
@@ -5527,6 +8050,76 @@ mod koper_plane_tests {
         world.process_cmd(PhysicsCmd::JointSetMotor { joint_id: joint, target_vel: vel, max_force: 4000.0 });
     }
 
+    // owner 2026-12-11, MechanikaCraft: a plane copy hung at y 190 over terrain the server had not sent. the
+    // engine held it there every step, but its parts' velocity kept growing while they stood still, up to the
+    // 10000 b/s runaway cap, and the terrain look-ahead built from that velocity asked for ten million
+    // sections a step: 2.5 s per step. a held plane must keep the speed it had and stay cheap
+    #[test]
+    fn a_plane_held_without_terrain_keeps_its_speed_and_stays_cheap() {
+        let mut world = KhysWorld::new();
+        world.terrain_y_bounds = Some((-4, 19));
+        let pos = Vec3::new(1784.0, 190.0, 2042.0);
+        let mut frame = Vec::new();
+        for x in -10..10 { for z in -6..7 { for y in 0..2 { frame.push([x as f32, y as f32, z as f32]); } } }
+        let masses = vec![1.0; frame.len()];
+        world.spawn_kontraktion_from_offsets(1, frame, &masses, 0, [pos.x, pos.y, pos.z]);
+        assert!(world.kontras[&1].hull.is_some(), "the frame has to be a giant to be held");
+        prop(&mut world, 2, 1, pos, Vec3::new(0.0, 0.5, 7.0), Vec3::Z, 10, 30.0);
+        // its engine pods pushed: thrusters (the parts that ran away on the server carried three each)
+        world.process_cmd(PhysicsCmd::SetHeldPush { id: 2, force: [0.0, 0.0, 400.0], torque: [0.0; 3] });
+        let (mut fastest, mut slowest_step) = (0.0f32, 0.0f64);
+        for i in 0..600 {
+            // whatever crept the parts up on the server: every step something adds speed to the held engine pod
+            let creep = body(&world, 2).linvel() + Vec3::new(4.5, 3.0, 4.5);
+            world.process_cmd(PhysicsCmd::SetVelocity { id: 2, v: [creep.x, creep.y, creep.z] });
+            if i == 599 { break; }
+            let t = std::time::Instant::now();
+            world.step(1.0 / 60.0);
+            slowest_step = slowest_step.max(t.elapsed().as_secs_f64() * 1000.0);
+            for id in [1i64, 2] { fastest = fastest.max(body(&world, id).linvel().length()); }
+        }
+        let moved = (Vec3::from(body(&world, 1).translation()) - pos).length();
+        let wanted = world.wanted_sections().len();
+        world.step(1.0 / 60.0);
+        fastest = fastest.max(body(&world, 2).linvel().length());
+        eprintln!("held plane: fastest {fastest:.1} b/s, frame moved {moved:.2}, wanted {wanted}, slowest step {slowest_step:.1} ms");
+        assert!(moved < 1.0, "the frame was not held: it moved {moved:.2}");
+        assert!(fastest < 50.0, "a held part reached {fastest:.1} b/s while standing still");
+        assert!(wanted < 5000, "the held plane asks for {wanted} terrain sections");
+        assert!(slowest_step < 20.0, "a step of the held plane took {slowest_step:.1} ms");
+    }
+
+    // MechanikaCraft 2026-12-15: a parked plane out of the loaded chunks waited with its kept speed and was woken
+    // with it every step, so it never slept and kept the solver at 7-10 ms. waiting must cost nothing and the
+    // plane must go on with its speed once the terrain is there
+    #[test]
+    fn a_giant_waiting_for_terrain_is_out_of_the_solver_and_keeps_its_speed() {
+        let mut world = KhysWorld::new();
+        world.terrain_y_bounds = Some((-4, 19));
+        let pos = Vec3::new(40.0, 120.0, 40.0);
+        let mut frame = Vec::new();
+        for x in -10..10 { for z in -6..7 { for y in 0..2 { frame.push([x as f32, y as f32, z as f32]); } } }
+        let masses = vec![1.0; frame.len()];
+        world.spawn_kontraktion_from_offsets(1, frame, &masses, 0, [pos.x, pos.y, pos.z]);
+        prop(&mut world, 2, 1, pos, Vec3::new(0.0, 0.5, 7.0), Vec3::Z, 10, 0.0);
+        for id in [1i64, 2] { world.process_cmd(PhysicsCmd::SetVelocity { id, v: [20.0, 0.0, 0.0] }); }
+        for _ in 0..120 { world.step(1.0 / 60.0); }
+        let moved = (Vec3::from(body(&world, 1).translation()) - pos).length();
+        let [_, awake, _, _] = world.load_counts();
+        assert!(moved < 0.5, "the waiting giant moved {moved:.2}");
+        assert_eq!(awake, 0.0, "a giant waiting for terrain is still in the solver");
+        for sx in -2..=8 { for sz in -2..=8 { for sy in -4..=19 {
+            world.sections.upload([sx, sy, sz], Box::new([0u64; 64]), world.step_count);
+        }}}
+        world.process_cmd(PhysicsCmd::SetGravityScale { id: 1, scale: 0.0 });
+        world.process_cmd(PhysicsCmd::SetGravityScale { id: 2, scale: 0.0 });
+        world.step(1.0 / 60.0);
+        world.step(1.0 / 60.0);
+        let v = body(&world, 1).linvel().x;
+        assert!(body(&world, 1).is_dynamic(), "the giant was not let go once its terrain arrived");
+        assert!((v - 20.0).abs() < 2.0, "the giant went on at {v:.2} b/s instead of 20");
+    }
+
     // fuselage along +z (nose at +z), wing at z=0, tailplane at z=-4
     fn airframe(world: &mut KhysWorld, pos: Vec3) { airframe_with(world, pos, true) }
 
@@ -5553,7 +8146,7 @@ mod koper_plane_tests {
         world.spawn_kontraktion_from_offsets(1, vec![[0.0; 3]], &[100.0], 0, pos.to_array());
         prop(&mut world, 2, 1, pos, Vec3::Z, Vec3::Z, 10, 60.0);
         world.process_cmd(PhysicsCmd::JointSetBladeHandedness { joint_id: 10, hand: -1.0 });
-        for hand in [0.0, 2.0, f32::NAN, f32::INFINITY] {
+        for hand in [0.0, 3.0, 0.5, f32::NAN, f32::INFINITY] { // 2.0 means water blades now (blade_medium)
             world.process_cmd(PhysicsCmd::JointSetBladeHandedness { joint_id: 10, hand });
             assert_eq!(world.joints[&10].hand, -1.0, "invalid pitch erased the selected blade hand");
         }
@@ -5613,6 +8206,79 @@ mod koper_plane_tests {
                 let b = body(&world, 1);
                 eprintln!("KOPERBIG t={} j3={:?} j4={:?} vel={:?} ang={:?}", (i + 1) / 60, snap.joints.get(&3), snap.joints.get(&4), b.linvel(), b.angvel());
             }
+        }
+    }
+
+    // the same propeller on the same hull, in air and under water. buoyancy and water drag are off
+    // the hull here (a sealed zero volume), only the blades meet the water
+    #[test]
+    fn a_propeller_under_water_pushes_harder_than_in_air() {
+        let run = |wet: bool, mode: AeroMode, spin: f32| {
+            let mut world = KhysWorld::new();
+            if wet { super::aero_tests::flood(&mut world, 130, 170); }
+            let pos = Vec3::new(0.0, 150.0, 0.0);
+            world.spawn_kontraktion_from_offsets(1, vec![[0.0; 3]], &[100.0], 0, [pos.x, pos.y, pos.z]);
+            prop(&mut world, 2, 1, pos, Vec3::new(0.0, 0.0, 1.0), Vec3::Z, 10, spin);
+            // under water it is a boat screw: water blades (blade_medium), in air the plane's air blades
+            if wet { world.process_cmd(PhysicsCmd::JointSetBladeHandedness { joint_id: 10, hand: 2.0 }); }
+            for s in &mut world.kontras.get_mut(&2).unwrap().aero { s.cl = 0.0; s.propeller = 22.0; }
+            let k = world.kontras.get_mut(&2).unwrap();
+            k.aero_mode = mode;
+            let pieces = std::mem::take(&mut k.aero).into_iter().map(|surface|
+                aero_geometry::AeroPiece { surface, size: Vec3::ONE }).collect();
+            k.aero = aero_geometry::panels(pieces);
+            for id in [1, 2] {
+                world.process_cmd(PhysicsCmd::SetGravityScale { id, scale: 0.0 });
+                world.process_cmd(PhysicsCmd::SetBuoyancyScale { id, scale: 0.0 });
+            }
+            for _ in 0..60 { world.step(1.0 / 60.0); }
+            body(&world, 1).linvel().z
+        };
+        for mode in [AeroMode::Correct, AeroMode::Extreme] {
+            // the same weak motor aiming for a slow spin: the water loads it harder, so it turns
+            // slower than in air and still pushes at least as much
+            let (air, water) = (run(false, mode, 8.0), run(true, mode, 8.0));
+            assert!(air > 0.0 && water > air * 1.05, "{mode:?}: slow propeller, speed after a second in air {air}, under water {water}");
+            // turning fast it cavitates: the push stops growing and never reaches six times the air's
+            let (air, water) = (run(false, mode, 60.0), run(true, mode, 60.0));
+            assert!(water > 0.5 && water < air * 2.0, "{mode:?}: fast propeller, speed after a second in air {air}, under water {water}");
+        }
+    }
+
+    // owner 2026-11-16: props flew a plane into a lake and back out. air blades (code +-1) stop pulling
+    // under water, water blades (+-2) only pull under water, in every aero mode
+    #[test]
+    fn blades_pull_only_in_their_own_medium() {
+        let run = |wet: bool, mode: AeroMode, code: f32| {
+            let mut world = KhysWorld::new();
+            if wet { super::aero_tests::flood(&mut world, 130, 170); }
+            let pos = Vec3::new(0.0, 150.0, 0.0);
+            world.spawn_kontraktion_from_offsets(1, vec![[0.0; 3]], &[100.0], 0, [pos.x, pos.y, pos.z]);
+            prop(&mut world, 2, 1, pos, Vec3::new(0.0, 0.0, 1.0), Vec3::Z, 10, 20.0);
+            world.process_cmd(PhysicsCmd::JointSetBladeHandedness { joint_id: 10, hand: code });
+            for s in &mut world.kontras.get_mut(&2).unwrap().aero { s.cl = 0.0; s.propeller = 22.0; }
+            let k = world.kontras.get_mut(&2).unwrap();
+            k.aero_mode = mode;
+            let pieces = std::mem::take(&mut k.aero).into_iter().map(|surface|
+                aero_geometry::AeroPiece { surface, size: Vec3::ONE }).collect();
+            k.aero = aero_geometry::panels(pieces);
+            for id in [1, 2] {
+                world.process_cmd(PhysicsCmd::SetGravityScale { id, scale: 0.0 });
+                world.process_cmd(PhysicsCmd::SetBuoyancyScale { id, scale: 0.0 });
+            }
+            for _ in 0..60 { world.step(1.0 / 60.0); }
+            body(&world, 1).linvel().z
+        };
+        for mode in [AeroMode::Low, AeroMode::Correct, AeroMode::Extreme] {
+            let air_in_air = run(false, mode, 1.0);
+            let water_in_air = run(false, mode, 2.0);
+            assert!(air_in_air > 0.1, "{mode:?}: air blades in air do not pull: {air_in_air}");
+            assert!(water_in_air.abs() < air_in_air * 0.05, "{mode:?}: water blades pull in air: {water_in_air} vs {air_in_air}");
+            if mode == AeroMode::Low { continue; } // low mode keeps no water model beyond the medium switch
+            let water_in_water = run(true, mode, 2.0);
+            let air_in_water = run(true, mode, 1.0);
+            assert!(water_in_water > 0.1, "{mode:?}: water blades under water do not push: {water_in_water}");
+            assert!(air_in_water.abs() < water_in_water * 0.05, "{mode:?}: air blades push under water: {air_in_water} vs {water_in_water}");
         }
     }
 
@@ -5711,6 +8377,61 @@ mod koper_plane_tests {
                 "{mode:?} an unpowered prop gained speed: {trace:?}");
             assert!(trace[4].abs() < powered * 0.05,
                 "{mode:?} unpowered prop still turns after 10 s: powered={powered} trace={trace:?}");
+        }
+    }
+
+    // owner 2026-12-07 (spinplane): two free props side by side, one with mirrored blades, on a frame
+    // that turns about its up axis. nothing drives them, so the turning has to die out. OPEN: it keeps
+    // going and the total kinetic energy doubles (10.7k -> ~20k). found so far: without the linearly
+    // implicit axial rotor step everything dies out in seconds; with it the frame and props flip between
+    // two states every tick (frame spin y 7 <-> 2, axial blade load -5000 <-> +1700) and the tumble is fed.
+    // a passivity check after that step alone brings it to ~2.7k but breaks the inflow chatter test;
+    // capping the slope, capping the sideways drag by the frame's effective mass and reading the spin
+    // relative to the frame did not help. ignored until fixed, run it with --ignored
+    #[test]
+    #[ignore]
+    fn free_props_on_a_turning_frame_do_not_keep_it_turning() {
+        let mut results = Vec::new();
+        for mode in [AeroMode::Correct, AeroMode::Extreme, AeroMode::Low] {
+            let mut world = KhysWorld::new();
+            let pos = Vec3::new(0.0, 200.0, 0.0);
+            let mut frame = Vec::new();
+            for x in -3..=3 { frame.push([x as f32, 0.0, 0.0]); }
+            world.spawn_kontraktion_from_offsets(1, frame, &[1.0; 7], 0, [pos.x, pos.y, pos.z]);
+            world.process_cmd(PhysicsCmd::SetGravityScale { id: 1, scale: 0.0 });
+            for (id, x, joint, hand) in [(2i64, -3.5f32, 10i64, -1.0f32), (3, 3.5, 11, 1.0)] {
+                prop(&mut world, id, 1, pos, Vec3::new(x, 0.0, 0.5), Vec3::Z, joint, 0.0);
+                world.process_cmd(PhysicsCmd::SetGravityScale { id, scale: 0.0 });
+                for off in world.kontras[&id].block_offsets.clone() { world.set_block_mass(id, off, 0.18); }
+                let h = world.kontras[&id].body;
+                world.bodies.get_mut(h).unwrap().recompute_mass_properties_from_colliders(&world.colliders);
+                let k = world.kontras.get_mut(&id).unwrap();
+                k.aero_mode = mode;
+                for surface in &mut k.aero { surface.cl = 0.0; surface.propeller = 22.0; }
+                let pieces = std::mem::take(&mut k.aero).into_iter().map(|surface|
+                    aero_geometry::AeroPiece { surface, size: Vec3::ONE }).collect();
+                k.aero = aero_geometry::panels(pieces);
+                world.process_cmd(PhysicsCmd::JointSetMotor { joint_id: joint, target_vel: 0.0, max_force: 0.0 });
+                world.process_cmd(PhysicsCmd::JointSetBladeHandedness { joint_id: joint, hand });
+            }
+            // the frame turning the way it was left when W came off, its props still running
+            world.process_cmd(PhysicsCmd::SetAngularVelocity { id: 1, v: [0.0, 12.0, 0.0] });
+            world.process_cmd(PhysicsCmd::SetAngularVelocity { id: 2, v: [0.0, 12.0, -60.0] });
+            world.process_cmd(PhysicsCmd::SetAngularVelocity { id: 3, v: [0.0, 12.0, -60.0] });
+            let mut trace = Vec::new();
+            for i in 0..900 {
+                world.step(1.0 / 60.0);
+                if i % 60 == 59 {
+                    let e: f32 = [1, 2, 3].iter().map(|id| body(&world, *id).kinetic_energy()).sum();
+                    trace.push((body(&world, 1).angvel().y, body(&world, 2).angvel().z, e));
+                }
+            }
+            eprintln!("{mode:?} yaw/spin trace: {trace:?}");
+            results.push((mode, trace));
+        }
+        for (mode, trace) in results {
+            let last = trace.last().unwrap();
+            assert!(last.0.abs() < 2.0, "{mode:?} the frame still turns at {} rad/s after 15 s: {trace:?}", last.0);
         }
     }
 
@@ -6337,6 +9058,33 @@ mod flight_tests {
         let x=w.bodies[h].translation().x;let other=w.bodies[w.kontras[&2].body].translation().x;
         assert!(x<other,"opposing fast bodies crossed: {x} >= {other}");
     }
+    // the same for two builds big enough to be hulls of many chunk colliders: the sweep asks the
+    // tree once per body and walks only the other fast build, and that shortcut must still catch them.
+    // speeds a step apart so only the sweep can stop them, never the contact solver
+    #[test] fn fast_flight_ccd_stops_opposing_hulls() {
+        let mut w = KhysWorld::new();
+        w.set_gravity(0.0, 0.0, 0.0);
+        w.process_cmd(PhysicsCmd::SetAtmosphere { drag: 0.0 });
+        let mut shell = Vec::new();
+        for x in 0..100 { for y in 0..12 { for z in 0..12 {
+            if x == 0 || x == 99 || y == 0 || y == 11 || z == 0 || z == 11 {
+                shell.push([x as f32, y as f32, z as f32]);
+            }
+        }}}
+        let masses = vec![1.0; shell.len()];
+        w.spawn_kontraktion_from_offsets(1, shell.clone(), &masses, 0, [0.0, 1000.0, 0.0]);
+        w.spawn_kontraktion_from_offsets(2, shell, &masses, 0, [160.0, 1000.0, 0.0]);
+        let (a, b) = (w.kontras[&1].body, w.kontras[&2].body);
+        w.set_velocity(1, [600.0, 0.0, 0.0]);
+        w.set_velocity(2, [-600.0, 0.0, 0.0]);
+        for _ in 0..6 { w.step(1.0 / 60.0); }
+        // chunk colliders are flushed by the first step
+        assert!(w.kontras[&1].hull.is_some() && w.bodies[a].colliders().len() > 4,
+            "the build must be a hull of several colliders for this test to mean anything, got {}",
+            w.bodies[a].colliders().len());
+        let (xa, xb) = (w.bodies[a].translation().x, w.bodies[b].translation().x);
+        assert!(xa + 99.0 < xb + 1.0, "opposing fast hulls crossed: bow of the first at {}, stern of the second at {xb}", xa + 99.0);
+    }
     #[test] fn configured_probe_speeds_advance_in_known_void() {
         for speed in [100.0,320.0,1000.0,10000.0] {
             let mut w=rocket(); w.process_cmd(PhysicsCmd::SetAtmosphere{drag:0.0});
@@ -6422,5 +9170,317 @@ mod broad_phase_tests {
 #[path = "control_surface_tests.rs"]
 mod control_surface_tests;
 
+#[cfg(test)]
+#[path = "steering_tests.rs"]
+mod steering_tests;
+
+#[cfg(test)]
+#[path = "khysics_bench.rs"]
+mod khysics_bench;
+
+#[cfg(test)]
+#[path = "hull_tests.rs"]
+mod hull_tests;
+#[cfg(test)]
+#[path = "jenga_stall_tests.rs"]
+mod jenga_stall_tests;
+#[cfg(test)]
+#[path = "sleep_gate_tests.rs"]
+mod sleep_gate_tests;
+
 #[path = "aero_geometry.rs"]
 pub mod aero_geometry;
+
+#[cfg(test)]
+mod ragdoll_tests {
+    use super::*;
+
+    fn floor_world() -> KhysWorld {
+        let mut world = KhysWorld::new();
+        for sx in -1..=1 { for sz in -1..=1 {
+            let mut floor = Box::new([0u64; 64]);
+            for z in 0..16usize { for x in 0..16usize {
+                let idx = (15 * 16 + z) * 16 + x;
+                floor[idx >> 6] |= 1u64 << (idx & 63);
+            }}
+            world.sections.upload([sx, -1, sz], floor, 0);
+            for sy in 0..=2 { world.sections.upload([sx, sy, sz], Box::new([0u64; 64]), 0); }
+        }}
+        world
+    }
+
+    fn biped() -> (Vec<RagdollBone>, Vec<RagdollJoint>) {
+        let q = [0.0, 0.0, 0.0, 1.0];
+        let bones = vec![
+            RagdollBone { half: [0.25, 0.375, 0.125], pos: [8.0, 21.125, 8.0], rot: q, mass: 30.0 },
+            RagdollBone { half: [0.125, 0.375, 0.125], pos: [8.12, 20.375, 8.0], rot: q, mass: 10.0 },
+            RagdollBone { half: [0.25, 0.25, 0.25], pos: [8.0, 21.75, 8.0], rot: q, mass: 6.0 },
+        ];
+        let joints = vec![
+            RagdollJoint { parent: 0, child: 1, anchor_parent: [0.12, -0.375, 0.0], anchor_child: [0.0, 0.375, 0.0], swing: 1.3 },
+            RagdollJoint { parent: 0, child: 2, anchor_parent: [0.0, 0.375, 0.0], anchor_child: [0.0, -0.25, 0.0], swing: 1.3 },
+        ];
+        (bones, joints)
+    }
+
+    fn bone(world: &KhysWorld, id: i64, i: usize) -> [f32; 7] {
+        let s = &world.build_snapshot().ragdolls[&id];
+        let o = i * RAGDOLL_BONE_LEN;
+        [s[o], s[o + 1], s[o + 2], s[o + 3], s[o + 4], s[o + 5], s[o + 6]]
+    }
+
+    #[test]
+    fn a_fast_falling_ragdoll_lands_on_terrain_and_stays_in_one_piece() {
+        let mut world = floor_world();
+        let (bones, joints) = biped();
+        world.process_cmd(PhysicsCmd::SpawnRagdoll { id: 1, bones, joints,
+            vel: [6.0, -40.0, 0.0], spin: [0.0, 0.0, 9.0], center: [8.0, 21.0, 8.0] });
+        for _ in 0..600 { world.step(1.0 / 60.0); }
+        let (bones, _) = biped();
+        let mut deepest = f32::MAX;
+        for i in 0..3 {
+            let b = bone(&world, 1, i);
+            assert!(b.iter().all(|v| v.is_finite()), "bone {i} went non-finite");
+            assert!(b[1] > -0.05 && b[1] < 1.0, "bone {i} is not lying on the floor: y={}", b[1]);
+            let q = Quat::from_xyzw(b[3], b[4], b[5], b[6]);
+            let h = bones[i].half;
+            for c in 0..8 {
+                let local = Vec3::new(if c & 1 == 0 { -h[0] } else { h[0] }, if c & 2 == 0 { -h[1] } else { h[1] }, if c & 4 == 0 { -h[2] } else { h[2] });
+                deepest = deepest.min(b[1] + (q * local).y);
+            }
+        }
+        eprintln!("RAGDOLL deepest corner {deepest}");
+        assert!(deepest > -0.03, "a bone sank into the floor: deepest corner y={deepest}");
+        // the joint still holds: hip anchor on the trunk meets the leg's top anchor
+        let (t, l) = (bone(&world, 1, 0), bone(&world, 1, 1));
+        let tq = Quat::from_xyzw(t[3], t[4], t[5], t[6]);
+        let lq = Quat::from_xyzw(l[3], l[4], l[5], l[6]);
+        let hip = Vec3::new(t[0], t[1], t[2]) + tq * Vec3::new(0.12, -0.375, 0.0);
+        let top = Vec3::new(l[0], l[1], l[2]) + lq * Vec3::new(0.0, 0.375, 0.0);
+        assert!(hip.distance(top) < 0.08, "leg came off the trunk: gap={}", hip.distance(top));
+    }
+
+    #[test]
+    fn a_ragdoll_waits_for_terrain_it_has_not_got() {
+        let mut world = KhysWorld::new();
+        let (bones, joints) = biped();
+        world.process_cmd(PhysicsCmd::SpawnRagdoll { id: 3, bones, joints, vel: [0.0, -20.0, 0.0], spin: [0.0; 3], center: [8.0, 21.0, 8.0] });
+        for _ in 0..120 { world.step(1.0 / 60.0); }
+        let held = bone(&world, 3, 0);
+        assert!((held[1] - 21.125).abs() < 1.0e-3, "ragdoll moved without terrain: y={}", held[1]);
+        assert!(!world.sections.missing.is_empty(), "nobody asked for the missing terrain");
+        let missing: Vec<[i32; 3]> = world.sections.missing.clone();
+        for key in missing {
+            let mut bits = Box::new([0u64; 64]);
+            if key[1] == -1 { for z in 0..16usize { for x in 0..16usize {
+                let idx = (15 * 16 + z) * 16 + x;
+                bits[idx >> 6] |= 1u64 << (idx & 63);
+            }}}
+            world.sections.upload(key, bits, world.step_count());
+        }
+        for _ in 0..30 { world.step(1.0 / 60.0); }
+        assert!(bone(&world, 3, 0)[1] < 21.0, "ragdoll did not fall once its terrain arrived");
+    }
+
+    // lying on rough ground a limb must not flick back toward the standing pose: the joint limits
+    // used to fight gravity there and snap whole limbs between two poses
+    #[test]
+    fn a_resting_ragdoll_on_rough_ground_does_not_flick_its_limbs() {
+        let mut world = KhysWorld::new();
+        for sx in -1..=1 { for sz in -1..=1 {
+            let mut bits = Box::new([0u64; 64]);
+            for z in 0..16usize { for x in 0..16usize {
+                let h = 13 + ((x / 2 + z / 3) % 3);
+                for y in 0..=h { let idx = (y * 16 + z) * 16 + x; bits[idx >> 6] |= 1u64 << (idx & 63); }
+            }}
+            world.sections.upload([sx, -1, sz], bits, 0);
+            for sy in 0..=2 { world.sections.upload([sx, sy, sz], Box::new([0u64; 64]), 0); }
+        }}
+        let q = [0.0, 0.0, 0.0, 1.0];
+        let bones = vec![
+            RagdollBone { half: [0.25, 0.375, 0.125], pos: [8.0, 4.125, 8.0], rot: q, mass: 30.0 },
+            RagdollBone { half: [0.25, 0.25, 0.25], pos: [8.0, 4.75, 8.0], rot: q, mass: 6.0 },
+            RagdollBone { half: [0.125, 0.375, 0.125], pos: [8.375, 4.125, 8.0], rot: q, mass: 5.0 },
+            RagdollBone { half: [0.125, 0.375, 0.125], pos: [7.625, 4.125, 8.0], rot: q, mass: 5.0 },
+            RagdollBone { half: [0.125, 0.375, 0.125], pos: [8.12, 3.375, 8.0], rot: q, mass: 10.0 },
+            RagdollBone { half: [0.125, 0.375, 0.125], pos: [7.88, 3.375, 8.0], rot: q, mass: 10.0 },
+        ];
+        let j = |child: usize, ap: [f32; 3], ac: [f32; 3]| RagdollJoint { parent: 0, child, anchor_parent: ap, anchor_child: ac, swing: 1.3 };
+        let joints = vec![
+            j(1, [0.0, 0.375, 0.0], [0.0, -0.25, 0.0]),
+            j(2, [0.3125, 0.25, 0.0], [-0.0625, 0.375, 0.0]),
+            j(3, [-0.3125, 0.25, 0.0], [0.0625, 0.375, 0.0]),
+            j(4, [0.12, -0.375, 0.0], [0.0, 0.375, 0.0]),
+            j(5, [-0.12, -0.375, 0.0], [0.0, 0.375, 0.0]),
+        ];
+        world.process_cmd(PhysicsCmd::SpawnRagdoll { id: 4, bones, joints, vel: [3.0, 3.0, 1.0], spin: [2.0, 0.0, 7.0], center: [8.0, 4.0, 8.0] });
+        let rel = |w: &KhysWorld, i: usize| {
+            let (t, l) = (bone(w, 4, 0), bone(w, 4, i));
+            Quat::from_xyzw(t[3], t[4], t[5], t[6]).inverse() * Quat::from_xyzw(l[3], l[4], l[5], l[6])
+        };
+        // wait for it to actually lie still. a tumbling launch is chaotic: a fixed 240 steps sometimes
+        // caught it mid-roll and blamed the rolling on the limbs
+        let still = |w: &KhysWorld| w.ragdolls[&4].bones.iter().all(|h| {
+            let (v, a) = (w.bodies[*h].linvel(), w.bodies[*h].angvel());
+            Vec3::new(v.x, v.y, v.z).length() < 0.1 && Vec3::new(a.x, a.y, a.z).length() < 0.3
+        });
+        let mut settled = 0;
+        for _ in 0..900 {
+            world.step(1.0 / 60.0);
+            settled = if still(&world) { settled + 1 } else { 0 };
+            if settled >= 30 { break; }
+        }
+        assert!(settled >= 30, "the ragdoll never came to rest in 15 s");
+        let mut last: Vec<Quat> = (1..6).map(|i| rel(&world, i)).collect();
+        let mut worst = 0.0f32;
+        for _ in 0..600 {
+            world.step(1.0 / 60.0);
+            for i in 1..6 {
+                let now = rel(&world, i);
+                worst = worst.max((last[i - 1].inverse() * now).to_axis_angle().1.min(std::f32::consts::TAU - (last[i - 1].inverse() * now).to_axis_angle().1));
+                last[i - 1] = now;
+            }
+        }
+        eprintln!("RAGDOLL worst limb change per step at rest {worst}");
+        assert!(worst < 0.05, "a resting limb flicked by {worst} rad in one step");
+    }
+
+    #[test]
+    fn a_destroyed_ragdoll_leaves_no_bodies() {
+        let mut world = floor_world();
+        let before = world.bodies.len();
+        let (bones, joints) = biped();
+        world.process_cmd(PhysicsCmd::SpawnRagdoll { id: 2, bones, joints, vel: [0.0; 3], spin: [0.0; 3], center: [8.0, 21.0, 8.0] });
+        world.step(1.0 / 60.0);
+        assert_eq!(world.bodies.len(), before + 3);
+        world.process_cmd(PhysicsCmd::DestroyRagdoll { id: 2 });
+        assert_eq!(world.bodies.len(), before);
+        assert!(world.impulse_joints.iter().next().is_none());
+        assert!(!world.build_snapshot().ragdolls.contains_key(&2));
+    }
+
+    // the same pile without the ground, so nothing ever sleeps: every body awake, every step the full price
+    #[test]
+    #[ignore = "measurement, run by hand"]
+    fn awake_pile_step_cost() {
+        let mut world = KhysWorld::new();
+        let (sy, ly) = (sections::sec_coord(99), sections::sec_local(99));
+        for sx in -6..=6 { for sz in -2..=2 {
+            let mut bits = Box::new([0u64; 64]);
+            for lz in 0..16 { for lx in 0..16 {
+                let idx = ((ly * 16 + lz) * 16 + lx) as usize;
+                bits[idx >> 6] |= 1u64 << (idx & 63);
+            }}
+            world.sections.upload([sx, sy, sz], bits, 0);
+        }}
+        let mut id = 0;
+        for y in 0..8 { for gz in 0..16 { for gx in 0..32 {
+            id += 1;
+            world.spawn_kontraktion_from_offsets(id, vec![[0.0; 3]], &[1.5], 0,
+                [-40.0 + gx as f32 * 2.0, 102.0 + y as f32 * 1.5, -16.0 + gz as f32 * 2.0]);
+        }}}
+        let mut ms: Vec<f64> = Vec::new();
+        for tick in 0..300 {
+            // a nudge keeps the pile awake
+            if tick % 20 == 0 { for i in 1..=id { world.process_cmd(PhysicsCmd::SetVelocity { id: i, v: [0.0, 1.0, 0.3] }); } }
+            let t = std::time::Instant::now();
+            world.step(1.0 / 60.0);
+            ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        ms.sort_by(f64::total_cmp);
+        println!("BENCH bodies {id} p50 {:.3} ms p90 {:.3} ms mean {:.3} ms", ms[150], ms[270], ms.iter().sum::<f64>() / 300.0);
+    }
+
+    // Measurement, not a pass/fail check: piles of 3x3x3 stone cubes dropped on flat ground, the
+    // shape of the khysload bench (kopernik/tasks/bench). Prints how many bodies are asleep and the
+    // step cost each simulated second. Settled piles should end asleep and nearly free.
+    // cargo test --release -p koperlib-khysics settle_pile_sleep_profile -- --ignored --nocapture
+    #[test]
+    #[ignore = "measurement, run by hand"]
+    fn settle_pile_sleep_profile() {
+        let mut world = KhysWorld::new();
+        // flat stone floor at y=99 under the whole grid
+        let (sy, ly) = (sections::sec_coord(99), sections::sec_local(99));
+        for sx in -6..=6 { for sz in -2..=2 {
+            let mut bits = Box::new([0u64; 64]);
+            for lz in 0..16 { for lx in 0..16 {
+                let idx = ((ly * 16 + lz) * 16 + lx) as usize;
+                bits[idx >> 6] |= 1u64 << (idx & 63);
+            }}
+            world.sections.upload([sx, sy, sz], bits, 0);
+        }}
+        let mut cube = Vec::new();
+        for y in 0..3 { for z in 0..3 { for x in 0..3 {
+            cube.push([x as f32 - 1.0, y as f32 - 1.0, z as f32 - 1.0]);
+        }}}
+        let masses = vec![1.5; cube.len()];
+        let mut id = 0;
+        // 32 x 8 spots 5 blocks apart, two cubes dropped on every spot: 512 bodies
+        for layer in 0..2 { for gz in 0..8 { for gx in 0..32 {
+            id += 1;
+            let pos = [-80.0 + gx as f32 * 5.0 + 0.5, 104.0 + layer as f32 * 6.0, -28.0 + gz as f32 * 5.0 + 0.5];
+            world.spawn_kontraktion_from_offsets(id, cube.clone(), &masses, 0, pos);
+        }}}
+        for second in 1..=20 {
+            let t = std::time::Instant::now();
+            for _ in 0..60 { world.step(1.0 / 60.0); }
+            let ms = t.elapsed().as_secs_f64() * 1000.0 / 60.0;
+            let asleep = world.kontras.values()
+                .filter(|k| world.bodies.get(k.body).is_some_and(|b| b.is_sleeping())).count();
+            println!("t={second:>2}s  asleep {asleep:>3}/{id}  step {ms:.2} ms");
+        }
+    }
+
+    #[test]
+    fn falling_body_emits_impact_and_resting_body_stays_quiet() {
+        let mut world = KhysWorld::new();
+        let (sy, ly) = (sections::sec_coord(0), sections::sec_local(0));
+        let mut bits = Box::new([0u64; 64]);
+        for lz in 0..16 { for lx in 0..16 {
+            let idx = ((ly * 16 + lz) * 16 + lx) as usize;
+            bits[idx >> 6] |= 1u64 << (idx & 63);
+        }}
+        world.sections.upload([0, sy, 0], bits, 0);
+
+        world.spawn_kontraktion_from_offsets(7, vec![[0.0, 0.0, 0.0]], &[2.0], 0, [4.5, 6.0, 4.5]);
+        let mut hit_impacts = Vec::new();
+        for _ in 0..120 {
+            world.step(1.0 / 60.0);
+            hit_impacts.extend(world.take_pending_impacts());
+        }
+        assert!(!hit_impacts.is_empty(), "falling body must emit an impact event on landing");
+        assert!(hit_impacts.iter().any(|e| e.body_a == 7 && e.body_b == 0 && e.speed > 2.0 && e.impulse > 0.0),
+            "expected terrain impact for body 7, got {:?}", hit_impacts);
+
+        // once settled, further steps must not spam impacts
+        for _ in 0..120 {
+            world.step(1.0 / 60.0);
+            let _ = world.take_pending_impacts();
+        }
+        let mut quiet = Vec::new();
+        for _ in 0..60 {
+            world.step(1.0 / 60.0);
+            quiet.extend(world.take_pending_impacts());
+        }
+        assert!(quiet.is_empty(), "resting body must not emit impacts, got {:?}", quiet);
+    }
+
+    #[test]
+    fn colliding_bodies_emit_pair_impact() {
+        let mut world = KhysWorld::new();
+        world.gravity = Vec3::ZERO;
+        world.spawn_kontraktion_from_offsets(10, vec![[0.0, 0.0, 0.0]], &[2.0], 0, [0.0, 10.0, 0.0]);
+        world.spawn_kontraktion_from_offsets(11, vec![[0.0, 0.0, 0.0]], &[2.0], 0, [2.5, 10.0, 0.0]);
+        world.process_cmd(PhysicsCmd::SetVelocity { id: 10, v: [8.0, 0.0, 0.0] });
+        world.process_cmd(PhysicsCmd::SetVelocity { id: 11, v: [-8.0, 0.0, 0.0] });
+
+        let mut impacts = Vec::new();
+        for _ in 0..30 {
+            world.step(1.0 / 60.0);
+            impacts.extend(world.take_pending_impacts());
+        }
+        assert!(impacts.iter().any(|e|
+            ((e.body_a == 10 && e.body_b == 11) || (e.body_a == 11 && e.body_b == 10)) && e.speed > 5.0),
+            "expected body-body impact between 10 and 11, got {:?}", impacts);
+    }
+}

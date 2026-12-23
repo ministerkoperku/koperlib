@@ -5,6 +5,7 @@ import net.minecraft.client.renderer.OrderedSubmitNodeCollector;
 import net.minecraft.client.renderer.rendertype.RenderType;
 import net.minecraft.client.renderer.rendertype.RenderTypes;
 import net.minecraft.client.renderer.texture.OverlayTexture;
+import net.minecraft.resources.Identifier;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.level.block.state.BlockState;
@@ -249,9 +250,10 @@ public final class KodelKloc {
     }
 
     private static RenderType renderType(KodelKlocBook.Wiazanie bind) {
+        Identifier texture = KodelTextures.of(bind.model(), bind.texture());
         return "translucent".equals(bind.renderType())
-            ? RenderTypes.entityTranslucent(bind.texture())
-            : RenderTypes.entityCutout(bind.texture());
+            ? RenderTypes.entityTranslucent(texture)
+            : RenderTypes.entityCutout(texture);
     }
 
     /// hitbox bones of a block-mounted model, moved into world space around

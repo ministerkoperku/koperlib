@@ -7,6 +7,34 @@ public final class KfxApi {
         return com.koper.koper_lib.kfx.graph.KfxGraphBuilder.graph(id);
     }
 
+    // Plays one registered fx or effect file by its id, no graph needed.
+    // end: where it points or reaches; the start itself for an effect without a direction
+    // size: everything in the effect grows with it
+    // ticks: when it is taken away, at most an hour
+    public static com.koper.koper_lib.kfx.runtime.KfxHandle playFx(net.minecraft.server.level.ServerLevel level, String fx,
+            net.minecraft.world.phys.Vec3 start, net.minecraft.world.phys.Vec3 end, float size, int ticks) {
+        var up = new net.minecraft.world.phys.Vec3(0, 1, 0);
+        var policy = com.koper.koper_lib.kfx.graph.KfxMissingPolicy.FADE;
+        return playFx(level, fx, new com.koper.koper_lib.kfx.graph.KfxAnchor.World(start, up, policy),
+            new com.koper.koper_lib.kfx.graph.KfxAnchor.World(end, up, policy), size, ticks);
+    }
+
+    // The same on anchors that may move, a mob or a machine's bone.
+    public static com.koper.koper_lib.kfx.runtime.KfxHandle playFx(net.minecraft.server.level.ServerLevel level, String fx,
+            com.koper.koper_lib.kfx.graph.KfxAnchor start, com.koper.koper_lib.kfx.graph.KfxAnchor end, float size, int ticks) {
+        int life = Math.clamp(ticks, 1, 72000);
+        // a graph's lifetime is fixed, so one is made per length in use
+        String id = "koper_lib:fx/" + life;
+        if (linkedGraph(id) == null) declareGraph(graph(id)
+            .input("fx", com.koper.koper_lib.kfx.graph.KfxValueType.TEXT, com.koper.koper_lib.kfx.graph.KfxResolvedValue.text("koper_lib:deep/fire"))
+            .input("size", com.koper.koper_lib.kfx.graph.KfxValueType.NUMBER, com.koper.koper_lib.kfx.graph.KfxResolvedValue.number(1))
+            .node("fx", "koper_lib:render/fx").input("fx", "fx").input("size", "size").integer("count", 120).end()
+            .output("fx").budget(120, life).build());
+        return play(level, new com.koper.koper_lib.kfx.runtime.KfxPlayRequest(id, java.util.Map.of(
+                "fx", com.koper.koper_lib.kfx.graph.KfxResolvedValue.text(fx), "size", com.koper.koper_lib.kfx.graph.KfxResolvedValue.number(size)),
+            start, end, level.getRandom().nextLong()));
+    }
+
     public static void declareGraph(com.koper.koper_lib.kfx.graph.KfxGraph graph) {
         com.koper.koper_lib.kfx.graph.KfxGraphs.declare(
             com.koper.koper_lib.kfx.graph.KfxOrigin.JAVA, graph

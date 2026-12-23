@@ -137,7 +137,13 @@ public final class KenderSyncClient {
         Pose latest=stage.latest != null ? stage.latest : new Pose(stage.start.serverTick(),stage.start.pos(),stage.start.rot(),false);
         Pose previous=stage.previous != null ? stage.previous : latest;
         cancel(stage.start.body());
-        KenderClientState.spawnSnapshot(latest.tick,stage.start.body(),latest.pos,latest.rot,states,offsets,locals,tags);
+        // a live BE that took an update during the stream holds newer data than the snapshot's tag
+        var newerLiveData=new java.util.HashSet<net.minecraft.core.BlockPos>();
+        var living=KenderClientState.getById(stage.start.body());
+        for (BufferedUpdate update : stage.updates)
+            if (living != null && update.liveTarget != null && update.payload instanceof KenderBlockEntityUpdatePayload p
+                    && living.blockEntities.get(p.localPos()) == update.liveTarget) newerLiveData.add(p.localPos());
+        KenderClientState.spawnSnapshot(latest.tick,stage.start.body(),latest.pos,latest.rot,states,offsets,locals,tags,newerLiveData);
         if (newBody) KenderClientState.seedSnapshotMotion(stage.start.body(),previous.tick,previous.pos,previous.rot,
             latest.tick,latest.pos,latest.rot,latest.aligned);
         if (KenderClientState.getById(stage.start.body()) == null) {
@@ -145,11 +151,14 @@ public final class KenderSyncClient {
             return;
         }
         for (BufferedUpdate update : stage.updates) {
+            if (update.payload instanceof KenderBlockEntityUpdatePayload p
+                    && KenderClientState.retainStreamBlockEntity(p.kontraId(), p.localPos(), update.liveTarget))
+                continue;
             replay(update.payload);
             if (update.payload instanceof KenderBlockDeltaPayload p && !p.removed())
-                KenderClientState.reuseStreamBlockEntity(p.kontraId(),p.local(),update.liveTarget,p.blockEntityTag());
-            else if (update.payload instanceof KenderBlockEntityUpdatePayload p)
-                KenderClientState.reuseStreamBlockEntity(p.kontraId(),p.localPos(),update.liveTarget,p.tag());
+                // the placement's tag is older than an update the same live BE took later in the stream
+                KenderClientState.reuseStreamBlockEntity(p.kontraId(),p.local(),update.liveTarget,
+                    newerLiveData.contains(p.local()) ? null : p.blockEntityTag());
         }
     }
 

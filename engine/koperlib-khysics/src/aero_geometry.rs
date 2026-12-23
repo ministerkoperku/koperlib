@@ -11,11 +11,12 @@ pub fn panels(pieces: Vec<AeroPiece>) -> Vec<AeroSurface> {
     let origin = pieces.iter().filter(|p| p.size.is_finite() && p.surface.off.is_finite())
         .map(|p| p.surface.off - p.size * 0.5).fold(Vec3::splat(f32::INFINITY), Vec3::min);
     let mut cells: HashMap<[i32; 3], AeroSurface> = HashMap::new();
+    let mut loose: Vec<AeroSurface> = Vec::new();
     for piece in pieces {
         let mut s = piece.surface;
         s.chunky = piece.size.min_element() >= 0.99 && piece.size.max_element() <= 1.01;
         if !piece.size.is_finite() || !s.off.is_finite() || piece.size.min_element() <= 0.0 { continue; }
-        if s.buoy > 0.0 || (s.cl <= 0.0 && s.propeller <= 0.0) { out.push(s); continue; }
+        if s.buoy > 0.0 || (s.cl <= 0.0 && s.propeller <= 0.0) { loose.push(s); continue; }
         let lo = ((s.off - piece.size * 0.5 - origin) * 4.0).round().as_ivec3();
         let dimensions = (piece.size * 4.0).round().as_ivec3().max(glam::IVec3::ONE);
         for x in 0..dimensions.x { for y in 0..dimensions.y { for z in 0..dimensions.z {
@@ -61,14 +62,19 @@ pub fn panels(pieces: Vec<AeroPiece>) -> Vec<AeroSurface> {
         // Ambiguous normals follow the bearing; thickness is measured from geometry, not source pieces.
         let ambiguous = ext[axis] == ext[u] || ext[axis] == ext[v]
             || ext[axis] as f32 > ext.iter().copied().max().unwrap() as f32 * 0.5;
-        let bucket_u = (ext[u] / 2).clamp(1, 2);
-        let bucket_v = (ext[v] / 2).clamp(1, 2);
+        // four samples per block is what a small prop needs. a wing the size of a street gets at most
+        // MAX_SAMPLES_PER_SIDE along each edge: same area and same lift per area, and the difference in
+        // airspeed between two neighbouring samples on it is nothing
+        let bucket_u = (ext[u] / 2).clamp(1, 2).max(ext[u] / MAX_SAMPLES_PER_SIDE);
+        let bucket_v = (ext[v] / 2).clamp(1, 2).max(ext[v] / MAX_SAMPLES_PER_SIDE);
         let mut buckets: BTreeMap<[i32;3], (AeroSurface, f32)> = BTreeMap::new();
         for (column, occupied) in columns {
             let thickness = occupied.len() as f32 / 4.0;
             let chunky = ambiguous || thickness >= 1.0;
-            let thickness_efficiency = if thickness < 0.375 { 0.32 }
-                else { (0.5 / thickness).clamp(0.15, 1.0) };
+            // owner 2026-12-11: 8 px is best (1.0), a full block next (0.65), 4 px weakest but useful
+            // (1.9 times weaker than 8 px). thicker than 8 px loses on a curve through those two points
+            let thickness_efficiency = if thickness < 0.375 { 1.0 / 1.9 }
+                else { (0.5 / thickness).min(1.0).powf(0.65f32.ln() / 0.5f32.ln()).clamp(0.15, 1.0) };
             let n = occupied.len() as f32;
             let mut s = AeroSurface { off: Vec3::ZERO, normal, area: 1.0/16.0,
                 cl: 0.0, cd: 0.0, propeller: 0.0, buoy: 0.0, chunky };
@@ -110,12 +116,88 @@ pub fn panels(pieces: Vec<AeroPiece>) -> Vec<AeroSurface> {
             }}
         }
     }
+    out.extend(merge_loose(loose));
     out
+}
+
+const MAX_SAMPLES_PER_SIDE: i32 = 16;
+const MAX_LOOSE_SURFACES: usize = 256;
+const LOOSE_LUMP_BLOCKS: f32 = 8.0;
+
+// balloons and plain drag blocks act one by one, and an envelope is tens of thousands of them. past a few
+// hundred they go in lumps of 8 blocks a side, lifting and dragging what their blocks would. a small build
+// keeps every block as its own surface
+fn merge_loose(loose: Vec<AeroSurface>) -> Vec<AeroSurface> {
+    use std::collections::BTreeMap;
+    if loose.len() <= MAX_LOOSE_SURFACES { return loose; }
+    let mut lumps: BTreeMap<([i32; 3], [u32; 3], bool), (AeroSurface, f32)> = BTreeMap::new();
+    for s in loose {
+        let cell = (s.off / LOOSE_LUMP_BLOCKS).floor().as_ivec3();
+        let key = ([cell.x, cell.y, cell.z], [s.normal.x.to_bits(), s.normal.y.to_bits(), s.normal.z.to_bits()], s.chunky);
+        let (lump, weight) = lumps.entry(key).or_insert((AeroSurface { off: Vec3::ZERO, normal: s.normal, area: 0.0,
+            cd: 0.0, cl: 0.0, propeller: 0.0, buoy: 0.0, chunky: s.chunky }, 0.0));
+        let w = s.area.max(1.0e-4);
+        lump.off += s.off * w;
+        lump.cd += s.cd * w;
+        lump.cl += s.cl * w;
+        lump.propeller += s.propeller * w;
+        lump.area += s.area;
+        lump.buoy += s.buoy * w;
+        *weight += w;
+    }
+    lumps.into_values().map(|(mut lump, weight)| {
+        lump.off /= weight;
+        lump.cd /= weight;
+        lump.cl /= weight;
+        lump.propeller /= weight;
+        // the engine lifts buoy x area, so buoy stays a value per area
+        lump.buoy /= weight;
+        lump
+    }).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_giant_wing_keeps_its_area_in_few_panels() {
+        let pieces: Vec<AeroPiece> = (0..200).flat_map(|x| (0..60).map(move |z| AeroPiece {
+            size: Vec3::new(1.0, 0.25, 1.0),
+            surface: AeroSurface { off: Vec3::new(x as f32, 0.0, z as f32), normal: Vec3::Y, area: 1.0, cd: 0.05,
+                cl: 1.0, propeller: 0.0, buoy: 0.0, chunky: false },
+        })).collect();
+        let panels = panels(pieces);
+        assert!(panels.len() <= 17 * 17, "{} panels", panels.len());
+        let area: f32 = panels.iter().map(|p| p.area).sum();
+        assert!((area - 12_000.0).abs() < 1.0, "area {area}");
+        let lift_area: f32 = panels.iter().map(|p| p.cl * p.area).sum::<f32>() / area;
+        assert!(lift_area > 0.1 && lift_area <= 1.0, "cl {lift_area}");
+    }
+
+    #[test]
+    fn a_giant_envelope_lumps_up_and_lifts_the_same() {
+        let pieces: Vec<AeroPiece> = (0..40).flat_map(|x| (0..40).map(move |z| AeroPiece {
+            size: Vec3::ONE,
+            surface: AeroSurface { off: Vec3::new(x as f32, 5.0, z as f32), normal: Vec3::Y, area: 1.0, cd: 0.3,
+                cl: 0.0, propeller: 0.0, buoy: 2.0, chunky: true },
+        })).collect();
+        let surfaces = panels(pieces);
+        assert!(surfaces.len() <= 36, "{} surfaces", surfaces.len());
+        let lift: f32 = surfaces.iter().map(|s| s.buoy * s.area).sum();
+        assert!((lift - 3200.0).abs() < 0.1, "lift {lift}");
+        let moment: f32 = surfaces.iter().map(|s| s.buoy * s.area * s.off.x).sum::<f32>() / lift;
+        assert!((moment - 19.5).abs() < 0.1, "centre of lift {moment}");
+    }
+
+    #[test]
+    fn a_small_build_keeps_every_block_as_a_surface() {
+        let pieces: Vec<AeroPiece> = (0..50).map(|x| AeroPiece { size: Vec3::ONE,
+            surface: AeroSurface { off: Vec3::new(x as f32, 0.0, 0.0), normal: Vec3::Y, area: 1.0, cd: 0.3,
+                cl: 0.0, propeller: 0.0, buoy: 2.0, chunky: true } }).collect();
+        assert_eq!(panels(pieces).len(), 50);
+    }
+
     use crate::world::{AeroMode, KhysWorld, PhysicsCmd};
 
     fn sheet(thickness: f32, cell: f32, span: f32, chord: f32) -> Vec<AeroPiece> {
@@ -179,10 +261,13 @@ mod tests {
 
     #[test]
     fn quarter_block_sheet_is_weaker_than_full_and_half_block_sheets() {
+        // owner 2026-12-11: 8 px > full block (0.65 of it) > 4 px (1.9 times weaker than 8 px)
         let thin = lift(sheet(0.25,0.25,8.0,2.0));
         let chunky = lift(sheet(1.0,1.0,8.0,2.0));
         let half = lift(sheet(0.5,0.5,8.0,2.0));
         assert!(half > chunky && chunky > thin, "half={half} full={chunky} quarter={thin}");
+        assert!((chunky / half - 0.65).abs() < 0.02, "full / 8 px = {}", chunky / half);
+        assert!((half / thin - 1.9).abs() < 0.05, "8 px / 4 px = {}", half / thin);
     }
 
     #[test]

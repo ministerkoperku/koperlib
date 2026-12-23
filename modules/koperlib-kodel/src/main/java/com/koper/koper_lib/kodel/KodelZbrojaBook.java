@@ -36,7 +36,26 @@ public final class KodelZbrojaBook {
     // fullpack knows every item it registered, under its real id; when it is there it is the source
     private static volatile java.util.function.Supplier<java.util.Collection<Zbroja>> source;
 
+    // items a mod registered in Java that only show their .kodel in hand and gui, no pack json to read
+    private static final Map<String, String> HAND = new ConcurrentHashMap<>();
+
     private KodelZbrojaBook() {}
+
+    /** Draw a code-registered item as its .kodel in the gui, hand and on the ground. Pack item json wins. */
+    public static void handModel(String itemId, String model) {
+        HAND.put(itemId, model);
+        clear();
+    }
+
+    private static void addHand() {
+        HAND.forEach((itemId, model) -> {
+            if (BY_ID.containsKey(itemId)) return;
+            String ns = itemId.contains(":") ? itemId.substring(0, itemId.indexOf(':')) : "minecraft";
+            BY_ID.put(itemId, new Zbroja(itemId, null, model, texture(ns, model), 1f,
+                DEFAULT_OFFSET.clone(), new float[] {0f, 0f, 0f}, Map.of(), null, null,
+                0xFFFFFFFF, false, null, 0.9f, new float[] {0f, 0f, 0f}));
+        });
+    }
 
     public static void source(java.util.function.Supplier<java.util.Collection<Zbroja>> from) {
         source = from;
@@ -64,6 +83,7 @@ public final class KodelZbrojaBook {
         var from = source;
         if (from != null) {
             for (Zbroja z : from.get()) BY_ID.put(z.itemId(), z);
+            addHand();
             scanned = true;
             return;
         }
@@ -81,6 +101,7 @@ public final class KodelZbrojaBook {
             } catch (IOException ignored) {
             }
         }
+        addHand();
         scanned = true;
     }
 
@@ -103,8 +124,12 @@ public final class KodelZbrojaBook {
     }
 
     private static void read(JsonObject item, String fileName, String packName) {
+        String id = str(item, "id", null);
+        if (item.has("player_animation")) KodelPlayerAnim.bind(id != null ? id : packName + ":" + fileName, item.get("player_animation"));
         String model = str(item, "model", null);
         String slot = str(item, "slot", slotFromType(str(item, "type", "")));
+        // not worn, only shown as a model icon
+        if (slot == null && "model".equals(str(item, "item_display", null))) slot = "hand";
         if (model == null || slot == null) return;
         if (KodelBook.get(model) == null) return;
 
@@ -135,7 +160,7 @@ public final class KodelZbrojaBook {
             item.has("dyeable") && item.get("dyeable").getAsBoolean(),
             str(item, "armor_animation", null),
             num(item, "item_scale", 0.9f),
-            item.has("item_offset") ? vec3(item.get("item_offset")) : new float[] {0.5f, 0f, 0.5f}));
+            item.has("item_offset") ? vec3(item.get("item_offset")) : new float[] {0f, 0f, 0f}));
     }
 
     private static String slotFromType(String type) {

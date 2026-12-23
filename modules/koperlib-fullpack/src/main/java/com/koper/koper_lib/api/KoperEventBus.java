@@ -10,6 +10,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 
 // custom cross-pack event bus — fire from Java or Lua (koper.events.fire in Lua routes here)
 // @KoperSubscribe methods are registered automatically by JavaHookRegistry on reload
+@KoperApi.Level(KoperApi.Tier.STABLE)
 public final class KoperEventBus {
     private KoperEventBus() {}
 

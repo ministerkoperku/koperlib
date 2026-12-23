@@ -25,7 +25,9 @@ public final class KontraLagSniffer {
     public static void beDone(long start)   { if (on && start != 0L) beNs   += System.nanoTime() - start; }
     public static void flushDone(long start){ if (on && start != 0L) flushNs += System.nanoTime() - start; }
 
-    public static void frame()      { if (on) frames++; }
+    private static long frameMark;
+    public static long frameMark() { return frameMark; }
+    public static void frame()      { frameMark++; if (on) frames++; }
     public static void kontra()     { if (on) kontras++; }
     public static void seen(int n)  { if (on) seen += n; }
     public static void maskCull()   { if (on) cullMask++; }

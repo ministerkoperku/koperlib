@@ -1,16 +1,17 @@
 package com.koper.koper_lib.coremod;
 
-import net.fabricmc.loader.api.FabricLoader;
-import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
-import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.spongepowered.asm.mixin.MixinEnvironment;
 import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
 import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
+import org.spongepowered.asm.mixin.transformer.IMixinTransformer;
+import org.spongepowered.asm.mixin.transformer.ext.Extensions;
+import org.spongepowered.asm.mixin.transformer.ext.IExtension;
+import org.spongepowered.asm.mixin.transformer.ext.ITargetClassContext;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -26,10 +27,10 @@ public class KoperMixinKrzykacz implements IMixinConfigPlugin {
     private static final Set<String> APPLIED = ConcurrentHashMap.newKeySet();
     private static final AtomicInteger DEAD = new AtomicInteger();
     private static final List<String> DEAD_LIST = java.util.Collections.synchronizedList(new ArrayList<>());
-    private static final String[] HANDLER_PREFIXES = {"handler$", "redirect$", "modify$", "localvar$", "constant$",
-        "args$", "wrapOperation$", "wrapWithCondition$", "modifyExpressionValue$", "modifyReturnValue$", "modifyReceiver$"};
+    private static final KoperMixinAudit AUDIT = new KoperMixinAudit();
+    private static boolean installed;
 
-    @Override public void onLoad(String mixinPackage) {}
+    @Override public void onLoad(String mixinPackage) { installFinalAudit(); }
     @Override public String getRefMapperConfig() { return null; }
     @Override public boolean shouldApplyMixin(String targetClassName, String mixinClassName) { return true; }
     @Override public void acceptTargets(Set<String> myTargets, Set<String> otherTargets) {}
@@ -39,59 +40,29 @@ public class KoperMixinKrzykacz implements IMixinConfigPlugin {
     @Override
     public void postApply(String targetClassName, ClassNode targetClass, String mixinClassName, IMixinInfo mixinInfo) {
         APPLIED.add(mixinClassName);
-        try {
-            check(targetClassName, targetClass, mixinClassName, mixinInfo);
-        } catch (Throwable t) {
-            LOG.error("[koperlib mixin] could not verify {} on {}", mixinClassName, targetClassName, t);
-        }
+        AUDIT.observe(targetClass, mixinClassName, mixinInfo.getClassNode(0));
     }
 
-    private static void check(String targetName, ClassNode target, String mixinName, IMixinInfo info) {
-        Set<String> called = new java.util.HashSet<>();
-        for (MethodNode m : target.methods) {
-            if (m.instructions == null) continue;
-            for (AbstractInsnNode insn : m.instructions) {
-                if (insn instanceof MethodInsnNode call && call.owner.equals(target.name)) called.add(call.name + call.desc);
-                // WrapOperation & co reach their handler through a lambda (invokedynamic), not a plain call
-                if (insn instanceof org.objectweb.asm.tree.InvokeDynamicInsnNode indy && indy.bsmArgs != null)
-                    for (Object arg : indy.bsmArgs)
-                        if (arg instanceof org.objectweb.asm.Handle h && h.getOwner().equals(target.name)) called.add(h.getName() + h.getDesc());
+    private static synchronized void installFinalAudit() {
+        if (installed) return;
+        var transformer = MixinEnvironment.getCurrentEnvironment().getActiveTransformer();
+        if (!(transformer instanceof IMixinTransformer mixin) || !(mixin.getExtensions() instanceof Extensions extensions))
+            throw new IllegalStateException("Mixin final-class auditing requires its extension registry");
+        extensions.add(new IExtension() {
+            @Override public boolean checkActive(MixinEnvironment environment) { return true; }
+            @Override public void preApply(ITargetClassContext context) {}
+            @Override public void postApply(ITargetClassContext context) {}
+            @Override public void export(MixinEnvironment environment, String name, boolean force, ClassNode target) {
+                for (var handler : AUDIT.finish(target)) {
+                    String line = handler.mixin() + "#" + handler.original().name + " -> " + name;
+                    DEAD_LIST.add(line);
+                    DEAD.incrementAndGet();
+                    LOG.error("[koperlib mixin] DID NOT TAKE EFFECT: {}. No final bytecode invocation references the handler. {} {}",
+                        line, reason(target, handler.original()), describe(handler.original()));
+                }
             }
-        }
-        ClassNode mixinNode = info.getClassNode(0);
-        for (MethodNode m : target.methods) {
-            // injector handlers carry no @MixinMerged: recognise them by the handler$<id>$<mod>$<name> shape plus
-            // a method of that name in this mixin that has an injector annotation
-            if (!isHandler(m.name)) continue;
-            MethodNode original = originalOf(mixinNode, m.name);
-            if (original == null || describe(original).isEmpty()) continue;
-            if (called.contains(m.name + m.desc)) continue;
-            // MixinExtras (WrapOperation & co) weaves its calls in AFTER postApply, so for those the question
-            // is whether the call they wrap still sits in the target method
-            if (isMixinExtras(original) && lateTargetPresent(target, original)) continue;
-            String what = original == null ? m.name : original.name;
-            String declared = original == null ? "" : describe(original);
-            String reason = reason(target, original);
-            String line = mixinName + "#" + what + " -> " + targetName;
-            DEAD_LIST.add(line);
-            DEAD.incrementAndGet();
-            LOG.error("[koperlib mixin] NIE ZAŁADOWAŁEM SIĘ / DID NOT TAKE EFFECT: {} on {}. {} {}. "
-                + "Whatever feature this mixin carries is NOT working.", mixinName + "#" + what, targetName, reason, declared);
-        }
-    }
-
-
-    private static boolean isHandler(String name) {
-        for (String p : HANDLER_PREFIXES) if (name.startsWith(p)) return true;
-        return false;
-    }
-
-    private static MethodNode originalOf(ClassNode mixin, String mergedName) {
-        MethodNode best = null;
-        for (MethodNode m : mixin.methods) {
-            if (mergedName.endsWith("$" + m.name) && (best == null || m.name.length() > best.name.length())) best = m;
-        }
-        return best;
+        });
+        installed = true;
     }
 
     // "@Inject(method=[render], at=INVOKE Lx;y()V)" from the handler's own annotation
@@ -117,56 +88,6 @@ public class KoperMixinKrzykacz implements IMixinConfigPlugin {
             sb.append(k).append('=').append(show(v));
         }
         return sb.toString();
-    }
-
-    private static boolean isMixinExtras(MethodNode m) {
-        for (List<AnnotationNode> list : java.util.Arrays.asList(m.visibleAnnotations, m.invisibleAnnotations))
-            if (list != null) for (AnnotationNode a : list) if (a.desc.startsWith("Lcom/llamalad7/mixinextras/")) return true;
-        return false;
-    }
-
-    // every method=... of the annotation that contains every INVOKE/FIELD target of its @At
-    private static boolean lateTargetPresent(ClassNode target, MethodNode original) {
-        AnnotationNode inj = injector(original);
-        if (inj == null) return false;
-        List<String> methods = new ArrayList<>(), wanted = new ArrayList<>();
-        collect(inj, methods, wanted);
-        if (wanted.isEmpty()) return true; // HEAD/RETURN style points always exist when the method does
-        for (String t : methods) {
-            String name = t.contains("(") ? t.substring(0, t.indexOf('(')) : t;
-            String d = t.contains("(") ? t.substring(t.indexOf('(')) : null;
-            for (MethodNode m : target.methods) {
-                if (!m.name.equals(name) || (d != null && !m.desc.equals(d)) || m.instructions == null) continue;
-                for (String w : wanted) {
-                    String owner = w.substring(1, w.indexOf(';'));
-                    String rest = w.substring(w.indexOf(';') + 1);
-                    for (AbstractInsnNode insn : m.instructions) {
-                        if (insn instanceof MethodInsnNode c && c.owner.equals(owner) && rest.equals(c.name + c.desc)) return true;
-                        if (insn instanceof org.objectweb.asm.tree.FieldInsnNode f && f.owner.equals(owner) && rest.equals(f.name + ":" + f.desc)) return true;
-                    }
-                }
-            }
-        }
-        return false;
-    }
-
-    private static AnnotationNode injector(MethodNode m) {
-        for (List<AnnotationNode> list : java.util.Arrays.asList(m.visibleAnnotations, m.invisibleAnnotations))
-            if (list != null) for (AnnotationNode a : list)
-                if (a.desc.startsWith("Lorg/spongepowered/asm/mixin/injection/") || a.desc.startsWith("Lcom/llamalad7/mixinextras/")) return a;
-        return null;
-    }
-
-    // method names and @At targets straight off the annotation tree
-    private static void collect(Object v, List<String> methods, List<String> targets) {
-        if (v instanceof AnnotationNode a && a.values != null) {
-            for (int i = 0; i + 1 < a.values.size(); i += 2) {
-                Object k = a.values.get(i), val = a.values.get(i + 1);
-                if ("method".equals(k) && val instanceof List<?> l) for (Object o : l) methods.add(String.valueOf(o));
-                else if ("target".equals(k) && val instanceof String t && t.startsWith("L")) targets.add(t);
-                else collect(val, methods, targets);
-            }
-        } else if (v instanceof List<?> l) for (Object o : l) collect(o, methods, targets);
     }
 
     private static String show(Object v) {
@@ -198,7 +119,8 @@ public class KoperMixinKrzykacz implements IMixinConfigPlugin {
             try { MixinEnvironment.getCurrentEnvironment().audit(); }
             catch (Throwable t) { LOG.error("[koperlib mixin] audit failed", t); }
         }
-        if (DEAD.get() == 0) LOG.info("[koperlib mixin] all {} applied koperlib mixins took effect", APPLIED.size());
+        if (AUDIT.pendingTargets() != 0) LOG.error("[koperlib mixin] {} target classes have not reached final verification", AUDIT.pendingTargets());
+        if (DEAD.get() == 0 && AUDIT.pendingTargets() == 0) LOG.info("[koperlib mixin] all {} applied koperlib mixins took effect", APPLIED.size());
         else LOG.error("[koperlib mixin] {} koperlib mixin handler(s) DID NOT TAKE EFFECT: {}", DEAD.get(), DEAD_LIST);
     }
 

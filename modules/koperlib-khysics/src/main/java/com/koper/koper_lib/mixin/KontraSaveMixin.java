@@ -1,7 +1,6 @@
 package com.koper.koper_lib.mixin;
 
 import com.koper.koper_lib.physics.KontraWorldData;
-import com.koper.koper_lib.physics.KoperPhys;
 import net.minecraft.server.MinecraftServer;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -16,7 +15,6 @@ public abstract class KontraSaveMixin {
 
     @Inject(method = "saveEverything", at = @At("RETURN"))
     private void koper_saveKontras(boolean silent, boolean flush, boolean force, CallbackInfoReturnable<Boolean> cir) {
-        if (KoperPhys.all().isEmpty() && !KontraWorldData.hasSave((MinecraftServer)(Object)this)) return;
         KontraWorldData.save((MinecraftServer)(Object)this);
     }
 }

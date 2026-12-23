@@ -287,13 +287,23 @@ public final class BedrockTlumacz {
             wtf.add("texture missing: " + rpPath);
             return null;
         }
-        if (src.getFileName().toString().endsWith(".tga")) {
-            wtf.add("tga texture not converted: " + rpPath + " (save it as png)");
-            return null;
-        }
         String name = rpPath.substring(rpPath.lastIndexOf('/') + 1).toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9_.-]", "_");
         Path dst = out.resolve("assets").resolve(ns).resolve("textures").resolve(kind).resolve(name + ".png");
-        kopiuj(src, dst);
+        if (src.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".tga")) {
+            try {
+                byte[] png = BedrockSkladacz.tgaToPng(Files.readAllBytes(src));
+                if (png == null) {
+                    wtf.add("tga " + rpPath + " did not decode");
+                    return null;
+                }
+                katalogi.dla(dst);
+                Files.write(dst, png);
+                copied.incrementAndGet();
+            } catch (IOException e) {
+                wtf.add("copy failed " + src.getFileName() + ": " + e.getMessage());
+                return null;
+            }
+        } else kopiuj(src, dst);
         // mcmeta rides along for animated textures
         Path meta = src.resolveSibling(src.getFileName() + ".mcmeta");
         if (Files.isRegularFile(meta)) kopiuj(meta, dst.resolveSibling(name + ".png.mcmeta"));
@@ -331,12 +341,17 @@ public final class BedrockTlumacz {
             k.addProperty("id", id);
             k.addProperty("type", itemType(c));
             k.addProperty("name", nice(displayName(c), id));
+            if ("none".equals(str(obj(obj(item, "description"), "menu_category"), "category", null)))
+                k.addProperty("creative_tab", "none");
 
             String icon = iconShort(c.get("minecraft:icon"));
             List<String> iconPaths = icon != null ? itemIcons.get(icon) : null;
             String tex = iconPaths != null ? przenosTeksture(iconPaths.get(0), "item") : null;
             if (tex != null) k.addProperty("texture", tex);
             else if (icon != null) wtf.add("item " + id + " icon '" + icon + "' not in item_texture.json");
+            // no icon + block_placer: bedrock draws the placed block (or its item_visual) as the icon
+            String placed = tex == null && icon == null ? placedBlock(c.get("minecraft:block_placer")) : null;
+            if (placed != null) placerItems.computeIfAbsent(placed, b -> new ArrayList<>()).add(k);
 
             int stack = num(c.get("minecraft:max_stack_size"), "value", -1);
             if (stack > 0) k.addProperty("max_stack", stack);
@@ -381,6 +396,48 @@ public final class BedrockTlumacz {
         }
         sidecar.add("items", itemComps);
         if (!throwables.isEmpty()) sidecar.add("throwables", throwables);
+    }
+
+    // placed block id -> item jsons still waiting for that block's look
+    private final Map<String, List<JsonObject>> placerItems = new HashMap<>();
+
+    private static String placedBlock(JsonElement placer) {
+        if (placer == null || !placer.isJsonObject()) return null;
+        JsonElement b = placer.getAsJsonObject().get("block");
+        if (b == null) return null;
+        if (b.isJsonPrimitive()) return b.getAsString();
+        return b.isJsonObject() ? str(b.getAsJsonObject(), "name", null) : null;
+    }
+
+    // the item_visual geometry first, then the block's own custom geometry, else a flat block texture
+    private void placerIcons(String blockId, JsonObject c, Map<String, String> faces) throws IOException {
+        List<JsonObject> waiting = placerItems.remove(blockId);
+        if (waiting == null) return;
+        JsonObject visual = obj(c, "minecraft:item_visual");
+        String geo = visual != null ? geometryId(visual.get("geometry")) : null;
+        Map<String, String> geoFaces = visual != null && visual.has("material_instances")
+            ? blockFaces(blockId, obj(visual, "material_instances")) : faces;
+        if (geo == null || !geometries.containsKey(geo)) {
+            geo = geometryId(c.get("minecraft:geometry"));
+            geoFaces = faces;
+        }
+        String geoTex = geoFaces.getOrDefault("all", geoFaces.isEmpty() ? null : geoFaces.values().iterator().next());
+        boolean model = geo != null && geometries.containsKey(geo) && geoTex != null;
+        String flat = faces.getOrDefault("all", faces.isEmpty() ? null : faces.values().iterator().next());
+        for (JsonObject k : waiting) {
+            if (model) {
+                k.addProperty("model", modelName(geo));
+                k.addProperty("item_display", "model");
+                k.addProperty("armor_texture", geoTex);
+                wantModel(geo, List.of(), geoTex);
+            } else if (flat != null) {
+                k.addProperty("texture", flat);
+            } else {
+                wtf.add("item " + k.get("id").getAsString() + " places " + blockId + " which has no texture to show");
+                continue;
+            }
+            Files.writeString(out.resolve("items").resolve(fileName(k.get("id").getAsString()) + ".json"), GSON_LADNY.toJson(k));
+        }
     }
 
     private Map<String, JsonObject> rpItems;
@@ -489,6 +546,9 @@ public final class BedrockTlumacz {
             k.addProperty("id", id);
             k.addProperty("type", "block");
             k.addProperty("name", nice(displayName(c), id));
+            // no menu_category (or "none") keeps a bedrock block out of the inventory screens
+            String category = str(obj(desc, "menu_category"), "category", "none");
+            if (category.equals("none")) k.addProperty("creative_tab", "none");
 
             JsonElement mine = c.get("minecraft:destructible_by_mining");
             if (mine != null) {
@@ -538,6 +598,7 @@ public final class BedrockTlumacz {
                     wantModel(geo, List.of(), tex);
                 }
             }
+            placerIcons(id, c, faces);
 
             JsonElement loot = c.get("minecraft:loot");
             if (loot != null && loot.isJsonPrimitive()) {
@@ -638,6 +699,15 @@ public final class BedrockTlumacz {
             return;
         }
 
+        JsonObject stateAliases = obj(sidecar, "block_states");
+        if (stateAliases == null) {
+            stateAliases = new JsonObject();
+            sidecar.add("block_states", stateAliases);
+        }
+        JsonObject aliases = new JsonObject();
+        for (Stan st : stany) aliases.addProperty(st.bedrock(), st.java());
+        stateAliases.add(id, aliases);
+
         JsonArray decls = new JsonArray();
         JsonObject defaults = new JsonObject();
         for (Stan st : stany) {
@@ -648,6 +718,8 @@ public final class BedrockTlumacz {
         k.add("default_states", defaults);
         if (six) k.addProperty("facing_from", dirStates.contains("minecraft:block_face") && !dirStates.contains("minecraft:facing_direction") ? "face" : "look");
         else if (dirStates.contains("minecraft:cardinal_direction")) k.addProperty("facing_from", "player");
+        float yOffset = dir != null && dir.has("y_rotation_offset") ? dir.get("y_rotation_offset").getAsFloat() : 0f;
+        if (yOffset != 0f) k.addProperty("facing_offset", yOffset);
 
         // every combination of states, capped: 1024 variants is already a silly block
         List<Map<String, String>> combos = new ArrayList<>();

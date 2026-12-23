@@ -76,13 +76,17 @@ public class ItemFactory {
                     : vanillaFallbackTexture(merged.type != null ? merged.type.toLowerCase() : "");
 			emitItemModel(id, tex, modelTypeFor(merged.type, id.getPath()), merged.textureInHand, geoIcon(merged), merged.tint, merged.dyeable, merged);
             emitItemTranslation(id, "item." + id.getNamespace() + "." + id.getPath(), json);
+            // clearAll() wiped both on reload; without them a model item draws nothing and worn armor goes bare
+            ContentRegistry.storeItemData(merged.id, merged);
+            if (isArmorType(merged.type)) emitEquipmentAsset(id, merged);
             if (!merged.scripts.isEmpty()) {
                 com.koper.koper_lib.scripting.ItemScriptRegistry.register(merged.id, merged.scripts);
             }
             String tab = FactoryUtils.tabOr(merged.creativeTab, id.getNamespace());
             com.koper.koper_lib.loader.CreativeTabRegistry.addToTab(tab, BuiltInRegistries.ITEM.getValue(id));
             KoperLib.LOGGER.debug("[ItemFactory] Item already registered, refreshed assets: {}", merged.id);
-            return;
+            // owner 2026-12-18: damage edited in the JSON stayed at its startup value after a reload. the
+            // registered Item keeps its components; build the same settings below and swap only those in
         }
 
         Item.Properties settings = ContentRegistry.createItemSettings(merged.id);
@@ -155,11 +159,10 @@ public class ItemFactory {
         boolean isWeapon = itemType.equals("sword") || itemType.equals("axe")
                 || itemType.equals("pickaxe") || itemType.equals("shovel") || itemType.equals("hoe")
                 || itemType.equals("spear") || itemType.equals("trident");
-        boolean isArmor = itemType.equals("armor") || itemType.equals("helmet")
-                || itemType.equals("chestplate") || itemType.equals("leggings") || itemType.equals("boots");
+        boolean isArmor = isArmorType(itemType);
 
         if (isWeapon) {
-            float damage = merged.damage != null ? merged.damage.floatValue() : 1.0f;
+            float damage = weaponDamage(merged, toolMaterial, !itemType.equals("spear") && !itemType.equals("trident"));
             float speed = merged.attackSpeed != null ? merged.attackSpeed.floatValue() : -2.4f;
             settings = switch (itemType) {
                 case "sword" -> settings.sword(toolMaterial, damage, speed);
@@ -243,18 +246,10 @@ public class ItemFactory {
 
         if (isArmor) {
             EquipmentSlot armorSlot2 = detectArmorSlot(itemType, merged.slot);
-            String armorMaterial = deriveArmorMaterial(id);
 
             // geo armor MUST keep an asset or MC drops it from the render state (chestEquipment goes null);
             // KoperArmorVanillaSkipMixin hides the vanilla draw so only our geo model shows
-            Identifier equipAssetId;
-            if (merged.armorTextureLayer1 != null && !merged.armorTextureLayer1.isEmpty()) {
-                equipAssetId = Identifier.fromNamespaceAndPath(id.getNamespace(), armorMaterial);
-                KoperLib.VIRTUAL_PACK.addEquipmentModel(id.getNamespace(), armorMaterial,
-                        merged.armorTextureLayer1, merged.armorTextureLayer2);
-            } else {
-                equipAssetId = Identifier.fromNamespaceAndPath("minecraft", "iron");
-            }
+            Identifier equipAssetId = emitEquipmentAsset(id, merged);
 
             ResourceKey<EquipmentAsset> equipKey = ResourceKey.create(EquipmentAssets.ROOT_ID, equipAssetId);
             settings = settings.component(DataComponents.EQUIPPABLE,
@@ -289,6 +284,13 @@ public class ItemFactory {
         if (merged.enchantability != null && merged.enchantability > 0) {
             settings = settings.component(DataComponents.ENCHANTABLE,
                     new Enchantable(merged.enchantability));
+        }
+
+        if (alreadyRegistered) {
+            // no second Item object: its intrusive holder would never be registered and the next registry
+            // freeze throws. the registered item gets this reload's components instead
+            ContentRegistry.replaceItemComponents(id, settings);
+            return;
         }
 
         // the block with this id came first and already has its BlockItem: a second item object would stay
@@ -539,7 +541,7 @@ public class ItemFactory {
         if (!alreadyRegistered) {
             ContentRegistry.registerItem(merged.id, customItem, merged.creativeTab);
             com.koper.koper_lib.loader.FullpackTombstones.noteFactoryItem(id, customItem);
-            KoperLib.LOGGER.info("ItemFactory: Registered item: " + merged.id + " (" + merged.type + ")");
+            com.koper.koper_lib.core.KoperLog.detail(KoperLib.LOGGER, "ItemFactory: Registered item: " + merged.id + " (" + merged.type + ")");
         }
         // store for KoperItemRef API — always update so reload picks up changed json
         ContentRegistry.storeItemData(merged.id, merged);
@@ -571,7 +573,8 @@ public class ItemFactory {
 	private static void emitItemModel(Identifier id, String texturePath, String modelType, String textureInHand,
 			boolean geoIcon, int tint, boolean dyeable, KoperItemData merged) {
         if (geoIcon) {
-            KoperLib.VIRTUAL_PACK.addGeoItemModel(id);
+            KoperLib.VIRTUAL_PACK.addGeoItemModel(id, merged == null ? null : merged.itemBase,
+                merged == null ? null : merged.display);
         } else if ("trident".equals(modelType) || "spear".equals(modelType)) {
             String inHand = (textureInHand != null && !textureInHand.isEmpty()) ? textureInHand : null;
             KoperLib.VIRTUAL_PACK.addSpearModels(id, texturePath, inHand);
@@ -655,6 +658,21 @@ public class ItemFactory {
             case "portal_igniter" -> "minecraft:item/flint_and_steel";
             default -> "minecraft:item/iron_ingot";
         };
+    }
+
+    private static boolean isArmorType(String type) {
+        String t = type != null ? type.toLowerCase() : "";
+        return t.equals("armor") || t.equals("helmet") || t.equals("chestplate") || t.equals("leggings") || t.equals("boots");
+    }
+
+    // the equipment asset the worn armor draws with; a reload clears the generated one, so both paths emit it
+    private static Identifier emitEquipmentAsset(Identifier id, KoperItemData merged) {
+        if (merged.armorTextureLayer1 == null || merged.armorTextureLayer1.isEmpty())
+            return Identifier.fromNamespaceAndPath("minecraft", "iron");
+        String armorMaterial = deriveArmorMaterial(id);
+        KoperLib.VIRTUAL_PACK.addEquipmentModel(id.getNamespace(), armorMaterial,
+                merged.armorTextureLayer1, merged.armorTextureLayer2);
+        return Identifier.fromNamespaceAndPath(id.getNamespace(), armorMaterial);
     }
 
     private static String deriveArmorMaterial(Identifier id) {
@@ -877,9 +895,18 @@ public class ItemFactory {
         return builder.build();
     }
 
+    // "damage" is what the tooltip shows and a hit does (owner 2026-12-18: 15 showed 18). minecraft adds
+    // the player's 1 and, for tools built on a tier, the tier's bonus on top of the modifier, so both come
+    // off here. no "damage" keeps the old modifier of 1
+    private static float weaponDamage(KoperItemData merged, ToolMaterial material, boolean tierAdds) {
+        if (merged.damage == null) return 1.0f;
+        float bonus = tierAdds && material != null ? material.attackDamageBonus() : 0f;
+        return Math.max(-1f, merged.damage.floatValue() - 1f - bonus);
+    }
+
     private static void addBaseWeaponAttributes(ItemAttributeModifiers.Builder builder, KoperItemData merged,
             Identifier id, String itemType, ToolMaterial material) {
-        float damage = merged.damage != null ? merged.damage.floatValue() : 1.0f;
+        float damage = weaponDamage(merged, material, !itemType.equals("spear") && !itemType.equals("trident"));
         float speed = merged.attackSpeed != null ? merged.attackSpeed.floatValue() : -2.4f;
         switch (itemType) {
             case "spear" -> {

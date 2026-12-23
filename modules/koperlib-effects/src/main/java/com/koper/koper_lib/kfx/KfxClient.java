@@ -287,6 +287,10 @@ public final class KfxClient {
                 );
             }
 
+            @Override public float[] body(long id) {
+                return com.koper.koper_lib.api.core.KoperBodyPoses.client(id);
+            }
+
             @Override public Optional<com.koper.koper_lib.kfx.runtime.KfxTransform> bone(
                     int id, String bone, float partialTick) {
                 return com.koper.koper_lib.api.core.KoperBoneAnchors.resolve(id, bone, partialTick)

@@ -32,10 +32,19 @@ public final class KoperCreateKinetics {
     }
 
     private record Key(Level level, BlockPos pos) {}
+    private record Source(KineticBlockEntity owner, Drive command) {}
 
-    private static final Map<Key, Drive> DRIVES = new ConcurrentHashMap<>();
+    private static final Map<Key, Source> DRIVES = new ConcurrentHashMap<>();
+    private static boolean initialized;
 
     private KoperCreateKinetics() {}
+
+    public static synchronized void init() {
+        if (initialized) return;
+        initialized = true;
+        net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STOPPED.register(server ->
+                DRIVES.keySet().removeIf(key -> key.level().getServer() == server));
+    }
 
     public static boolean isPassiveTransmission(LevelReader level, BlockPos pos,
                                                 BlockState state, Direction bearingSide) {
@@ -52,7 +61,23 @@ public final class KoperCreateKinetics {
 
     public static Drive driveAt(KineticBlockEntity kinetic) {
         Level level = kinetic.getLevel();
-        return level == null ? null : DRIVES.get(new Key(level, kinetic.getBlockPos()));
+        if (level == null) return null;
+        Key key = new Key(level, kinetic.getBlockPos());
+        Source source = DRIVES.get(key);
+        if (source == null) return null;
+        if (source.owner() != kinetic || kinetic.isRemoved()) {
+            if (source.owner().isRemoved()) DRIVES.remove(key, source);
+            return null;
+        }
+        return source.command();
+    }
+
+    public static void retire(KineticBlockEntity kinetic) {
+        Level level = kinetic.getLevel();
+        if (level == null) return;
+        Key key = new Key(level, kinetic.getBlockPos());
+        Source source = DRIVES.get(key);
+        if (source != null && source.owner() == kinetic) DRIVES.remove(key, source);
     }
 
     public static boolean drive(ServerLevel level, BlockPos pos, float rpm, float capacitySu) {
@@ -61,16 +86,21 @@ public final class KoperCreateKinetics {
 
     public static boolean drive(ServerLevel level, BlockPos pos, float rpm, float capacitySu,
                                 Direction sourceSide) {
+        if (Math.abs(rpm) < 1.0e-4f) {
+            stop(level, pos);
+            return level.getBlockEntity(pos) instanceof KineticBlockEntity;
+        }
         Key key = new Key(level, pos.immutable());
         Drive next = new Drive(rpm, Math.max(0f, capacitySu), sourceSide);
-        Drive old = DRIVES.put(key, next);
         BlockEntity blockEntity = level.getBlockEntity(pos);
         if (!(blockEntity instanceof KineticBlockEntity kinetic)) {
             DRIVES.remove(key);
             return false;
         }
+        Source previous = DRIVES.put(key, new Source(kinetic, next));
+        Drive old = previous == null ? null : previous.command();
 
-        if (old == null || Math.abs(old.rpm() - next.rpm()) > 1.0e-4f
+        if (previous == null || previous.owner() != kinetic || Math.abs(old.rpm() - next.rpm()) > 1.0e-4f
                 || old.sourceSide() != next.sourceSide()) {
             rebuildSource(kinetic, rpm);
         } else if (kinetic.hasNetwork()) {
@@ -88,10 +118,10 @@ public final class KoperCreateKinetics {
 
     public static void stop(ServerLevel level, BlockPos pos) {
         Key key = new Key(level, pos.immutable());
-        Drive old = DRIVES.remove(key);
+        Source old = DRIVES.remove(key);
         if (old == null) return;
         BlockEntity blockEntity = level.getBlockEntity(pos);
-        if (blockEntity instanceof KineticBlockEntity kinetic)
+        if (blockEntity instanceof KineticBlockEntity kinetic && old.owner() == kinetic)
             rebuildSource(kinetic, 0f);
     }
 

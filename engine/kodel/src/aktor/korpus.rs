@@ -451,4 +451,14 @@ fn every_entity_in_a_folder() {
     let r = run(&packs, bases, std::env::var("KOPER_BEDROCK_RP_LOUD").is_ok());
     print(&r);
     println!("in {:?}", start.elapsed());
+    assert!(r.types > 0, "no client entities or attachables found in the requested corpus");
+    assert_eq!(r.built, r.types, "some corpus types were not built");
+    assert!(r.molang.is_empty(), "corpus contains Molang compile errors");
+    assert!(r.bad_state.is_empty(), "corpus transitions target missing states");
+    assert!(r.nan.is_empty(), "corpus produced non-finite bone matrices");
+    if std::env::var("KOPER_BEDROCK_STRICT").is_ok() {
+        assert!(r.missing_anim.is_empty(), "unresolved animations/controllers; runtime smoke coverage is not full compatibility");
+        assert!(r.missing_render.is_empty(), "unresolved render controllers");
+        assert!(r.missing_geo.is_empty(), "unresolved geometry; this native corpus does not substitute Java player geometry");
+    }
 }

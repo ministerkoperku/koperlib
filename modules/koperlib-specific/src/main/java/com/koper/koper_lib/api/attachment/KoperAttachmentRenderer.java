@@ -4,15 +4,10 @@ import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
 import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.renderer.block.BlockModelRenderState;
-import net.minecraft.client.renderer.block.BlockModelResolver;
-import net.minecraft.client.renderer.block.model.BlockDisplayContext;
 import net.minecraft.client.renderer.rendertype.RenderTypes;
-import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.core.BlockPos;
 import net.minecraft.gizmos.GizmoPrimitives;
 import net.minecraft.gizmos.Gizmos;
-import net.minecraft.util.LightCoordsUtil;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.context.BlockPlaceContext;
@@ -25,12 +20,11 @@ import org.joml.Vector3f;
 
 @Environment(EnvType.CLIENT)
 public final class KoperAttachmentRenderer {
-    private static final int PREVIEW_OK = 0xff45e07b;
-    private static final int PREVIEW_BLOCKED = 0xffff4050;
-    private static final java.util.Map<BlockState, BlockModelRenderState> PREVIEW_MODELS =
-        new java.util.HashMap<>();
-    private static BlockModelResolver blockModels;
-
+    private static final int PREVIEW_OK = 0xa6ffd294;
+    private static final int PREVIEW_BLOCKED = 0xe6ff6b65;
+    // Khysics is optional here, and so is every class of its that this one names
+    private static final boolean KHYSICS =
+        net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("koperlib_khysics");
     private KoperAttachmentRenderer() {}
 
     public static void register() {
@@ -40,9 +34,10 @@ public final class KoperAttachmentRenderer {
 
             var held = mc.player.getMainHandItem();
             if (KoperAttachments.hasPlacementPreview(held.getItem())
+                    && !KoperAttachments.placementPreviewVetoed(held)
                     && held.getItem() instanceof BlockItem blockItem
                     && mc.hitResult instanceof BlockHitResult hit) {
-                var moving = com.koper.koper_lib.kender.KenderTargeting.getHit();
+                var moving = KHYSICS ? com.koper.koper_lib.kender.KenderTargeting.getHit() : null;
                 BlockHitResult placementHit = moving == null ? hit : movingPlacementHit(moving);
                 BlockPlaceContext placement = new BlockPlaceContext(
                     mc.player, InteractionHand.MAIN_HAND, held, placementHit);
@@ -50,8 +45,19 @@ public final class KoperAttachmentRenderer {
                 if (state != null && KoperAttachments.rotatesPlacement(held.getItem()))
                     state = KoperPlacementClient.apply(state);
                 if (state != null) {
-                    if (moving != null) drawMovingPreview(context, mc, moving, state);
-                    else drawWorldPreview(context, mc, placement.getClickedPos(), state);
+                    if (moving != null) drawMovingPreview(context, mc, moving, placement, state);
+                    else {
+                        // the aimed cell is taken: the placement goes where KoperPlaceRedirect sends it
+                        BlockPos target = placement.getClickedPos();
+                        if (!placement.canPlace()) {
+                            var to = KoperPlaceRedirect.find(placement, state);
+                            if (to != null) {
+                                target = to.pos();
+                                state = to.state();
+                            }
+                        }
+                        drawWorldPreview(context, mc, target, state);
+                    }
                 }
             }
         });
@@ -99,9 +105,17 @@ public final class KoperAttachmentRenderer {
                     }
                 }
 
+                for (var points : KoperAttachmentOverlayClient.allPoints()) {
+                    for (var free : points) {
+                        point(context, free.position().x, free.position().y, free.position().z,
+                            new Vector3f((float) free.normal().x, (float) free.normal().y, (float) free.normal().z),
+                            free.color(), free.radius());
+                    }
+                }
+
                 for (var links : KoperAttachmentOverlayClient.all()) {
                     for (var link : links) {
-                        segment(context, link.from(), link.to(), link.color(), 0.025);
+                        segment(context, link.from(), link.to(), link.color(), link.width());
                         if (link.direction() != 0) arrow(context, link);
                     }
                 }
@@ -121,7 +135,14 @@ public final class KoperAttachmentRenderer {
             logical.getX() + point.x,
             logical.getY() + point.y,
             logical.getZ() + point.z),
-            hit.localFace(), logical, false);
+            placementFace(hit), logical, false);
+    }
+
+    private static net.minecraft.core.Direction placementFace(
+            com.koper.koper_lib.kender.KenderTargeting.PhysHit hit) {
+        BlockState aimed = com.koper.koper_lib.kender.KenderTargeting.targetedState();
+        return aimed != null && aimed.getBlock() instanceof com.koper.koper_lib.api.core.KoperStateShape shape
+            ? shape.koperPlacementFace(aimed, hit.localFace()) : hit.localFace();
     }
 
     private static void drawWorldPreview(
@@ -129,28 +150,56 @@ public final class KoperAttachmentRenderer {
             Minecraft mc, BlockPos target, BlockState state) {
         boolean valid = mc.level.getBlockState(target).canBeReplaced()
             && state.canSurvive(mc.level, target);
+        var parts = KoperAttachments.previewParts(state);
+        for (var part : parts)
+            if (!mc.level.getBlockState(target.offset(part.offset())).canBeReplaced()) valid = false;
         Vec3 camera = context.levelState().cameraRenderState.pos;
         var pose = context.poseStack();
         pose.pushPose();
         pose.translate(target.getX() - camera.x, target.getY() - camera.y,
             target.getZ() - camera.z);
-        submitPreviewModel(context, mc, pose, state, target, -1L, target);
+        KoperBlockPreview.submit(pose, context.submitNodeCollector(), state, target,
+            valid ? KoperBlockPreview.VALID : KoperBlockPreview.BLOCKED);
         submitPreviewEdges(context, mc, pose, state, target, valid);
+        for (var part : parts) {
+            BlockPos at = target.offset(part.offset());
+            pose.pushPose();
+            pose.translate(part.offset().getX() + part.shift().x, part.offset().getY() + part.shift().y,
+                part.offset().getZ() + part.shift().z);
+            KoperBlockPreview.submit(pose, context.submitNodeCollector(), part.state(), at,
+                valid ? KoperBlockPreview.VALID : KoperBlockPreview.BLOCKED);
+            submitPreviewEdges(context, mc, pose, part.state(), at, valid);
+            pose.popPose();
+        }
         pose.popPose();
     }
 
     private static void drawMovingPreview(
             net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderContext context,
             Minecraft mc, com.koper.koper_lib.kender.KenderTargeting.PhysHit hit,
-            BlockState state) {
+            BlockPlaceContext placement, BlockState state) {
         var data = com.koper.koper_lib.kender.KenderClientState.getById(hit.kontraId());
         if (data == null) return;
         long now = System.nanoTime();
         float[] body = com.koper.koper_lib.kender.KenderClientState.renderPos(data, now);
         float[] rotation = com.koper.koper_lib.kender.KenderClientState.renderRot(data, now);
         if (body == null || rotation == null) return;
-        BlockPos local = hit.localPos().relative(hit.localFace());
+        net.minecraft.core.Direction face = placementFace(hit);
+        BlockPos local = hit.localPos().relative(face);
         BlockPos logical = data.toGrid(local);
+        // the aimed cell is taken: the first free cell KoperPlaceRedirect offers, as the server does
+        BlockPos shift = BlockPos.ZERO;
+        if (data.localMap.containsKey(local)) {
+            for (var to : KoperPlaceRedirect.candidates(placement, state)) {
+                BlockPos by = to.pos().subtract(placement.getClickedPos());
+                if (data.localMap.containsKey(local.offset(by))) continue;
+                shift = by;
+                state = to.state();
+                local = local.offset(by);
+                logical = data.toGrid(local);
+                break;
+            }
+        }
         boolean valid = !data.localMap.containsKey(local)
             && state.canSurvive(mc.level, logical);
         Vec3 camera = context.levelState().cameraRenderState.pos;
@@ -160,28 +209,23 @@ public final class KoperAttachmentRenderer {
         pose.rotate(new Quaternionf(rotation[0], rotation[1], rotation[2], rotation[3]));
         // newOff is the exact body-local centre used by the placement packet. Keeping the raw
         // half-cell offsets is what makes this stay glued to even-sized and rotated physics grids.
-        pose.translate(hit.newOffX() - 0.5f, hit.newOffY() - 0.5f, hit.newOffZ() - 0.5f);
+        // the hit is from the last tick, the body may have lost blocks since. one frame without a preview
+        if (hit.blockIndex() * 3 + 2 >= data.offsets.length) {
+            pose.popPose();
+            return;
+        }
+        float[] from = {data.offsets[hit.blockIndex() * 3], data.offsets[hit.blockIndex() * 3 + 1], data.offsets[hit.blockIndex() * 3 + 2]};
+        BlockState aimed = com.koper.koper_lib.kender.KenderTargeting.targetedState();
+        Vec3 onIt = aimed != null && aimed.getBlock() instanceof com.koper.koper_lib.api.core.KoperStateShape shape
+            ? shape.koperPlacementOffset(aimed, state) : null;
+        if (onIt == null) onIt = new Vec3(face.getStepX(), face.getStepY(), face.getStepZ());
+        pose.translate(from[0] + onIt.x + shift.getX() - 0.5f, from[1] + onIt.y + shift.getY() - 0.5f,
+            from[2] + onIt.z + shift.getZ() - 0.5f);
         BlockPos lightPos = BlockPos.containing(body[0], body[1], body[2]);
-        submitPreviewModel(context, mc, pose, state, lightPos, hit.kontraId(), local);
+        KoperBlockPreview.submit(pose, context.submitNodeCollector(), state, lightPos,
+            valid ? KoperBlockPreview.VALID : KoperBlockPreview.BLOCKED);
         submitPreviewEdges(context, mc, pose, state, lightPos, valid);
         pose.popPose();
-    }
-
-    private static void submitPreviewModel(
-            net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderContext context,
-            Minecraft mc, com.mojang.blaze3d.vertex.PoseStack pose, BlockState state,
-            BlockPos lightPos, long body, BlockPos local) {
-        if (com.koper.koper_lib.api.core.KenderGeoBridge.submitFallbackGeo(
-                context.submitNodeCollector(), pose, state, body, local)) return;
-        if (blockModels == null) blockModels = new BlockModelResolver(mc.getModelManager());
-        BlockModelRenderState model = PREVIEW_MODELS.computeIfAbsent(state, key -> {
-            BlockModelRenderState made = new BlockModelRenderState();
-            blockModels.update(made, key, BlockDisplayContext.create());
-            return made;
-        });
-        int light = LightCoordsUtil.getLightCoords(mc.level, lightPos);
-        model.submit(pose, context.submitNodeCollector(), light,
-            OverlayTexture.NO_OVERLAY, 0);
     }
 
     private static void submitPreviewEdges(
@@ -192,12 +236,12 @@ public final class KoperAttachmentRenderer {
         if (shape == null || shape.isEmpty()) shape = Shapes.block();
         context.submitNodeCollector().submitShapeOutline(
             pose, shape, RenderTypes.linesTranslucent(),
-            valid ? PREVIEW_OK : PREVIEW_BLOCKED, valid ? 1.15f : 2.3f, false);
+            valid ? PREVIEW_OK : PREVIEW_BLOCKED, valid ? 0.8f : 1.4f, false);
         var facing = previewFacing(state);
         if (facing != null) {
             context.submitNodeCollector().submitShapeOutline(
                 pose, facingMarker(facing), RenderTypes.linesTranslucent(),
-                0xffffc040, 1.6f, false);
+                0xc4ffd294, 1.1f, false);
         }
     }
 
@@ -228,6 +272,11 @@ public final class KoperAttachmentRenderer {
 
     private static void point(net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderContext context,
                               double x, double y, double z, Vector3f normal, int color) {
+        point(context, x, y, z, normal, color, DISC_RADIUS);
+    }
+
+    private static void point(net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderContext context,
+                              double x, double y, double z, Vector3f normal, int color, float radius) {
         var pose = context.poseStack();
         Vec3 camera = context.levelState().cameraRenderState.pos;
         pose.pushPose();
@@ -239,12 +288,12 @@ public final class KoperAttachmentRenderer {
         Vec3 center = new Vec3(x + normal.x * 0.006, y + normal.y * 0.006, z + normal.z * 0.006);
         Quaternionf rotation = new Quaternionf().rotationTo(new Vector3f(0, 0, 1), normal);
         Gizmos.addGizmo((primitives, alpha) -> {
-            overlayFan(primitives, center, rotation, 0f, DISC_RADIUS, dim(color, 0.4f * alpha));
-            overlayFan(primitives, center, rotation, DISC_RADIUS * 0.82f, DISC_RADIUS, dim(color, 0.6f * alpha));
+            overlayFan(primitives, center, rotation, 0f, radius, dim(color, 0.4f * alpha));
+            overlayFan(primitives, center, rotation, radius * 0.82f, radius, dim(color, 0.6f * alpha));
         }).setAlwaysOnTop();
         var solid = RenderTypes.debugFilledBox(); // POSITION_COLOR quads, depth-tested
-        fan(collector, pose, solid, 0f, DISC_RADIUS, color);
-        fan(collector, pose, solid, DISC_RADIUS * 0.82f, DISC_RADIUS, brighten(color));
+        fan(collector, pose, solid, 0f, radius, color);
+        fan(collector, pose, solid, radius * 0.82f, radius, brighten(color));
         pose.popPose();
     }
 
@@ -308,10 +357,12 @@ public final class KoperAttachmentRenderer {
         pose.pushPose();
         pose.translate(mid.x - camera.x, mid.y - camera.y, mid.z - camera.z);
         pose.rotate(rotation);
-        Gizmos.line(from, to, dim(color, 0.4f), 3f).setAlwaysOnTop();
+        // a thinner wire (pieces on a block's surface) draws thinner lines too, never under 1 px
+        float line = (float) Math.clamp(width / 0.025 * 3.0, 1.0, 3.0);
+        Gizmos.line(from, to, dim(color, 0.4f), line).setAlwaysOnTop();
         context.submitNodeCollector().order(900).submitShapeOutline(
             pose, Shapes.box(-length * 0.5, -width, -width, length * 0.5, width, width),
-            RenderTypes.linesTranslucent(), color, 3.0f, false);
+            RenderTypes.linesTranslucent(), color, line, false);
         pose.popPose();
     }
 

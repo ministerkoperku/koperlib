@@ -64,6 +64,10 @@ public interface PhysKoperer {
     // [total, sections, fluid+aero, solver, joint projection, post] ms. null = engine keeps no numbers
     default float[] profile(long worldId) { return null; }
 
+    // the last stretch where the physics thread ran slower than real time, null when the backend
+    // does not measure it. see KoperPhys.reportSlowMotion for the fields
+    default float[] lag(long worldId) { return null; }
+
     // ── kontraktions ─────────────────────────────────────────────────────────
 
     long spawnKontraktion(long worldId, int[] blockCoords, float[] masses, int lightCount,
@@ -114,6 +118,11 @@ public interface PhysKoperer {
         applyImpulse(worldId, kontraId, ix, iy, iz);
     }
 
+    // Both vectors use the body frame; the backend resolves its live pose when applying the impulse.
+    default boolean applyLocalImpulseAtPoint(long worldId, long kontraId,
+                                             float ix, float iy, float iz,
+                                             float px, float py, float pz) { return false; }
+
     default void selfRight(long worldId, long kontraId) {}
 
     // ── terrain ──────────────────────────────────────────────────────────────
@@ -124,10 +133,28 @@ public interface PhysKoperer {
 
     void setTerrainBlock(long worldId, int x, int y, int z, boolean solid);
 
+    // a section with blocks that are not whole cubes. partialBits marks them, boxes holds 7 floats per
+    // box: bit index, then min and max inside the block. a backend without shaped terrain gets them
+    // as whole cubes, the way every block used to be
+    default void uploadSectionShaped(long worldId, int sx, int sy, int sz, long[] bits, long[] partialBits, float[] boxes) {
+        long[] all = bits.clone();
+        for (int i = 0; i < all.length; i++) all[i] |= partialBits[i];
+        uploadSection(worldId, sx, sy, sz, all);
+    }
+
+    // one cell, boxes as above with the index ignored. empty boxes and solid = a whole cube
+    default void setTerrainBlockShaped(long worldId, int x, int y, int z, boolean solid, float[] boxes) {
+        setTerrainBlock(worldId, x, y, z, solid);
+    }
+
     long raycast(long worldId, float ox, float oy, float oz,
                  float dx, float dy, float dz, float maxDist, float[] hitOut);
 
     // ── joints ───────────────────────────────────────────────────────────────
+
+    default long createRopeJoint(long worldId, long a, long b, float[] anchorA, float[] anchorB, float length) {
+        return -1L;
+    }
 
     long createRevoluteJoint(long worldId, long kontraA, long kontraB,
                              float ax, float ay, float az,
@@ -142,6 +169,9 @@ public interface PhysKoperer {
     void jointSetMotor(long worldId, long jointId, float targetVel, float maxForce);
 
     default boolean jointSetBladeHandedness(long worldId, long jointId, float hand) { return false; }
+    // body b's frame against body a's at the joint, v_b = turn * v_a. a backend without it says false, and
+    // the caller must not make a turned joint there
+    default boolean jointSetTurn(long worldId, long jointId, float qx, float qy, float qz, float qw) { return false; }
 
     void jointSetLimits(long worldId, long jointId, float min, float max);
 
@@ -165,6 +195,8 @@ public interface PhysKoperer {
 
     // 15 floats per block: friction, restitution and the rest of the material table
     default void setBlockMaterials(long worldId, long kontraId, float[] materials) {}
+    default void setCellMaterial(long worldId, long kontraId, float[] material, float[] shapes) {}
+    default void setCellBuoyancy(long worldId, long kontraId, float x, float y, float z, float volume) {}
 
     // [index, centre xyz, half xyz, quat xyzw] per compound child — non-cube collision shapes
     default void setBlockShapes(long worldId, long kontraId, float[] shapes) {}
@@ -197,12 +229,28 @@ public interface PhysKoperer {
 
     default void setFluidBlock(long worldId, int x, int y, int z, boolean fluid) {}
 
+    /** Surfaces of one section that are not plain ground, 3 floats each: bit index, friction, restitution.
+     *  Sent right after the solids like the fluids; an empty array clears the section. */
+    default void uploadSectionMaterials(long worldId, int sx, int sy, int sz, float[] entries) {}
+
+    /** One world block's surface; a NaN friction makes it plain ground again. */
+    default void setTerrainMaterial(long worldId, int x, int y, int z, float friction, float restitution) {}
+
     default void setBuoyancy(long worldId, long kontraId, float[] entries) {}
+    // air a hull holds and the open cells above it, 3 floats per cell in body offsets
+    default void setHullAir(long worldId, long kontraId, float volume, float[] cells, float[] mouths) {}
 
     default void setWaterDensity(long worldId, float density) {}
+    default void setHullMinBlocks(long worldId, int blocks) {}
+    default void setFrozen(long worldId, long kontraId, boolean frozen) {}
 
     // bodies that fell apart into disconnected islands this tick. null = engine never splits anything
+    // per entry in the impact buffer: [a_lo, a_hi, b_lo, b_hi, x, y, z, nx, ny, nz, impulse, speed]
+    int IMPACT_STRIDE = 12;
+
     default int[] drainSplits(long worldId, int bufCapacity) { return null; }
+
+    default float[] drainImpacts(long worldId, int maxEvents) { return null; }
 
     // ── the vehicle toolkit. physics/body/KhysBody is the friendly face of all of this ──
 
@@ -218,6 +266,8 @@ public interface PhysKoperer {
     default void applyAngularImpulse(long worldId, long kontraId, float ix, float iy, float iz) {}
 
     default void setGravityScale(long worldId, long kontraId, float scale) {}
+    /** The next spawned body takes this id; false when this backend cannot do that. */
+    default boolean reserveKontraId(long id) { return false; }
 
     // what water pushes up on this body, times this
     default void setBuoyancyScale(long worldId, long kontraId, float scale) {}
@@ -228,9 +278,22 @@ public interface PhysKoperer {
     // hand the body to KhysPushers on the PHYSICS thread every step. false = this engine can't, and
     // KhysPushers falls back to running the pusher on the server tick
     default boolean setPushed(long worldId, long kontraId, boolean pushed) { return false; }
+    // two kontras that never touch each other, as if jointed. false = the backend cannot
+    default boolean setNoContact(long worldId, long a, long b, boolean on) { return false; }
+    // the track line under a wagon: what lies under it on `deck` (0 = the world) does not collide with it
+    default boolean setRailBed(long worldId, long kontraId, long deck, float up, float[] points) { return false; }
 
     // latest published KhysBodyState floats (KhysBodyState.LEN), null = engine keeps none
     default float[] bodyState(long worldId, long kontraId) { return null; }
+
+    // ragdolls: bones 11 floats each (half, pos, rot xyzw, mass), joints 9 each (parent, child,
+    // parent anchor, child anchor, swing). -1 = this engine has no ragdolls
+    default long spawnRagdoll(long worldId, float[] bones, float[] joints, float[] velocitySpinCenter) { return -1; }
+    default void ragdollImpulse(long worldId, long id, float[] velocitySpinCenter) {}
+    default void destroyRagdoll(long worldId, long id) {}
+    // 13 floats per bone (pos, rot xyzw, vel, angvel), then the physics step count as raw float
+    // bits; null until the ragdoll is in a snapshot
+    default float[] ragdollState(long worldId, long id, int bones) { return null; }
     default boolean configureAtmosphere(long worldId,float drag) { return false; }
     default boolean configureFlight(long worldId, boolean enabled, float maxSpeed, int minSectionY, int maxSectionY) { return !enabled; }
     default boolean setAngularVelocity(long worldId, long bodyId, float x, float y, float z) { return false; }

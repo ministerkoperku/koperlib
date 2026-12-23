@@ -1,0 +1,18 @@
+{
+  "id": "physics_testing:debug_bone",
+  "type": "item",
+  "name": "Khys Debug Bone",
+  "max_stack": 1,
+  "texture": "minecraft:item/bone",
+  "creative_tab": "physics_testing:main",
+  "cooldown_ticks": 10,
+  "lore": [
+    "toggles koperlib debug mode",
+    "RideDbg transitions + spawn-fit verdicts land in latest.log"
+  ],
+  "events": {
+    "on_use": {
+      "command": "koperlib debug"
+    }
+  }
+}

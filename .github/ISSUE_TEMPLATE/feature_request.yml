@@ -1,0 +1,15 @@
+name: Idea or request
+description: Suggest a feature or a change
+labels: ["idea"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why
+      description: What you are trying to do, and what is in the way now.

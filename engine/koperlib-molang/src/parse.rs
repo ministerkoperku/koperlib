@@ -94,15 +94,24 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
     Ok(out)
 }
 
+// expressions come from packs. parsing, folding, running and dropping all recurse, and a stack overflow
+// here takes the whole game down, so a tree that is too deep is an ordinary parse error instead
+const MAX_NEST: u32 = 640; // an open bracket costs 5, one more "else" of a ?: chain costs 1
+const MAX_CHAIN: u32 = 1000; // operators on the way from a statement to its deepest value
+const MAX_COPIED: usize = 20_000; // ops copied by q.any and friends: nested calls double every time
+
 struct P<'a> {
     t: Vec<Tok>,
     i: usize,
     b: &'a mut Book,
+    nest: u32,
+    chain: u32,
+    copied: usize,
 }
 
 pub(crate) fn parse(src: &str, b: &mut Book) -> Result<Op, String> {
     let t = lex(src)?;
-    let mut p = P { t, i: 0, b };
+    let mut p = P { t, i: 0, b, nest: 0, chain: 0, copied: 0 };
     let mut stmts = Vec::new();
     let mut had_semicolon = false;
     while p.peek() != &Tok::End {
@@ -110,6 +119,7 @@ pub(crate) fn parse(src: &str, b: &mut Book) -> Result<Op, String> {
             had_semicolon = true;
             continue;
         }
+        p.chain = 0;
         stmts.push(p.statement()?);
         if p.eat(";") {
             had_semicolon = true;
@@ -151,6 +161,16 @@ impl<'a> P<'a> {
         if self.eat(s) { Ok(()) } else { Err(format!("expected {s} got {:?}", self.peek())) }
     }
 
+    fn enter(&mut self, cost: u32) -> Result<(), String> {
+        self.nest += cost;
+        if self.nest > MAX_NEST { Err("nested too deep".into()) } else { Ok(()) }
+    }
+
+    fn link(&mut self) -> Result<(), String> {
+        self.chain += 1;
+        if self.chain > MAX_CHAIN { Err("too many operators in one expression".into()) } else { Ok(()) }
+    }
+
     fn statement(&mut self) -> Result<Op, String> {
         if let Tok::Id(id) = self.peek().clone() {
             match id.as_str() {
@@ -169,6 +189,8 @@ impl<'a> P<'a> {
     fn block(&mut self) -> Result<Op, String> {
         // after '{'
         let mut v = Vec::new();
+        // statements sit side by side, only the longest one makes the tree deeper
+        let (start, mut longest) = (self.chain, self.chain);
         while !self.eat("}") {
             if self.peek() == &Tok::End {
                 return Err("{ never closes".into());
@@ -176,23 +198,35 @@ impl<'a> P<'a> {
             if self.eat(";") {
                 continue;
             }
+            self.chain = start;
             v.push(self.statement()?);
+            longest = longest.max(self.chain);
             self.eat(";");
         }
+        self.chain = longest;
         Ok(Op::Block(v))
     }
 
     fn expr(&mut self) -> Result<Op, String> {
-        let left = self.ternary()?;
+        self.enter(4)?;
+        let mut left = self.ternary()?;
         if self.eat("=") {
             let value = self.expr()?;
             // context.* is read only, remote actor writes go nowhere: assign() evaluates and drops those
-            return Ok(self.assign(left, value));
+            left = self.assign(left, value);
         }
+        self.nest -= 4;
         Ok(left)
     }
 
     fn ternary(&mut self) -> Result<Op, String> {
+        self.enter(1)?;
+        let v = self.condition()?;
+        self.nest -= 1;
+        Ok(v)
+    }
+
+    fn condition(&mut self) -> Result<Op, String> {
         let c = self.coalesce()?;
         if self.eat("?") {
             let t = self.branch()?;
@@ -246,6 +280,7 @@ impl<'a> P<'a> {
     fn coalesce(&mut self) -> Result<Op, String> {
         let mut l = self.or()?;
         while self.eat("??") {
+            self.link()?;
             let r = self.or()?;
             l = Op::Coalesce(Box::new(l), Box::new(r));
         }
@@ -254,6 +289,7 @@ impl<'a> P<'a> {
     fn or(&mut self) -> Result<Op, String> {
         let mut l = self.and()?;
         while self.eat("||") {
+            self.link()?;
             let r = self.and()?;
             l = Op::Or(Box::new(l), Box::new(r));
         }
@@ -262,6 +298,7 @@ impl<'a> P<'a> {
     fn and(&mut self) -> Result<Op, String> {
         let mut l = self.eq()?;
         while self.eat("&&") {
+            self.link()?;
             let r = self.eq()?;
             l = Op::And(Box::new(l), Box::new(r));
         }
@@ -271,6 +308,7 @@ impl<'a> P<'a> {
         let mut l = self.cmp()?;
         loop {
             let op = if self.eat("==") { BinOp::Eq } else if self.eat("!=") { BinOp::Ne } else { break };
+            self.link()?;
             let r = self.cmp()?;
             l = Op::Bin(op, Box::new(l), Box::new(r));
         }
@@ -281,6 +319,7 @@ impl<'a> P<'a> {
         loop {
             let op = if self.eat("<=") { BinOp::Le } else if self.eat(">=") { BinOp::Ge }
                 else if self.eat("<") { BinOp::Lt } else if self.eat(">") { BinOp::Gt } else { break };
+            self.link()?;
             let r = self.add()?;
             l = Op::Bin(op, Box::new(l), Box::new(r));
         }
@@ -290,6 +329,7 @@ impl<'a> P<'a> {
         let mut l = self.mul()?;
         loop {
             let op = if self.eat("+") { BinOp::Add } else if self.eat("-") { BinOp::Sub } else { break };
+            self.link()?;
             let r = self.mul()?;
             l = Op::Bin(op, Box::new(l), Box::new(r));
         }
@@ -299,22 +339,27 @@ impl<'a> P<'a> {
         let mut l = self.unary()?;
         loop {
             let op = if self.eat("*") { BinOp::Mul } else if self.eat("/") { BinOp::Div } else { break };
+            self.link()?;
             let r = self.unary()?;
             l = Op::Bin(op, Box::new(l), Box::new(r));
         }
         Ok(l)
     }
     fn unary(&mut self) -> Result<Op, String> {
-        if self.eat("-") {
-            return Ok(Op::Neg(Box::new(self.unary()?)));
+        let mut signs = Vec::new();
+        loop {
+            if self.eat("-") {
+                self.link()?;
+                signs.push(true);
+            } else if self.eat("!") {
+                self.link()?;
+                signs.push(false);
+            } else if !self.eat("+") {
+                break;
+            }
         }
-        if self.eat("+") {
-            return self.unary();
-        }
-        if self.eat("!") {
-            return Ok(Op::Not(Box::new(self.unary()?)));
-        }
-        self.postfix()
+        let v = self.postfix()?;
+        Ok(signs.into_iter().rev().fold(v, |v, minus| if minus { Op::Neg(Box::new(v)) } else { Op::Not(Box::new(v)) }))
     }
     fn postfix(&mut self) -> Result<Op, String> {
         let mut v = self.primary()?;
@@ -338,13 +383,17 @@ impl<'a> P<'a> {
         if self.eat(")") {
             return Ok(out);
         }
+        let (start, mut longest) = (self.chain, self.chain);
         loop {
+            self.chain = start;
             out.push(self.expr()?);
+            longest = longest.max(self.chain);
             if self.eat(")") {
                 break;
             }
             self.want(",")?;
         }
+        self.chain = longest;
         Ok(out)
     }
 
@@ -467,6 +516,15 @@ impl<'a> P<'a> {
         let args = self.args()?;
         // the pure ones need no entity, they are just compares. their args are usually other
         // queries, which would make them slotless and read 0 forever
+        if matches!(name, "in_range" | "any" | "all" | "approx_eq") {
+            for _ in &args {
+                self.link()?;
+            }
+            self.copied += args.iter().map(size).sum::<usize>() + args.first().map_or(0, size) * args.len();
+            if self.copied > MAX_COPIED {
+                return Err(format!("query.{name} nested too often"));
+            }
+        }
         if let Some(op) = pure(name, &args) {
             return Ok(op);
         }
@@ -527,6 +585,16 @@ impl<'a> P<'a> {
         self.want("(")?;
         let args = self.args()?;
         Ok(Op::Math(f, args))
+    }
+}
+
+fn size(op: &Op) -> usize {
+    1 + match op {
+        Op::ArrayGet(_, a) | Op::SetVar(_, a) | Op::SetTemp(_, a) | Op::Neg(a) | Op::Not(a) | Op::Return(a) => size(a),
+        Op::Bin(_, a, b) | Op::And(a, b) | Op::Or(a, b) | Op::Coalesce(a, b) | Op::Loop(a, b) => size(a) + size(b),
+        Op::Cond(c, t, e) => size(c) + size(t) + e.as_ref().map_or(0, |e| size(e)),
+        Op::Math(_, v) | Op::Block(v) => v.iter().map(size).sum(),
+        _ => 0,
     }
 }
 

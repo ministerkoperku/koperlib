@@ -16,31 +16,33 @@ Kodel is the model and animation system for blocks, mobs, armour, items and the 
 2. [Reload or restart](#reload-or-restart)
 3. [Requirements](#requirements)
 4. [The three tiers](#the-three-tiers)
-5. [Fullpack layout](#fullpack-layout)
-6. [Items](#items)
-7. [Blocks](#blocks)
-8. [Block entities and per position state](#block-entities-and-per-position-state)
-9. [Entities](#entities)
-10. [Enchantments](#enchantments)
-11. [Dimensions and space](#dimensions-and-space)
-12. [Menus and HUD (KUI)](#menus-and-hud-kui)
-13. [Lua scripting](#lua-scripting)
-14. [The Java tier](#the-java-tier)
-15. [Persistent state](#persistent-state)
-16. [World events](#world-events)
-17. [Quests](#quests)
-18. [Dialogue](#dialogue)
-19. [JSON actions](#json-actions)
-20. [Reloading](#reloading)
-21. [Commands](#commands)
-22. [Config](#config)
-23. [Physics (khysics)](#physics-khysics)
-24. [Rendering](#rendering)
-25. [The native engine](#the-native-engine)
-26. [Bedrock addons](#bedrock-addons)
-27. [When something does not load](#when-something-does-not-load)
-28. [Known limits](#known-limits)
-29. [Stress testing](#stress-testing)
+5. [Versions and stability](#versions-and-stability)
+6. [Fullpack layout](#fullpack-layout)
+7. [Items](#items)
+8. [Blocks](#blocks)
+9. [Block entities and per position state](#block-entities-and-per-position-state)
+10. [Entities](#entities)
+11. [Creative tabs](#creative-tabs)
+12. [Enchantments](#enchantments)
+13. [Dimensions and space](#dimensions-and-space)
+14. [Menus and HUD (KUI)](#menus-and-hud-kui)
+15. [Lua scripting](#lua-scripting)
+16. [The Java tier](#the-java-tier)
+17. [Persistent state](#persistent-state)
+18. [World events](#world-events)
+19. [Quests](#quests)
+20. [Dialogue](#dialogue)
+21. [JSON actions](#json-actions)
+22. [Reloading](#reloading)
+23. [Commands](#commands)
+24. [Config](#config)
+25. [Physics (khysics)](#physics-khysics)
+26. [Rendering](#rendering)
+27. [The native engine](#the-native-engine)
+28. [Bedrock addons](#bedrock-addons)
+29. [When something does not load](#when-something-does-not-load)
+30. [Known limits](#known-limits)
+31. [Stress testing](#stress-testing)
 
 ## Five minute fullpack
 
@@ -66,9 +68,11 @@ koperlib/fullpacks/hello_pack/
 }
 ```
 
-Without `namespace`, the folder name is used. Other keys it understands: `koperlib_min`, `requires_packs`, `requires_mods`, and `download_links` (an array of HTTPS pages/files).
+Without `namespace`, the folder name is used. Other keys it understands: `koperlib_min`, `requires_packs`, `requires_mods`, and `download_links` (an array of HTTPS pages/files). The scripting API keys `api_version`, `experimental`, `api` and `sandbox` are covered in [Versions and stability](#versions-and-stability).
 
-When a server requires a missing or different pack, it sends only this metadata plus a SHA-256 hash and size. The client displays the links as plain text and requires manual installation. It never downloads, extracts, installs, or executes anything received from the server. Packs containing Java or JAR files get an additional executable-content warning.
+Players need KoperLib, and the server's Fullpacks, to join. The packs can come from the server itself: a joining client that lacks one (or has a different version) gets a screen listing them, with their size and a warning that packs from the internet can be risky. Taken, they download while joining, are checked against the server's SHA-256 hash and load without a restart; they stay until the player leaves and are kept in `koperlib/server-packs/` so the next join loads them without asking. Their Lua runs in the sandbox like any pack's.
+
+Some packs are never downloaded, only installed by hand: packs with Java or JAR files, packs whose Lua runs outside the sandbox, and packs that come with a mod (the client needs that mod in the same version). For those the client is sent back with the pack's name, version and `download_links`, shown as plain text. The server's `config/koperlib/fullpack.json` turns sharing off with `serveFullpacks: false`, and `maxServedPackMb` (default 64) caps the size of a shared pack.
 
 `items/hello_sword.json`:
 
@@ -108,6 +112,8 @@ The remaining sections cover content types and runtime behavior.
 
 **`/koperlib reload` is enough for:** textures, models, stats, shapes, hitboxes, drops, recipes, loot tables, menus, Lua scripts, pack Java, enabling and disabling packs, JSON events, and **new items, blocks and entities that were not there at launch**.
 
+An item's stats (damage, durability, food, glint, lore and the other components) apply to stacks made after the reload: the creative tab, crafting, `/give`. A stack that was already in an inventory keeps the stats it was made with until the world is loaded again.
+
 That last one is unusual and worth explaining, because most mods cannot do it. Minecraft freezes its registries after startup. KoperLib keeps them writable with a mixin that cancels the frozen check, and restores the intrusive holder cache that `freeze()` wipes, so `Registry.register` keeps working all session. That is why editing a pack feels like editing a config file.
 
 **Removing content keeps its id: it becomes missing content.**
@@ -116,7 +122,7 @@ A registry entry is never taken out. Removing one would shift numeric ids under 
 
 * The name reads `Missing: pack:id` and the model is the missing model. Items carry a tooltip saying their Fullpack is not loaded.
 * Missing items cannot be used and missing blocks cannot be placed. Scripts, JSON events and menus of the removed pack no longer run.
-* Missing items appear only in the creative tab *Missing content*. `/give pack:id` still works and gives the missing item.
+* Missing items appear in no creative tab. They live on only as the stacks and blocks a world already holds, so a world that never had the content shows nothing of it. `/give pack:id` still works and gives the missing item.
 * A placed block keeps its block state and its block entity data, including `koper.bstate` state and inventories.
 * Breaking a placed missing block drops the block itself plus the items stored in its block entity. Hardness is unchanged, so a block that could not be broken before still cannot be broken.
 * Stacks in inventories and containers stay the same item with the same components.
@@ -164,6 +170,54 @@ fireHook("mypack:sword/on_use")   Java, if it exists
 
 Use JSON for definitions, Lua for event logic, and Java where access to Minecraft types or an extension API is needed.
 
+## Versions and stability
+
+Three version numbers are involved, and they move independently.
+
+| Name | What it versions | Where a pack declares it |
+|---|---|---|
+| Pack format (`K1`) | Pack layout, JSON fields and data structures. `K1` is KoperLib 0.x, `K2` will be 1.x, `K3` 2.x. | `pack_format` |
+| API version (apiver) | The Lua and Java scripting API, as semver. This KoperLib ships apiver **1.0.0**, the first stable one. | `api_version` |
+| Bedrock API | The Bedrock Script API emulated for converted addons. | The addon's own `manifest.json` |
+
+```json
+{
+  "pack_format": "K1",
+  "name": "Hello Pack",
+  "api_version": "1.0.0",
+  "experimental": ["timers", "kfx"]
+}
+```
+
+A pack that leaves out `api_version` is treated as written for the apiver this KoperLib ships. A pack that targets a newer pack format, or a different apiver major, still loads, but the log gets an error and operators get a chat notice, because parts of it may not work. KoperLib keeps no compatibility layer for old API names; an old pack is converted by the `koperlib migrate` command instead.
+
+Every Lua function has one of three tiers. [LUA_API.md](LUA_API.md#stability) lists them.
+
+**Stable.** The name, the arguments, the return value and the meaning do not change within an apiver major. The implementation behind it may. Everything documented without a tier mark is stable.
+
+**Experimental.** Unfinished or not fully verified, and may change in any update, including a patch. A pack has to opt in, either per feature (`"experimental": ["kfx"]`) or as a whole (`"experimental": true`). Without the opt in, the call raises an error that names the feature to add. Operators see a chat notice for every pack that opts in. Java addons in a pack's `java/` folder are experimental as a whole.
+
+**noapiver.** `"api": "none"` switches every tier check off for that pack. Such a pack may call experimental functions without listing them and may reach into mods beyond their APIs. Every KoperLib loads it, but whether it works depends on the exact KoperLib version it was made for.
+
+A noapiver pack can also ask for Lua outside the sandbox with `"sandbox": false`, which gives its scripts `io`, `os` and `package`. That only happens when `trustFullpacks` is `true` in `config/koperlib/fullpack.json` on the server **and** on every client that joins. A server without the setting does not run that pack's scripts at all and tells its operators why. A client without it is disconnected with a message naming the packs. A noapiver pack that does not set `sandbox` stays inside the sandbox like any other pack.
+
+A few older Lua names are **legacy**: they still work in K1, print one warning per pack, and are removed in K2. `koperlib migrate` rewrites them. The list is in [LUA_API_REFERENCE.md](LUA_API_REFERENCE.md#legacy-names).
+
+### Converting an old pack
+
+`koperlib migrate` is a command line tool built from the KoperLib source (`cargo build --release -p koperlib-cli` in `engine/`, the program is `engine/target/release/koperlib`). It is not part of the mod jar yet.
+
+```
+koperlib migrate path/to/pack            # prints what would change, saves nothing
+koperlib migrate path/to/pack --write    # rewrites the .lua files in place
+```
+
+It rewrites legacy method names and legacy `koper.entity.*` calls to the current ones. Names inside comments and strings are left alone. Each rewrite is printed with its file and line. Anything without an automatic replacement is printed as `MANUAL` with a hint: removed functions, and a legacy function stored in a variable instead of being called. The exit code is 0 when nothing is left to edit by hand and 2 when something is.
+
+A legacy namespace kept under another name, such as `local E = koper.entity`, is not followed. Keep a copy of the pack before running with `--write`.
+
+From Java, `KoperApi.API_VERSION` and `KoperApi.K_FORMAT` give the running versions. A public type marked `@KoperApi.Level(STABLE)` is stable; currently that is `KoperApi`, `KoperHook`, `KoperContext`, `KoperEvents` and `KoperEventBus`. Every other public type is experimental.
+
 ## Fullpack layout
 
 A fullpack is a folder (or a zip) in `koperlib/fullpacks/`. The layout is flat:
@@ -188,6 +242,8 @@ my_pack/
   sounds/
 ```
 
+A mod can ship packs inside its jar under `koperlib/fullpacks/<pack>/`. On start, and again on every `/koperlib reload`, KoperLib copies such a pack into `koperlib/fullpacks/` and loads that copy. In a Gradle dev run the mod's resources come from `build/resources/main`, which only changes when Gradle builds, so KoperLib reads `src/main/resources/koperlib/fullpacks/` instead whenever that folder exists. A texture saved under `src` then shows up after `/koperlib reload`, and the dev watcher reloads on its own.
+
 Older nested layouts (`data/items/`, `koperlib/items/`, `jsons/items/`) still load, so nothing has to be migrated.
 
 `pack.kopermeta` declares the pack. The most important field is the namespace, which defaults to the folder name. Every id in the pack is `<namespace>:<name>`.
@@ -195,6 +251,26 @@ Older nested layouts (`data/items/`, `koperlib/items/`, `jsons/items/`) still lo
 Scripts bind by filename. A file at `scripts/flame_sword.lua` automatically attaches to `items/flame_sword.json`. No wiring, no reference in the JSON. For a different name, set `logic` or `scripts` in the JSON explicitly.
 
 The loader scans these folder names, in singular or plural, for the obvious content types: `items`, `blocks`, `entities` / `mobs`, `dimensions`, `space_bodies`, `recipes`, `loot` / `loot_tables`, `advancements`, `attributes`, `effects` / `status_effects`, `enchantments`, `potions`, `sounds`, `spawn_eggs`, `creative_tabs`, `guis`, `quests`, `particles` / `fx` / `vfx`, `portals`, `scripts`, `models`, `textures`.
+
+## Sounds
+
+Drop `.ogg` files into `sounds/` and each one becomes a sound event named after its path: `sounds/beep.ogg` is `<namespace>:beep`, `sounds/ui/click.ogg` is `<namespace>:ui/click`. No JSON is needed. Use mono files for anything placed in the world; Minecraft only positions and attenuates mono sounds, a stereo file plays at the same loudness everywhere.
+
+A JSON in `sounds/` declares one event with several files, picked at random each time it plays:
+
+```json
+{
+  "id": "my_pack:impact.metal",
+  "subtitle": "Metal bangs",
+  "sounds": [
+    { "name": "my_pack:impact/metal_0" },
+    { "name": "my_pack:impact/metal_1", "weight": 2 },
+    "my_pack:impact/metal_2"
+  ]
+}
+```
+
+Each entry takes the fields of a vanilla `sounds.json` entry (`volume`, `pitch`, `weight`, `stream`, `attenuation_distance`, `type`). The names are relative to `sounds/` without `.ogg`. A file a JSON names this way is only a variant and does not also become an event of its own. The subtitle is added to the language files automatically.
 
 ## Items
 
@@ -217,7 +293,7 @@ The loader scans these folder names, in singular or plural, for the obvious cont
 
 Available fields, grouped by what they do:
 
-**Combat and tools.** `damage`, `attack_speed`, `mining_speed`, `durability`, `tool_tier` (or a `custom_tool_tier` object), `reach`, `attack_aoe_radius`, `cooldown_ticks`, `enchantability`, `glint`.
+**Combat and tools.** `damage` (the number the tooltip shows and a hit deals, the player's own 1 and a tool tier's bonus included), `attack_speed`, `mining_speed`, `durability`, `tool_tier` (or a `custom_tool_tier` object), `reach`, `attack_aoe_radius`, `cooldown_ticks`, `enchantability`, `glint`.
 
 **Armor.** `defense`, `toughness`, `knockback_resistance`, `slot`, and for a 3D model instead of a flat texture: `model`, `armor_texture`, `armor_animation`, `armor_scale`, `armor_offset`, `armor_rotate`, `armor_bones`, `bone_placement`, `render_bones`.
 
@@ -227,7 +303,7 @@ Available fields, grouped by what they do:
 
 **Appearance.** `texture`, `item_display` (`texture` for a flat icon, `model` for a 3D geo model), `tint`, `dyeable`, `item_scale`, `item_offset`, `max_stack`, `fireproof`, `lore`, `item_states` and `item_animations` for models that change with state.
 
-**Behaviour.** `logic` and `scripts` for Lua, `events` for JSON actions, `attributes` for raw attribute modifiers, `on_use_effects`, `on_hit_effects`, `on_hit_command`, `consume_on_use`, `right_click_drop_xp`.
+**Behaviour.** `logic` and `scripts` for Lua, `events` for JSON actions, `attributes` for raw attribute modifiers, `on_use_effects`, `on_hit_effects`, `on_hit_command`, `consume_on_use`, `right_click_drop_xp`. `scroll: true` hands Ctrl or Alt + mouse wheel to the item's Lua as the `item:scroll` event ([LUA_API.md](LUA_API.md#koperkontra-and-koperphysics)); Fullpacks have no key bindings of their own.
 
 ### Naming things in more than one language
 
@@ -282,9 +358,22 @@ like `pl_PL.json` is never loaded, which is the usual reason a translation "does
 
 **Physical properties.** `hardness`, `resistance`, `light_level`, `sound`, `slipperiness`, `speed_factor`, `jump_factor`, `bounce`, `collidable`, `transparent`, `replaceable`, `random_ticks`, `ignited_by_lava`, `no_terrain_particles`, `mass`.
 
-**Mining.** `mining_tool` (`pickaxe`, `axe`, `shovel`, `hoe`), `mining_level` (0 wood through 4 netherite), `requires_tool`, `drops_self`, `drops`.
+**Mining.** `mining_tool` (`pickaxe`, `axe`, `shovel`, `hoe`), `mining_level` (0 wood through 4 netherite), `requires_tool`, `drops_self`, `drops`. `keep_states` lists states the dropped item keeps and places back, for example `"keep_states": ["level"]`; an `int` state still at its lowest value is left off so the item stacks with a new one. It applies to `drops_self` blocks without a `drops` list.
 
 **Shape.** `shape` accepts `cube`, `slab`, `stairs` or `cross`. For anything else, give `hitbox` and optionally `collision_box` as boxes in pixel coordinates from 0 to 16. With a bound model the shape can come from the model instead.
+
+**Big blocks.** `"big_block": true` makes a block whose model is larger than one cell a single block of that size. Its shape is the model's own hitbox (kender `"hitbox": "model"` or hitbox bones). Every other cell the shape reaches gets an invisible `koper_lib:big_block_part`:
+
+* Each part collides with its slice of the model.
+* Outline and picking use the whole model, so the outline looks the same from every cell.
+* Using a part, mining it and pick block act on the main block.
+* Breaking any part breaks the main block, which drops its item once and takes all its parts with it.
+
+The block is only placed when every cell it reaches is free. Turning it through a facing state moves the parts with it. Pistons do not move big blocks. Parts reach at most 7 cells from the main block on each axis.
+
+The shape is the model snapped to a 4 pixel lattice and merged into few boxes, not every cube of it: a shape with every cube of a large model makes outlining, picking and colliding cost most of the frame. A lattice cell counts when the model covers more than a pixel of it, so a model sunk half a pixel into the floor can still stand on it. Where the main block stands without its parts, as on a physics body, it collides with the whole model. A big block without a model shape stays one cell and logs an error when it is placed.
+
+A block registered in Java opts in through the same json key or `KoperBigBlocks.register(block)`, and takes its shapes from `KoperBlockShapes.forState` and `collisionForState`. Code that reacts to a clicked position, such as a use callback, finds the main block of a part with `KoperBigBlocks.resolve(level, pos)`.
 
 **Appearance.** `texture`, `texture_faces` for per face textures, `render_type` (`solid`, `cutout`, `translucent`), `tint`.
 
@@ -412,6 +501,64 @@ end
 
 Use `on_ai` for decisions and `on_tick` for continuous per tick work. Keep both short, because they run on the server thread.
 
+## Creative tabs
+
+`creative_tabs/my_tab.json` defines a creative inventory tab. Items and blocks join it through their own `creative_tab` field.
+
+```json
+{
+  "type": "creative_tab",
+  "id": "my_pack:main",
+  "name": "My Pack",
+  "icon": "my_pack:wrench",
+  "order": 60
+}
+```
+
+`order` sorts the pack's tabs, lower first. An item in `"none"` is registered but stays out of every tab. A `minecraft:` tab name adds the item to that vanilla tab.
+
+**Sub-tabs.** A tab with `parent` is a sub-tab: no tab of its own in the tab row, its items show inside the parent tab. While the parent tab is open, a panel left of the creative window shows a search box, then `All` and every sub-tab in `order`, each with its icon and item count; a row narrows the grid to that sub-tab. On a narrow screen the panel shrinks to icons with the names as tooltips, without the search box. The vanilla search tab still finds every item. `items` lists item ids the sub-tab claims, wherever they were registered, so one file sorts a whole pack without touching each item.
+
+```json
+{
+  "type": "creative_tab",
+  "id": "my_pack:tools",
+  "name": "Tools",
+  "parent": "my_pack:main",
+  "icon": "my_pack:wrench",
+  "order": 2,
+  "items": ["my_pack:wrench", "my_pack:drill"]
+}
+```
+
+Limits: one level of nesting (a sub-tab of a sub-tab joins the top tab), and the parent must be a pack tab, not a vanilla one. An id in `items` that no item has is logged as an error and skipped.
+
+**Searching a tab.** The panel's search box narrows the picked sub-tab. Every word must match: plain words match the item name, its id and extra words mods add; `@mod` matches the mod id or mod name; `#tag` matches an item tag (`#logs`, `#c:ingots`). The row counts follow the search. Ctrl+F jumps into the box, Enter or Escape leaves it, right click empties it. The picked sub-tab and the search text stay per tab until the game closes. The moon/sun button beside the search box switches the panel between the light creative look and a dark one; the choice is saved as `creativePanelDark` in `config/koperlib/fullpack.json`.
+
+**Sub-tab wheel.** The flower button left of the moon/sun button, or a middle click anywhere on the panel, opens a radial wheel over the screen with `All` and every sub-tab around it. The middle shows the hovered sub-tab and its item count, and a click picks it. A sub-tab whose id belongs to another mod than the tab (a compat sub-tab, such as one added through `CreativeTabsAPI` by an addon) shows that mod's name under its tile. Keys 1 to 9 pick the matching slice, with 1 for `All`. Escape, or a click in the middle or outside the ring, closes only the wheel. On a narrow screen the panel has no buttons, so the middle click opens it.
+
+**From Java.** `CreativeTabsAPI` adds the same sub-tabs from code, and they survive fullpack reloads:
+
+```java
+// claims items into a sub-tab of another mod's pack tab
+CreativeTabsAPI.subTab("mechanics_dream:mechanics", "my_mod:rockets")
+    .name("Rockets").icon("my_mod:rocket").order(10)
+    .items("my_mod:rocket", "?other_mod:booster")
+    .register();
+
+// a view inside a vanilla tab: the matching items of that tab, which also stay in All
+CreativeTabsAPI.subTab("minecraft:redstone_blocks", "my_mod:redstone")
+    .name("My Mod").icon("my_mod:relay")
+    .filter(stack -> CreativeTabsAPI.namespace(stack).equals("my_mod"))
+    .register();
+
+// extra search words, and a client hook when the player picks a sub-tab (null id = All)
+CreativeTabsAPI.searchTerms(stack -> stack.is(MyItems.ROCKET) ? List.of("missile") : List.of());
+CreativeTabsAPI.onSubTabPicked((tab, subTabId) -> {});
+```
+
+`items` needs a pack parent (a json tab or a tab of a pack you depend on); with a vanilla parent the sub-tab becomes a tab of its own, as in a json. `filter` and `stacks` (a supplier of exact stacks, asked again on each open) work with any parent and only add a view. `CreativeTabsAPI.removeSubTab(id)` takes a code sub-tab out. A filter or supplier that throws is logged once and shows an empty row.
+
 ## Enchantments
 
 `enchantments/frost_bite.json`:
@@ -529,6 +676,8 @@ Full reference: **[LUA_API.md](LUA_API.md)**
 
 One Lua 5.4 VM per pack namespace. Scripts define event handlers as plain global functions.
 
+The VM is a sandbox. `math`, `string`, `table`, `utf8` and `coroutine` are there, and `os` keeps only `time`, `clock`, `date` and `difftime`. `io`, `package`, `require`, `dofile`, `loadfile` and `string.dump` do not exist, and `load` and script files accept source text only, never precompiled bytecode. A Lua-only pack cannot read or write files or start programs, and its heap is capped by `scriptMemoryMb`. A pack's `java/` folder is not sandboxed, which is why packs with Java get the executable-content warning. The one way out of the Lua sandbox is a trusted noapiver pack, see [Versions and stability](#versions-and-stability).
+
 ### What is shared and what is not
 
 The two halves of this behave differently, and knowing which is which saves an afternoon.
@@ -614,7 +763,7 @@ One thing with a sharp edge: `koper.commands.register` works, but a command decl
 
 `koper.world` is the level: `get_block`, `get_entities_in_radius`, `set_block`, `fill_blocks`, `get_time`, `set_time`, `set_weather`, `is_day`, `summon`, `spawn_particle`, `spawn_particles`, `spawn_xp`, `explosion`, `drop_item`, `play_sound`, `play_sound_at`, `log`.
 
-`koper.entity` holds a few helpers that work on an entity handle rather than an object: `get_id`, `get_name`, `get_pos`, `get_health`, `get_max_health`, `get_look_dir`, `apply_effect`, `teleport`. `koper.Entity.new` builds an entity object.
+`koper.entity` holds legacy helpers that duplicate the entity methods: `get_id`, `get_name`, `get_pos`, `get_health`, `get_max_health`, `get_look_dir`, `apply_effect`, `teleport`. They still work in K1 with a warning; use the methods instead. `koper.Entity.new` builds an entity object.
 
 `koper.physics` is the engine: `launch`, `spawn_projectile`, `spawn_ragdoll`, `set_gravity_zone`.
 
@@ -635,7 +784,9 @@ and `play` builder methods. `play` returns a live handle with `set`, `reanchor`,
 
 `koper.data` is a per world store saved next to the level: `get`, `set`, `remove`, `has`, `all`. Shared by every pack, so prefix the keys.
 
-`koper.events` is the cross pack bus: `koper.events.on(name, fn)` and `koper.events.fire(name, data)`. Two packs can talk without knowing about each other, and every handler on a name gets called rather than only the last one registered. The server fires its own `player:*` events onto this bus, which is the subject of the next section.
+`koper.events` is the cross pack bus: `koper.events.on(name, fn [, {priority = n}])` and `koper.events.fire(name, data)`. Two packs can talk without knowing about each other, and every handler on a name gets called rather than only the last one registered, highest priority first. A handler cancels by setting `data.cancel = true`, and `fire` returns whether anything did. The server fires its own `player:*` events onto this bus, which is the subject of the next section.
+
+`koper.later(ticks, fn)` and `koper.every(ticks, fn)` are server tick timers. They are experimental, so a pack lists `"timers"` under `experimental` to use them.
 
 `koper.addons.call` reaches other packs. The older `koper.mixin.inject` and `override` entrypoints raise errors; reloadable packs cannot apply mixins.
 
@@ -694,6 +845,10 @@ KoperLibAPI.content().spawnEntity("mypack:frost_wolf", level, pos);
 
 Hooks added this way survive reloads. Hooks from inside a pack do not, because the pack is reloaded with them.
 
+### Blocks moved out of their cell
+
+`KoperPlacedOffset.register(blockId, rule)` lets a mod move a data-driven block away from its cell depending on what it was placed on, for example a part sunk into the low piece it stands on. The block declares the state property in its JSON. The rule picks the value on placement (`placed`), names the same state standing in its own cell (`rest`) and gives the offset (`offset`). The model, the outline, the collision and the crosshair all follow it. Picking asks every moved block next to the cells the view ray passes, because the vanilla ray only asks a cell's own shape and would otherwise hit what lies behind the moved part.
+
 Depend on the feature modules the addon uses. The current build publishes them to Maven Local; see [Java addon dependencies](JAVA_ADDONS.md#java-from-a-real-mod). Use `implementation` with the current Loom build.
 
 ## Persistent state
@@ -741,7 +896,9 @@ end)
 
 The full list of names and their fields is in **[LUA_API.md](LUA_API.md)** under World events. Firing one from code is `KoperSnitch.snitch(player, name, "key", "value", ...)`, and a mod is welcome to invent its own names on the same bus.
 
-Two of them are worth calling out.
+Two of them can be cancelled: `player:before_break` and `player:before_place` fire before the block changes, and a listener that sets `e.cancel = true` stops it. The client's predicted change snaps back.
+
+Two others are worth calling out.
 
 **`player:idle`** fires after ninety seconds in which the player did nothing on this list and did not really move. It fires once and then goes quiet until something resets it. That makes it a stuck detector rather than an idle timer, which is the difference between a guide that helps and one that nags.
 
@@ -799,6 +956,10 @@ From Lua it is `koper.quest.start`, `.complete`, `.status`, `.done`, `.active`, 
 `/koperlib quest` opens it. Two pages: chapters and their quests on the left, the open quest on the right with its icon, description, goals and progress. Each chapter shows how many of its quests are done, and each quest carries a mark: done, in progress, ready to start, or locked. A locked one says which quest is holding it back rather than just refusing.
 
 It redraws itself while open, so progress moves during play. Only a quest changing state rebuilds the lists; everything else redraws the right page, or the list would jump under the cursor mid scroll.
+
+**Key names in text.** `{key:<key mapping id>}` inside a quest description, goal text, chat `message` or dialogue line shows the key that player has bound, so `Press {key:key.inventory}` reads `Press E` by default and follows a rebind. An id that no key mapping has stays in the text as written, which makes a typo visible.
+
+**Pinning.** KoperLib keeps no HUD tracker of its own, but the book has a slot for one. A mod with a tracker passes a `QuestPages.Pins` to `QuestPages.pins(...)` on the server: `pinned` says whether a quest is on the tracker, and `toggle` pins or unpins it and returns a line for the action bar. With a hook installed, the right page shows a **Pin** or **Unpin** button for an active quest. Without one, or for a quest that is not active, the button reads `-` and does nothing.
 
 ### The editor
 
@@ -934,24 +1095,29 @@ Module settings are under `<game directory>/config/koperlib/`. They use camelCas
 |---|---|---|
 | `core.json` | `debugMode` | `false` |
 | `fullpack.json` | `scriptTimeoutMs` | `5000` |
+| `fullpack.json` | `scriptMemoryMb`, Lua heap cap per pack (`0` = unlimited) | `64` |
 | `fullpack.json` | `autoReloadScripts` | `false` |
+| `fullpack.json` | `trustFullpacks`, lets trusted noapiver packs run Lua outside the sandbox (needed on server and client) | `false` |
+| `fullpack.json` | `serveFullpacks`, joining players may download the server's packs (see [Five minute fullpack](#five-minute-fullpack)) | `true` |
+| `fullpack.json` | `maxServedPackMb`, the largest pack a player may download | `64` |
 | `fullpack.json` | `globalDamageMultiplier`, `globalHealthMultiplier` | `1.0` |
 | `fullpack.json` | `disableCustomMobs` | `false` |
 | `effects.json` | `kenderVulkanParticles` | `true` |
 | `kender.json` | `rendering` | `"koperlib"` |
 | `kender.json` | `kenderBlockCullDistance` | `128` |
-| `kender.json` | `kenderEntityRender`, `kenderShaderCompat` | `true` |
-| `kender.json` | `kenderShadowCast` | `false` |
-| `kodel.json` | `playerModel`, `playerModelAnim` | Empty string |
+| `kender.json` | `kenderEntityRender`, `kenderShadowCast` | `true` |
+| `kender.json` | `kenderShaderCompat` | `false` |
+| `kender.json` | `createRender` | `"auto"`, what draws Create's moving parts (experimental), see [Kender](KENDER.md#create) |
+| `kodel.json` | `playerModel`, `playerModelAnim`; `textureSource` (`kodel` or `pack`: which png a model with both draws) | Empty string; `kodel` |
 | `khysics.json` | `enablePhysics` | `true` |
 | `khysics.json` | `physicsBackend` | `"rapier"` |
 | `khysics.json` | `defaultAeroMode` | `"correct"` |
 | `khysics.json` | `maxKontraktionBlocks`, `kenderMaxBlocksPerKontraktion` | `-1` |
+| `khysics.json` | `kontraHullMinBlocks`, `kontraRenderDistance`, `kontraLodStart`, `kontraSimulationDistance` | `512`, `1024`, `192`, `0` |
 | `khysics.json` | `kenderBlockCullDistance` | `128` |
 | `khysics.json` | `kontraCameraMode` | `"vanilla"` |
 | `khysics.json` | `kontraFancyLight` | `true` |
 | `khysics.json` | `kontraLightSpillRange` | `7` |
-| `khysics.json` | `createRender` | `"auto"`, deferred compatibility |
 | `khysics.json` | `kenderGeometryStreamThreshold`, `kenderGeometryChunkBytes` | `8192` |
 | `khysics.json` | `kenderGeometryBytesPerTick`, `kenderGeometryWindowBytes` | `65536` |
 
@@ -960,7 +1126,11 @@ Example `fullpack.json`:
 ```json
 {
   "scriptTimeoutMs": 5000,
+  "scriptMemoryMb": 64,
   "autoReloadScripts": false,
+  "trustFullpacks": false,
+  "serveFullpacks": true,
+  "maxServedPackMb": 64,
   "globalDamageMultiplier": 1.0,
   "globalHealthMultiplier": 1.0,
   "disableCustomMobs": false
@@ -995,21 +1165,23 @@ koper.physics.spawn_projectile(...)
 
 ```
 
-Ragdoll spawning and region gravity-zone Lua calls raise unsupported-operation errors; they are not implemented features. `entity:freeze()` is an entity method, separate from the kontraption APIs.
+Ragdoll spawning and region gravity-zone Lua calls raise unsupported-operation errors. Living entities hit by a fast kontraption take damage, are thrown and ragdoll; see [KHYSICS.md](KHYSICS.md#impacts-and-ragdolls). `entity:freeze()` is an entity method, separate from the kontraption APIs.
 
 Java addons that drive vehicles use `com.koper.koper_lib.physics.body`: `KhysBody` as the handle, a `KhysPusher` called every 60 Hz physics step with a fresh `KhysBodyState`, held forces, spin kicks, per-body gravity and buoyancy scale, per-block mass, and a `stash()` tag saved with the hull. See [KHYSICS.md](KHYSICS.md#from-java-the-vehicle-toolkit).
 
-With the developer Koperstuff module installed: `/koperlib physics make` turns the selection into a kontraption, `list`, `destroy <id>`, `tp <id>`, `selfright <id>`, `aero <id> ...`, `joint ...`, `motor <joint> <velocity> <torque>`, `pause`, `resume`, `step`, `seat`.
+Khysics ships `/koperlib physics make` (turns the selection into a kontraption), `list`, `destroy <id>`, `tp <id>`, `selfright <id>`, `ragdoll <targets> [speed]`, `aero <id> ...`, `joint ...`, `motor <joint> <velocity> <torque>`, `pause`, `resume`, `step`, `seat`. The test scenes `giants` and `scene` need the developer Koperstuff module. See [Khysics commands](KHYSICS.md#commands).
 
 Collision uses oriented bounding boxes and the separating axis theorem, running alongside vanilla axis aligned boxes so selection and combat still behave normally.
 
 Grid bootstrap initializes physical-world block contacts before publishing the body spawn, so assembly and new grid parts are immediately queryable without waiting for a native pose poll. Client parked-block collision and projected state queries translate centroid offsets into the stable local keys shipped by the server, using normalized quaternion math and double world-cell centers. They retain per-cell shape/local-data lookup rather than replacing partial shapes with cubes. This addresses missing parked cells caused by half-block rounding, recentering and distant coordinates; it does not change native resting thresholds or general shape rotation rules.
 
+A body that rests exactly on the world grid is parked: vanilla collision treats its blocks as ordinary solid blocks. A body that has just moved becomes parked again only after standing still for half a second, so a lift that reverses at its stop keeps its riders through the stop. An entity standing on a parked body keeps that body as its support and rides it from the first tick it moves again. A body that has not moved since it was made is parked at once.
+
 Bodies with nonuniform float offsets use a prebuilt client offset-bucket index instead of assuming a regular local lattice. Queries inspect only nearby buckets and retain the supplied local key for the chosen cell. Recursive body creation during contact callbacks seeds its physical projection immediately; neighbor notifications wait until the outer refresh finishes. Further callback-created generations are drained on later outer refreshes to avoid an unbounded recursive notification chain.
 
 Explicit disassembly uses `KoperPhys.tryRestoreToWorld(server, id)`, or the overload with a proposed position and quaternion. It requires an upright cardinal yaw and preflights every real destination, refusing occupied terrain or other physical hulls, duplicate, out-of-height or out-of-border cells before changing the world. Unsupported pitch/roll is refused because arbitrary static blocks cannot represent it faithfully. Refusal keeps the physical body intact. A successful batch restores rotated states, block-entity inventories, registered local data and pending block/fluid ticks, then removes the body. Upright yaw uses the block's own rotation hook, including mod-defined state properties. The legacy `restoreToWorld` cleanup API retains its upward-relocation/drop policy for existing detach callers.
 
-With Koperstuff installed, `/koperlib physics land <id>` uses the refusal-safe path and reports failure instead of claiming an obstructed hull landed. Eureka Khysics uses the same path through its helm disassembly button; it aligns a proposed pose using the current server cache and clears alignment flags on refusal. Its 26.3 engine resolves data-driven fuel against `CONTAINER_PROCESS` with the actual transformed world origin and container parameters, so both static and grid engines can fuel and heat without rejected menu clicks.
+`/koperlib physics land <id>` uses the refusal-safe path and reports failure instead of claiming an obstructed hull landed. Eureka Khysics uses the same path through its helm disassembly button; it aligns a proposed pose using the current server cache and clears alignment flags on refusal. Its 26.3 engine resolves data-driven fuel against `CONTAINER_PROCESS` with the actual transformed world origin and container parameters, so both static and grid engines can fuel and heat without rejected menu clicks.
 
 ### Entity queries from moving blocks
 
@@ -1060,17 +1232,43 @@ does not change player movement or the general mob collision solver.
 
 ### Geometry updates and motion continuity
 
-Client block deltas preserve the body's interpolation window, authoritative
-velocity samples, and any transform waiting for the next client tick. Full
-geometry replacements carrying the explicit KEEP_POSE sentinel preserve the same
-timeline. Building on a moving body therefore does not discard a queued movement
-or erase velocity prediction. Prediction remains capped at two ticks beyond the
-latest server sample. An explicit legacy finite spawn still uses its supplied pose.
+The client draws every moving body at one shared server tick. A playback clock
+runs about one tick behind the newest pose received, and each body is
+interpolated between the two server poses around that tick. All bodies of a
+machine are therefore drawn at the same moment, and a late or bunched packet is
+absorbed by the delay. When the clock reaches a body's newest pose, the body
+holds that pose; it is not extrapolated. A paused or idle server leaves every
+body at its last pose, and the clock eases back to its delay afterwards. A jump
+of more than about ten ticks, such as a join, a lag spike or a new server, moves
+the clock directly.
+
+The delay grows when the buffer runs dry. Each time the clock has to hold a body
+and the server is heard again within half a second, half a tick is added to the
+delay, up to two ticks more than the base. After about ten seconds without such a
+gap, the extra delay shrinks back to the base delay.
+
+The server sends each body where it was when the tick was due, not when the tick
+actually ran. The physics thread steps on its own clock, and after a slow server
+tick the missed ticks run back to back; sending the newest pose then gave two ticks
+the same pose and the next one twice the motion, which the client drew as a stop
+followed by a jump. `KhysPoseSchedule` keeps the last few pulled poses of every
+body with the time they were pulled and interpolates the pose at the tick's due
+time: the previous due time plus 50 ms, never later than now and never more than
+250 ms behind it. A jump too large for the time between two pulls counts as a
+teleport and is never blended. Server logic keeps using the newest pose.
+
+Client block deltas, KEEP_POSE geometry replacements and finite resyncs of an
+existing body keep that body's pose history. Building on a moving body therefore
+does not discard queued movement. Stale or repeated poses are ignored.
 
 Peers advertising `koper_lib:kender_snapshot` receive timestamped compact full
-snapshots. Existing bodies keep their motion history while geometry is replaced;
-only a snapshot newer than both received and queued authority contributes a pose,
-at the next client tick boundary. New finite bodies seed their authority tick.
+snapshots. Existing bodies keep their pose history while geometry is replaced; a
+newer snapshot adds its pose to that history. New bodies start their history from
+the snapshot tick.
+
+The client log reports `[KontraStutter]` every ten seconds when playback was
+disturbed. The line counts ticks where the buffer ran dry while the server was
+sending, clock jumps, and stale or repeated poses.
 Edits keep a body's reference frame, while split-off bodies receive a new ID.
 Older peers receive the unchanged `kender_spawn` payload.
 
@@ -1123,7 +1321,7 @@ Kontraption light now comes from two places, maxed together:
 * **the host world**, sampled at the block's transformed world position; this is what puts a ship in shadow when it flies under an overhang
 * **the kontraption itself**, flood filled across its own local grid from its own emitters, so lamps on the ship actually light the ship. Opaque blocks receive the light on their face but do not pass it on, so a lantern below deck does not shine through the hull.
 
-`kontraFancyLight: false` turns the second half off and goes back to host light only. `kontraLightSpillRange` controls how far a kontraption's light reaches into the real world.
+`kontraFancyLight: false` turns the second half off and goes back to host light only. `kontraLightSpillRange` is read by nothing.
 
 Light is cached per block and refreshed a slice at a time rather than resampled every frame. It used to cost two light engine queries per block per frame, which on a real ship is a few hundred thousand chunk walks a second for a value that changes at most twenty times a second.
 
@@ -1138,6 +1336,8 @@ Kontraptions are frustum rejected as a whole before any block is touched, using 
 Some blocks keep their whole shape in per position local data instead of the block state (a micro grid is the obvious one: the state says "micro container", the data says which 4px cells are filled with what). On a kontraption these register a `KenderLocalBlockRenderer`, which gets the cell's data and draws it on the direct GPU path.
 
 When that path says no (OpenGL backend, or a mesh that is not on the GPU yet on its first frame) the block goes through the CPU moving block path instead, never the shared GPU mesh cache, because that cache keys on neighbours and would hand two different micro grids the same mesh. The model on that CPU path must read its data from `KenderMovingBlockContext.kenderLocalData()`, not from the world: the world position under a kontraption is whatever it happens to be flying over. The first time a block type takes the CPU path the log says so once, with whether Vulkan was active.
+
+A renderer can also register a `KenderLocalBlockRenderer.Baker` with `registerBaker`. It lists the block's local geometry as scaled copies of block models, and a body past the hull threshold (`kontraHullMinBlocks`) bakes those into its chunk meshes, so a frame costs nothing per piece. Each such block counts for `weight()` extra blocks towards the threshold, 16 by default. A cell with a material the hull cannot bake stays on the per-block path. A baker runs on worker threads and must not touch the level. A piece can also carry an affine `transform` (`BakedPiece.transformed`: the images of the three unit vectors and the origin, in blocks of the cell's own space), which stretches and turns the block model and may reach past its cell. A piece can also carry a `source` box, the part of its material's faces it shows instead of the whole texture (see [KENDER.md](KENDER.md) and `KenderUvBox`).
 
 ### Shader compatibility
 

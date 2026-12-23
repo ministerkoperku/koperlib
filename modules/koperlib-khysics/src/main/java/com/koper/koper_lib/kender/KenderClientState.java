@@ -1,5 +1,9 @@
 package com.koper.koper_lib.kender;
 
+import com.mojang.math.OctahedralGroup;
+import com.koper.koper_lib.api.core.KoperRec;
+import com.koper.koper_lib.physics.shape.KhysShapeCache;
+import com.koper.koper_lib.physics.scope.KhysScope;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
@@ -22,6 +26,12 @@ import java.util.Set;
 // client physics state — double-buffered prev/curr so renderer can lerp between ticks
 // netty thread writes, render thread reads — volatile refs = close enough for a game
 public class KenderClientState {
+    private static final com.koper.koper_lib.api.khysics.blockentity.KhysBlockEntityUpdates BLOCK_ENTITY_UPDATES =
+        new com.koper.koper_lib.api.khysics.blockentity.KhysBlockEntityUpdates();
+
+    public static com.koper.koper_lib.api.khysics.blockentity.KhysBlockEntityUpdates blockEntityUpdates() {
+        return BLOCK_ENTITY_UPDATES;
+    }
     public static final float TICK_NS = 50_000_000f;
 
     public static class KontraRenderData {
@@ -36,24 +46,11 @@ public class KenderClientState {
         public volatile long      currServerTick;
         public volatile long      lastUpdateNanos;
         public volatile long      renderStartNanos;
-        private volatile float[]  authoritativePrevPos;
-        private volatile float[]  authoritativePrevRot;
-        private volatile float[]  authoritativePos;
-        private volatile float[]  authoritativeRot;
-        private volatile long     authoritativePrevTick;
-        private volatile long     authoritativeTick;
         // server says this kontra rests on the world grid → it's real solid blocks client-side too
         public volatile boolean   aligned;
-        // packet pose parked here by the netty thread, goes live at the next client tick START
-        public volatile float[]   pendingPos;
-        public volatile float[]   pendingRot;
-        public volatile long      pendingServerTick;
-        public volatile boolean   pendingAligned;
-        public volatile boolean   hasPending;
-        // every pose the server sent that no client tick has shown yet, oldest first. one slot let a
-        // second packet in the same tick overwrite the first, and the build jumped two ticks at once:
-        // the owner's log had 1368 lost poses and 494 multi tick steps in ten seconds of flight
-        final java.util.concurrent.ConcurrentLinkedDeque<Pose> poseQueue = new java.util.concurrent.ConcurrentLinkedDeque<>();
+        private volatile OctahedralGroup alignedRotation = OctahedralGroup.IDENTITY;
+        // every pose the server sent that the shared clock may still draw, see KenderPlayback
+        public final KenderPlayback.History history = new KenderPlayback.History();
         public final float[]      offsets;
         // server-side key per block, flat [lx,ly,lz,...]. parallel to states/offsets.
         public final int[]        locals;
@@ -74,12 +71,19 @@ public class KenderClientState {
         public int[]              lightCache;
         // light the kontra makes for itself (torches/lamps riding on it), BFS'd over the local grid
         public byte[]             ownLight;
+        KontraLightSpill.AirLight ownAirLight;
         public volatile boolean   ownLightDirty = true;
         // local integer pos → state — for fast getBlockState lookup by ClientLevelAccessMixin
         // key = the SERVER's local, shipped in the spawn payload. never re-derive it from offsets.
         public final Map<BlockPos, BlockState> localMap;
         public final Map<BlockPos, BlockEntity> blockEntities;
         public final Map<BlockPos, CompoundTag> localData;
+        // goes up whenever localData changes, so a renderer can keep what it found in it until then
+        public volatile int localVersion;
+        // goes up when a block of a giant comes or goes in place (smaller bodies get a new object instead)
+        public volatile int shapeVersion;
+        int ambientOcclusionShapeVersion = -1;
+        boolean hasInsideCorner;
         private BlockEntity[] blockEntityTickScratch = new BlockEntity[0];
         public final Map<BlockPos, float[]> offsetsByLocal;
         public final Map<BlockPos, Integer> indicesByLocal;
@@ -107,10 +111,6 @@ public class KenderClientState {
             this.renderStartNanos = nowNs;
             this.prevServerTick = 0L;
             this.currServerTick = 0L;
-            this.authoritativePrevPos = pos.clone();
-            this.authoritativePrevRot = rot.clone();
-            this.authoritativePos = pos.clone();
-            this.authoritativeRot = rot.clone();
             this.offsets = offsets;
             this.locals  = locals != null && locals.length == offsets.length ? locals : roundedKeys(offsets);
             this.offsetBuckets = offsetBuckets(offsets, this.locals);
@@ -128,6 +128,8 @@ public class KenderClientState {
             this.indicesByLocal = new HashMap<>(n * 2);
             float mx = 0, my = 0, mz = 0;
             for (int i = 0; i < n; i++) {
+                // a spare slot of a giant, no block lives here yet
+                if (this.states[i].isAir()) { freeSlots.add(i); continue; }
                 // the server's own key, straight off the wire. round(offset) is what used to drift.
                 BlockPos local = new BlockPos(this.locals[i*3], this.locals[i*3+1], this.locals[i*3+2]);
                 this.localMap.put(local, this.states[i]);
@@ -169,14 +171,55 @@ public class KenderClientState {
 
         // must hash to the exact same long as KoperPhys.blockStamp on the server or we'd beg for a
         // resync every second forever. rounded offsets + state id, summed so order can't matter.
+        // asked once a second per body, and a giant edits one cell at a time: keep the sum current instead
+        // of adding up 200 000 cells each heartbeat. air slots are spare room, see applyDeltaInPlace
+        private long stampSum;
+        private int stampCells;
+        private boolean stampKnown;
+        // spare slots a giant takes new blocks into, so a placed block does not rebuild the whole body
+        final it.unimi.dsi.fastutil.ints.IntArrayList freeSlots = new it.unimi.dsi.fastutil.ints.IntArrayList();
+        // cells that can make particles at all (a block class with its own animateTick, or a fluid). -1 = not
+        // counted yet. every in-place edit goes through stampCell, so it follows along there
+        private int animatingCells = -1;
+
+        boolean mayAnimate() {
+            if (animatingCells < 0) {
+                int n = 0;
+                for (BlockState state : states) if (animates(state)) n++;
+                animatingCells = n;
+            }
+            return animatingCells > 0;
+        }
+
+        void stampCell(int lx, int ly, int lz, BlockState before, BlockState now) {
+            if (animatingCells >= 0) {
+                if (animates(before)) animatingCells--;
+                if (animates(now)) animatingCells++;
+            }
+            if (!stampKnown) return;
+            if (before != null && !before.isAir()) {
+                stampSum -= com.koper.koper_lib.physics.KoperPhys.mixCell(lx, ly, lz, Block.getId(before));
+                stampCells--;
+            }
+            if (now != null && !now.isAir()) {
+                stampSum += com.koper.koper_lib.physics.KoperPhys.mixCell(lx, ly, lz, Block.getId(now));
+                stampCells++;
+            }
+        }
         long pieczatka() {
+            if (stampKnown) return stampSum ^ ((long) stampCells << 1);
             long sum = 0L;
+            int cells = 0;
             for (int i = 0; i < states.length; i++) {
-                if (states[i] == null) continue;
+                if (states[i] == null || states[i].isAir()) continue;
+                cells++;
                 sum += com.koper.koper_lib.physics.KoperPhys.mixCell(
                     locals[i*3], locals[i*3+1], locals[i*3+2], Block.getId(states[i]));
             }
-            return sum ^ ((long) states.length << 1);
+            stampSum = sum;
+            stampCells = cells;
+            stampKnown = true;
+            return sum ^ ((long) cells << 1);
         }
 
         public BlockPos toGrid(BlockPos local) { return gridAnchor.offset(local); }
@@ -241,9 +284,19 @@ public class KenderClientState {
                 renderMaskPosScratch.set(lx + direction.getStepX(), ly + direction.getStepY(), lz + direction.getStepZ());
                 BlockState neighbour = localMap.get(renderMaskPosScratch);
                 if (neighbour == null) neighbour = Blocks.AIR.defaultBlockState();
-                if (Block.shouldRenderFace(state, neighbour, direction)) mask |= 1 << faceBit(direction);
+                // a fluid cell hides nothing: the water block reports a full occlusion shape, and every face
+                // under or beside a pool on a body was culled, so the floor and walls went see-through
+                // (owner, KL-117). the world's mesher draws those faces too
+                if (Block.shouldRenderFace(state, neighbour, direction) || seeThroughFluid(neighbour))
+                    mask |= 1 << faceBit(direction);
             }
             renderMasks[i] = (byte)mask;
+        }
+
+        // water, a bubble column: a cell that is fluid and nothing else
+        private static boolean seeThroughFluid(BlockState state) {
+            return state.getBlock() instanceof net.minecraft.world.level.block.LiquidBlock
+                || state.getBlock() instanceof net.minecraft.world.level.block.BubbleColumnBlock;
         }
 
         private static int faceBit(net.minecraft.core.Direction direction) {
@@ -286,6 +339,16 @@ public class KenderClientState {
 
     public static void spawn(long id, float[] pos, float[] rot, int[] stateIds, float[] offsets, int[] locals,
             CompoundTag[] blockEntityTags) {
+        spawn(id, pos, rot, stateIds, offsets, locals, blockEntityTags, java.util.Set.of());
+    }
+
+    /**
+     * @param newerLiveData cells whose living block entity already took an update newer than these tags
+     *                      (one that arrived while this geometry streamed in). their instance is kept
+     *                      and the older tag is NOT poured into it
+     */
+    static void spawn(long id, float[] pos, float[] rot, int[] stateIds, float[] offsets, int[] locals,
+            CompoundTag[] blockEntityTags, java.util.Set<BlockPos> newerLiveData) {
         KontraRenderData standing = KONTRAS.get(id);
         boolean keepPose = !Float.isFinite(pos[0]) || !Float.isFinite(rot[0]);
         // NaN pose = "block list changed, pose unknown server-side, keep yours". without this the
@@ -297,9 +360,17 @@ public class KenderClientState {
         }
         KontraRenderData d = new KontraRenderData(id, pos, rot, offsets, stateIds, locals, blockEntityTags);
         if (keepPose) carryPose(standing, d);
+        // a resync of a body we already draw: same body, same timeline. without its history it would
+        // sit on its first new pose, a tick ahead of the rest of the machine
+        else if (standing != null) d.history.copyFrom(standing.history);
         KontraRenderData previous = KONTRAS.put(id, d);
+        KenderBodyBuckets.invalidate();
         STAMP_MISS.remove(id);
         if (previous != null) {
+            // drop any baked hull built from the old block list (e.g. after a split or resync),
+            // otherwise the split-off blocks stay rendered on the parent as collisionless ghosts
+            KontraHull.drop(id);
+            KontraTerrainLight.remove(id);
             // keep the LIVING BE instances — chest lid / press animation state lives in fields the save
             // tag never carries, so a rebuilt BE snaps frozen. pour the fresh tag into the old instance.
             var lvl = Minecraft.getInstance().level;
@@ -312,7 +383,7 @@ public class KenderClientState {
                     CompoundTag tag = idx != null && idx >= 0 && idx < blockEntityTags.length
                         ? blockEntityTags[idx] : null;
                     try {
-                        if (tag != null)
+                        if (tag != null && !newerLiveData.contains(e.getKey()))
                             old.loadWithComponents(net.minecraft.world.level.storage.TagValueInput.create(
                                 net.minecraft.util.ProblemReporter.DISCARDING, lvl.registryAccess(), tag));
                         BlockState freshState = d.localMap.get(e.getKey());
@@ -351,158 +422,114 @@ public class KenderClientState {
 
     public static void spawnSnapshot(long serverTick, long id, float[] pos, float[] rot, int[] stateIds,
             float[] offsets, int[] locals, CompoundTag[] tags) {
+        spawnSnapshot(serverTick, id, pos, rot, stateIds, offsets, locals, tags, java.util.Set.of());
+    }
+
+    static void spawnSnapshot(long serverTick, long id, float[] pos, float[] rot, int[] stateIds,
+            float[] offsets, int[] locals, CompoundTag[] tags, java.util.Set<BlockPos> newerLiveData) {
         KontraRenderData previous = KONTRAS.get(id);
         boolean finitePose = Float.isFinite(pos[0]) && Float.isFinite(rot[0]);
         // Edits keep this body's reference frame; a split receives a different ID.
         spawn(id, previous == null ? pos : new float[]{Float.NaN, Float.NaN, Float.NaN},
-            rot, stateIds, offsets, locals, tags);
+            rot, stateIds, offsets, locals, tags, newerLiveData);
         KontraRenderData d = KONTRAS.get(id);
         if (d == null || !finitePose) return;
         if (previous == null) {
             d.prevServerTick = d.currServerTick = serverTick;
-            d.authoritativePrevTick = d.authoritativeTick = serverTick;
-        } else if (serverTick > d.authoritativeTick && (!d.hasPending || serverTick > d.pendingServerTick)) {
-            updateTransform(id, serverTick, pos, rot, d.hasPending ? d.pendingAligned : d.aligned);
+            if (serverTick > 0L) {
+                d.history.reset(new KenderPlayback.Pose(serverTick, pos.clone(), rot.clone(), d.aligned));
+                CLOCK.arrived(serverTick);
+            }
+        } else {
+            // the history ignores a tick it already has or one older than it, stale snapshots included
+            var newest = d.history.newest();
+            updateTransform(id, serverTick, pos, rot, newest != null ? newest.aligned() : d.aligned);
         }
     }
 
-    record Pose(long tick, float[] pos, float[] rot, boolean aligned) {}
+    // every body is drawn at this one server tick. one tick behind the newest pose: enough slack for a
+    // late or doubled packet, 50 ms the eye does not catch. see KenderPlayback for the long story
+    private static final KenderPlayback.Clock CLOCK = new KenderPlayback.Clock(1.0);
 
-    // a burst can queue a few poses; more than this behind and the oldest are skipped, so a hitch never
-    // turns into a build that keeps lagging behind the server
-    private static final int MAX_QUEUED_POSES = 3;
+    /**
+     * A pose packet arrived for this server tick, maybe with no bodies in it: resting bodies are not
+     * resent, and the clock must keep walking or the next body to move looks like a lag spike.
+     */
+    public static void noteServerTick(long serverTick) { CLOCK.arrived(serverTick); }
+
+    /** The server tick every build is drawn at this client tick, fractional. NaN before any pose. */
+    public static double playbackTick() { return CLOCK.tick(); }
 
     public static void updateTransform(long id, long serverTick, float[] newPos, float[] newRot, boolean aligned) {
         KontraRenderData d = KONTRAS.get(id);
         if (d == null) return;
-        Pose last = d.poseQueue.peekLast();
-        if (last == null || serverTick > last.tick() || serverTick == 0L)
-            d.poseQueue.addLast(new Pose(serverTick, newPos, newRot, aligned));
-        // netty thread only STASHES the pose — it goes live at the next client tick start
-        // (latchTick). promoting it mid-tick had two evils: the ride glue and the collision
-        // clamp could see two different poses inside one player tick, and the render lerp
-        // started out of phase with the player's own xo->x lerp = 1st person micro-jitter
-        d.pendingPos = newPos;
-        d.pendingRot = newRot;
-        d.pendingServerTick = serverTick;
-        d.pendingAligned = aligned;
-        d.hasPending = true;
+        // no tick = no place on the timeline, so it is simply the newest truth: draw it from now on
+        if (serverTick <= 0L) {
+            long at = Math.max(1L, CLOCK.newest());
+            d.history.reset(new KenderPlayback.Pose(at, newPos, newRot, aligned));
+            return;
+        }
+        // only STASHED here; the pose goes live at a client tick START (latchTick), so the ride glue,
+        // the collision clamp and the render lerp all see one pose per player tick
+        if (d.history.add(new KenderPlayback.Pose(serverTick, newPos, newRot, aligned))) CLOCK.arrived(serverTick);
+        else KontraStutterMeter.arrived(true);
     }
 
     public static void seedSnapshotMotion(long id,long previousTick,float[] previousPos,float[] previousRot,
                                          long currentTick,float[] currentPos,float[] currentRot,boolean aligned) {
         KontraRenderData d=KONTRAS.get(id);
         if (d == null || previousTick > currentTick) return;
-        d.prevServerTick=d.authoritativePrevTick=previousTick;
-        d.currServerTick=d.authoritativeTick=currentTick;
+        d.prevServerTick=previousTick;
+        d.currServerTick=currentTick;
         d.prevPos=previousPos.clone(); d.prevRot=previousRot.clone();
         d.currPos=currentPos.clone(); d.currRot=currentRot.clone();
-        d.authoritativePrevPos=previousPos.clone(); d.authoritativePrevRot=previousRot.clone();
-        d.authoritativePos=currentPos.clone(); d.authoritativeRot=currentRot.clone();
+        if (aligned) d.alignedRotation = KhysShapeCache.gridRotation(currentRot);
         d.aligned=aligned;
-        d.hasPending=false;
-        d.poseQueue.clear(); // the full sync supersedes anything still queued
+        // the full sync supersedes anything heard before it
+        if (previousTick < currentTick)
+            d.history.reset(new KenderPlayback.Pose(previousTick, previousPos.clone(), previousRot.clone(), aligned),
+                new KenderPlayback.Pose(currentTick, currentPos.clone(), currentRot.clone(), aligned));
+        else d.history.reset(new KenderPlayback.Pose(currentTick, currentPos.clone(), currentRot.clone(), aligned));
+        if (currentTick > 0L) CLOCK.arrived(currentTick);
         d.lastUpdateNanos=d.renderStartNanos=System.nanoTime();
     }
 
-    // client tick START — both the kontra render lerp and the player's interpolation now
-    // run over the same tick window, and everything in this tick agrees on ONE pose
+    // client tick START: move the shared clock one tick and put every build at it. same tick for all of
+    // them, so a chassis and its wheels can never be drawn at different moments
     public static void latchTick() {
         if (KONTRAS.isEmpty()) return;
         long nowNs = System.nanoTime();
+        double tick = CLOCK.advance();
+        KontraStutterMeter.clock(CLOCK.starved(), CLOCK.snapped());
+        long shown = Double.isNaN(tick) ? 0L : (long) Math.floor(tick);
         for (KontraRenderData d : KONTRAS.values()) {
             d.invalidateExternalCache();
-            // one pose per client tick; a backlog beyond the limit is skipped, not stretched out
-            while (d.poseQueue.size() > MAX_QUEUED_POSES) {
-                d.poseQueue.pollFirst();
-                KontraStutterMeter.arrived(true);
-            }
-            Pose next = d.poseQueue.pollFirst();
-            if (next != null) {
-                d.pendingPos = next.pos();
-                d.pendingRot = next.rot();
-                d.pendingServerTick = next.tick();
-                d.pendingAligned = next.aligned();
-            }
-            float[] newPos = next != null ? next.pos() : null;
-            float[] newRot = next != null ? next.rot() : null;
-            d.hasPending = !d.poseQueue.isEmpty();
-            if (newPos == null || newRot == null) {
-                // only a build that is actually moving should have sent a pose this tick
-                if (!d.aligned && d.authoritativePos != null && d.authoritativePrevPos != null
-                        && Math.abs(d.authoritativePos[0] - d.authoritativePrevPos[0])
-                        + Math.abs(d.authoritativePos[1] - d.authoritativePrevPos[1])
-                        + Math.abs(d.authoritativePos[2] - d.authoritativePrevPos[2]) > 0.05f)
-                    KontraStutterMeter.latched(false, d.currServerTick, d.currServerTick);
-                long targetTick = Math.min(d.currServerTick + 1L, d.authoritativeTick + 2L);
-                if (!d.aligned && targetTick > d.currServerTick
-                        && d.authoritativeTick > d.authoritativePrevTick) {
-                    d.prevPos = d.currPos;
-                    d.prevRot = d.currRot;
-                    d.prevServerTick = d.currServerTick;
-                    d.currPos = predictPosition(d, targetTick);
-                    d.currRot = predictRotation(d, targetTick);
-                    d.currServerTick = targetTick;
-                } else {
-                    d.prevPos = d.currPos;
-                    d.prevRot = d.currRot;
-                }
-                continue;
-            }
-            d.aligned = d.pendingAligned;
-            if (d.pendingServerTick > d.authoritativeTick) {
-                d.authoritativePrevPos = d.authoritativePos;
-                d.authoritativePrevRot = d.authoritativeRot;
-                d.authoritativePrevTick = d.authoritativeTick;
-                d.authoritativePos = newPos;
-                d.authoritativeRot = newRot;
-                d.authoritativeTick = d.pendingServerTick;
-            }
             d.prevPos = d.currPos;
             d.prevRot = d.currRot;
             d.prevServerTick = d.currServerTick;
-            long targetTick = d.pendingServerTick <= d.currServerTick && !d.aligned
-                    ? Math.min(d.currServerTick + 1L, d.pendingServerTick + 2L)
-                    : d.pendingServerTick;
-            if (!d.aligned) KontraStutterMeter.latched(true, d.prevServerTick, targetTick);
-            d.currServerTick = targetTick;
-            d.currPos = targetTick == d.pendingServerTick ? newPos : predictPosition(d, targetTick);
-            d.currRot = targetTick == d.pendingServerTick ? newRot : predictRotation(d, targetTick);
+            KenderPlayback.Sample sample = d.history.sample(tick);
+            if (sample == null) continue;
+            d.currPos = sample.pos();
+            d.currRot = sample.rot();
+            if (sample.aligned()) d.alignedRotation = KhysShapeCache.gridRotation(d.currRot);
+            d.aligned = sample.aligned();
+            d.currServerTick = shown;
             d.lastUpdateNanos = nowNs;
             d.renderStartNanos = nowNs;
         }
-        tickBlockEntities();
+        KenderBodyBuckets.invalidate();
         tickBlockAnimations();
         refreshPhysicalBlockEntities();
     }
 
-    private static float[] predictPosition(KontraRenderData d, long targetTick) {
-        long ticks = d.authoritativeTick - d.authoritativePrevTick;
-        if (ticks <= 0L) return d.authoritativePos.clone();
-        float ahead = (targetTick - d.authoritativeTick) / (float)ticks;
-        return new float[]{
-            d.authoritativePos[0] + (d.authoritativePos[0] - d.authoritativePrevPos[0]) * ahead,
-            d.authoritativePos[1] + (d.authoritativePos[1] - d.authoritativePrevPos[1]) * ahead,
-            d.authoritativePos[2] + (d.authoritativePos[2] - d.authoritativePrevPos[2]) * ahead
-        };
-    }
-
-    private static float[] predictRotation(KontraRenderData d, long targetTick) {
-        long ticks = d.authoritativeTick - d.authoritativePrevTick;
-        if (ticks <= 0L) return d.authoritativeRot.clone();
-        float ahead = (targetTick - d.authoritativeTick) / (float)ticks;
-        float[] previous = d.authoritativePrevRot;
-        float[] current = d.authoritativeRot;
-        float dot = previous[0] * current[0] + previous[1] * current[1]
-                + previous[2] * current[2] + previous[3] * current[3];
-        float sign = dot < 0f ? -1f : 1f;
-        float x = current[0] + (current[0] - previous[0] * sign) * ahead;
-        float y = current[1] + (current[1] - previous[1] * sign) * ahead;
-        float z = current[2] + (current[2] - previous[2] * sign) * ahead;
-        float w = current[3] + (current[3] - previous[3] * sign) * ahead;
-        float length = (float)Math.sqrt(x * x + y * y + z * z + w * w);
-        if (!Float.isFinite(length) || length < 1.0e-6f) return current.clone();
-        return new float[]{x / length, y / length, z / length, w / length};
+    /**
+     * Grid block entities tick AFTER the world's entities, the same order vanilla uses. They used
+     * to tick at the start of the client tick: a Create bearing set its contraption's new angle,
+     * then the entity tick copied that into its previous angle, so the drawn angle had nothing to
+     * interpolate and the attached blocks jumped once per tick (owner report 2026-10-24).
+     */
+    public static void tickGridBlockEntities() {
+        tickBlockEntities();
     }
 
     private static void refreshPhysicalBlockEntities() {
@@ -562,46 +589,134 @@ public class KenderClientState {
         }
     }
 
+    // vanilla's density, in the body's frame: ClientLevel.animateTick takes 667 samples at radius 16
+    // and 667 at radius 32 around the player, each axis the difference of two uniform draws, so a
+    // block next to the player animates about 18% of ticks and one 20 blocks away almost never. the
+    // old pass drew n/8 random cells capped at 64 per body, so a stalactite on a big ship dripped a
+    // fraction of what the same farm drips on the ground. world samples under a body hit the empty
+    // chunk where its blocks used to be, so nothing is counted twice.
+    private static final int ANIMATE_SAMPLES = 667;
+    private static final double ANIMATE_REACH = 32 * Math.sqrt(3);
+
+    // Block.animateTick found by its parameters, not its name: the name is different in production mappings
+    private static final java.lang.reflect.Method BASE_ANIMATE_TICK = findBaseAnimateTick();
+    private static final Map<Class<?>, Boolean> ANIMATING_CLASSES = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static java.lang.reflect.Method findBaseAnimateTick() {
+        java.lang.reflect.Method found = null;
+        for (var m : Block.class.getDeclaredMethods()) {
+            var p = m.getParameterTypes();
+            if (m.getReturnType() == void.class && p.length == 4 && p[0] == BlockState.class
+                    && p[1] == net.minecraft.world.level.Level.class && p[2] == BlockPos.class
+                    && p[3] == net.minecraft.util.RandomSource.class) {
+                if (found != null) return null; // two candidates: can't tell, animate everything as before
+                found = m;
+            }
+        }
+        return found;
+    }
+
+    static boolean animates(BlockState state) {
+        if (state == null || state.isAir()) return false;
+        if (!state.getFluidState().isEmpty()) return true;
+        if (BASE_ANIMATE_TICK == null) return true;
+        return ANIMATING_CLASSES.computeIfAbsent(state.getBlock().getClass(), KenderClientState::overridesAnimateTick);
+    }
+
+    private static boolean overridesAnimateTick(Class<?> type) {
+        for (Class<?> c = type; c != null && c != Block.class; c = c.getSuperclass()) {
+            try {
+                c.getDeclaredMethod(BASE_ANIMATE_TICK.getName(), BASE_ANIMATE_TICK.getParameterTypes());
+                return true;
+            } catch (NoSuchMethodException ignored) {
+            } catch (Throwable unknown) {
+                return true; // when in doubt it animates, like before
+            }
+        }
+        return false;
+    }
+
     private static void tickBlockAnimations() {
         var mc = Minecraft.getInstance();
         var level = mc.level;
         var player = mc.player;
         if (level == null || player == null) return;
         var random = level.getRandom();
-        int budget = 256;
+        double eyeX = player.getX(), eyeY = player.getEyeY(), eyeZ = player.getZ();
         for (KontraRenderData grid : KONTRAS.values()) {
-            float[] pos=grid.currPos;
+            float[] pos=grid.currPos, rot=grid.currRot;
             Float radius=RADII.get(grid.id);
-            if (pos == null || radius == null) continue;
-            double dx=player.getX()-pos[0], dy=player.getY()-pos[1], dz=player.getZ()-pos[2];
-            double reach=radius+64.0;
+            if (pos == null || rot == null || radius == null || grid.states.length == 0) continue;
+            // 1334 random probes a tick per body in reach, and on a body of planks and iron none can ever hit
+            // anything that animates. that was 8 % of a client frame in a profile with one car nearby
+            if (!grid.mayAnimate()) continue;
+            double dx=eyeX-pos[0], dy=eyeY-pos[1], dz=eyeZ-pos[2];
+            double reach=radius+ANIMATE_REACH;
             if (dx*dx+dy*dy+dz*dz > reach*reach) continue;
-            int n=grid.states.length;
-            int trials=n/8;
-            if (random.nextInt(8) < n%8) trials++;
-            trials=Math.min(trials, Math.min(64, budget));
-            for (int i=0; i<trials; i++) {
-                int index=random.nextInt(n);
-                BlockState state=grid.states[index];
-                if (state == null || state.isAir()) continue;
-                BlockPos local=new BlockPos(grid.locals[index*3],
-                    grid.locals[index*3+1], grid.locals[index*3+2]);
-                try {
-                    inGrid(grid, () -> {
-                        BlockPos gridPos=grid.toGrid(local);
-                        state.getBlock().animateTick(state, level, gridPos, random);
-                        var fluid=state.getFluidState();
-                        if (!fluid.isEmpty()) fluid.animateTick(level, gridPos, random);
-                        return null;
-                    });
-                } catch (Throwable ex) {
-                    String key=state.getBlock()+":"+ex.getClass().getName();
-                    if (CLIENT_TICK_ERRORS.add(key))
-                        com.koper.koper_lib.coremod.KoperCore.LOGGER.error("[Kender] kontra animate tick failed for {}", state.getBlock(), ex);
-                }
-                if (--budget <= 0) return;
+            BlockPos centre = localCellNear(grid, eyeX, eyeY, eyeZ, pos, rot);
+            if (centre == null) continue;
+            BlockPos.MutableBlockPos probe = new BlockPos.MutableBlockPos();
+            try {
+                inGrid(grid, () -> {
+                    for (int i = 0; i < ANIMATE_SAMPLES; i++) {
+                        animateSample(grid, level, centre, 16, random, probe);
+                        animateSample(grid, level, centre, 32, random, probe);
+                    }
+                    return null;
+                });
+            } catch (Throwable ex) {
+                String key="animate:"+ex.getClass().getName();
+                if (CLIENT_TICK_ERRORS.add(key))
+                    com.koper.koper_lib.coremod.KoperCore.LOGGER.error("[Kender] kontra animate tick failed on body {}", grid.id, ex);
             }
         }
+    }
+
+    // one vanilla doAnimateTick sample, minus the marker and ambient particles (the world pass makes those)
+    private static void animateSample(KontraRenderData grid, net.minecraft.client.multiplayer.ClientLevel level,
+                                      BlockPos centre, int r, net.minecraft.util.RandomSource random,
+                                      BlockPos.MutableBlockPos probe) {
+        probe.set(centre.getX() + random.nextInt(r) - random.nextInt(r),
+            centre.getY() + random.nextInt(r) - random.nextInt(r),
+            centre.getZ() + random.nextInt(r) - random.nextInt(r));
+        BlockState state = grid.localMap.get(probe);
+        if (state == null || state.isAir()) return;
+        BlockPos gridPos = grid.toGrid(probe.immutable());
+        try {
+            state.getBlock().animateTick(state, level, gridPos, random);
+            var fluid = state.getFluidState();
+            if (fluid.isEmpty()) return;
+            fluid.animateTick(level, gridPos, random);
+            var drip = fluid.getDripParticle();
+            if (drip != null && random.nextInt(10) == 0) {
+                boolean watertight = state.isFaceSturdy(level, gridPos, net.minecraft.core.Direction.DOWN);
+                BlockPos below = gridPos.below();
+                ((com.koper.koper_lib.mixin.ClientLevelDripAccess) level)
+                    .koperlib$trySpawnDripParticles(below, level.getBlockState(below), drip, watertight);
+            }
+        } catch (Throwable ex) {
+            String key=state.getBlock()+":"+ex.getClass().getName();
+            if (CLIENT_TICK_ERRORS.add(key))
+                com.koper.koper_lib.coremod.KoperCore.LOGGER.error("[Kender] kontra animate tick failed for {}", state.getBlock(), ex);
+        }
+    }
+
+    // the body cell nearest a world point, with no "inside the body" limit: the animate pass samples
+    // around the player even when he stands beside the ship
+    static BlockPos localCellNear(KontraRenderData k, double px, double py, double pz, float[] p, float[] r) {
+        if (k.offsets.length < 3) return null;
+        double dx = px - p[0], dy = py - p[1], dz = pz - p[2];
+        double norm = Math.sqrt((double)r[0]*r[0] + (double)r[1]*r[1] + (double)r[2]*r[2] + (double)r[3]*r[3]);
+        if (!Double.isFinite(norm) || norm < 1e-12) return null;
+        double qx=-r[0]/norm, qy=-r[1]/norm, qz=-r[2]/norm, qw=r[3]/norm;
+        double tx=2*(qy*dz-qz*dy), ty=2*(qz*dx-qx*dz), tz=2*(qx*dy-qy*dx);
+        double lx=dx+qw*tx+qy*tz-qz*ty;
+        double ly=dy+qw*ty+qz*tx-qx*tz;
+        double lz=dz+qw*tz+qx*ty-qy*tx;
+        if (!Double.isFinite(lx) || !Double.isFinite(ly) || !Double.isFinite(lz)) return null;
+        // same key as localAtPoint: offsets are cell centres, so the nearest key is a round, not a floor
+        return new BlockPos((int)Math.round(lx + k.locals[0] - (double)k.offsets[0]),
+            (int)Math.round(ly + k.locals[1] - (double)k.offsets[1]), (int)Math.round(lz + k.locals[2] - (double)k.offsets[2]));
     }
 
     // server heartbeat landed: does our copy still hash the same? two bad beats in a row and we ask
@@ -642,21 +757,34 @@ public class KenderClientState {
         KontraRenderData old = KONTRAS.get(id);
         if (old == null) return;                       // no body yet — the spawn payload will carry it
         Integer at = old.indicesByLocal.get(local);
+        KoperRec.log("client-delta", () -> "body=" + id + " local=" + local.toShortString() + " hadCell=" + (at != null)
+            + " remove=" + removed + " state=" + Block.stateById(stateId));
         if (removed && at == null) return;             // already gone, nothing to do
+        if (!removed && at != null && applyDataOnly(old, id, local, at, stateId, ox, oy, oz, tag)) return;
+        if (old.states.length >= GIANT_BLOCKS && applyDeltaInPlace(old, id, local, at, stateId, ox, oy, oz, removed, tag)) return;
         int n = old.states.length;
         int size = removed ? n - 1 : (at != null ? n : n + 1);
         if (size <= 0) { remove(id); return; }
 
-        float[] offsets = new float[size * 3];
-        int[] locals = new int[size * 3];
-        int[] stateIds = new int[size];
+        // a giant out of spare slots gets a fresh batch while it's being rebuilt anyway
+        int spare = old.states.length >= GIANT_BLOCKS ? GIANT_SPARE_SLOTS : 0;
+        float[] offsets = new float[(size + spare) * 3];
+        int[] locals = new int[(size + spare) * 3];
+        int[] stateIds = new int[size + spare];
         int w = 0;
         for (int i = 0; i < n; i++) {
             if (at != null && i == at) continue;       // dropped or about to be rewritten at the end
+            if (old.states[i].isAir()) continue;
             System.arraycopy(old.offsets, i * 3, offsets, w * 3, 3);
             System.arraycopy(old.locals, i * 3, locals, w * 3, 3);
             stateIds[w] = Block.getId(old.states[i]);
             w++;
+        }
+        // spare cells sit on the body's own lattice so the fractional offset check stays uniform
+        if (spare > 0) for (int i = (removed ? w : w + 1) * 3; i < offsets.length; i += 3) {
+            offsets[i] = old.offsets[0] - old.locals[0];
+            offsets[i + 1] = old.offsets[1] - old.locals[1];
+            offsets[i + 2] = old.offsets[2] - old.locals[2];
         }
         if (!removed) {
             offsets[w*3] = ox; offsets[w*3+1] = oy; offsets[w*3+2] = oz;
@@ -666,13 +794,16 @@ public class KenderClientState {
 
         // null tags everywhere = the constructor loads no block entities at all, we hand ours over
         KontraRenderData fresh = new KontraRenderData(id, old.currPos.clone(), old.currRot.clone(),
-            offsets, stateIds, locals, new CompoundTag[size]);
+            offsets, stateIds, locals, new CompoundTag[size + spare]);
         fresh.blockEntities.putAll(old.blockEntities);
         fresh.localData.putAll(old.localData);
         fresh.blockEntities.remove(local);
         fresh.localData.remove(local);
+        fresh.localVersion = old.localVersion + 1;
         carryPose(old, fresh);
         KONTRAS.put(id, fresh);
+        KenderBodyBuckets.invalidate();
+        KontraHull.blockChanged(id, local);
 
         LOGICAL_STATES.remove(old.toGrid(local).asLong());
         LOGICAL_BLOCK_ENTITIES.remove(old.toGrid(local).asLong());
@@ -695,7 +826,7 @@ public class KenderClientState {
         }
 
         float maxR = 0f;
-        for (int i = 0; i < size; i++) {
+        for (int i = 0; i < size + spare; i++) {
             float x = offsets[i*3], y = offsets[i*3+1], z = offsets[i*3+2];
             float r = (float)Math.sqrt(x*x + y*y + z*z);
             if (r > maxR) maxR = r;
@@ -706,6 +837,102 @@ public class KenderClientState {
         STAMP_MISS.remove(id);
     }
 
+    // the same block at the same spot with only its data changed: a part's fuel or charge going down. that
+    // rebuilt every book of the body, rebaked its chunk and resent it to the client physics, once a second
+    // per burning part at best and every tick before (owner 2026-11-28, hitches on a parked ship). the data
+    // and the block entity are swapped in place. a block whose look is baked from its data (micro grids)
+    // or a cell that had no data yet takes the full path, those maps are read by the bakers
+    private static boolean applyDataOnly(KontraRenderData grid, long id, BlockPos local, int at, int stateId,
+                                         float ox, float oy, float oz, CompoundTag tag) {
+        BlockState state = grid.states[at];
+        if (Block.getId(state) != stateId) return false;
+        float[] offset = grid.offsetsByLocal.get(local);
+        if (offset == null || offset[0] != ox || offset[1] != oy || offset[2] != oz) return false;
+        if (com.koper.koper_lib.api.render.KenderLocalBlockRenderer.baker(state.getBlock()) != null) return false;
+        CompoundTag payload = tag == null ? null : com.koper.koper_lib.api.local.KoperLocalData.unpack(tag);
+        boolean hadData = grid.localData.containsKey(local);
+        if (payload != null && !hadData || payload == null && hadData) return false;
+        boolean hasEntity = grid.blockEntities.containsKey(local);
+        boolean tagEntity = tag != null && tag.contains("id");
+        if (hasEntity != tagEntity) return false;
+        if (payload != null) grid.localData.put(local, payload);
+        if (tagEntity) {
+            var lvl = Minecraft.getInstance().level;
+            if (lvl == null) return false;
+            BlockEntity be = BlockEntity.loadStatic(grid.toGrid(local), state, tag, lvl.registryAccess());
+            if (be == null) return false;
+            be.setLevel(lvl);
+            BlockEntity before = grid.blockEntities.put(local, be);
+            if (before != null) before.setRemoved();
+            LOGICAL_BLOCK_ENTITIES.put(grid.toGrid(local).asLong(), be);
+        }
+        grid.localVersion++;
+        return true;
+    }
+
+    // one block on a giant: every book takes one write. the path above rebuilds five hash maps of the whole
+    // body per block, a hitch per mined block on a titan. false = no spare slot left, take that path once
+    private static final int GIANT_BLOCKS = 2048;
+    private static final int GIANT_SPARE_SLOTS = 1024;
+
+    private static boolean applyDeltaInPlace(KontraRenderData grid, long id, BlockPos local, Integer at, int stateId,
+                                             float ox, float oy, float oz, boolean removed, CompoundTag tag) {
+        if (at == null && !removed && grid.freeSlots.isEmpty()) return false;
+        int index = at != null ? at : grid.freeSlots.popInt();
+        BlockPos key = local.immutable();
+        BlockState before = at != null ? grid.states[index] : null;
+        BlockState now = removed ? Blocks.AIR.defaultBlockState() : Block.stateById(stateId);
+
+        BlockEntity oldEntity = grid.blockEntities.remove(key);
+        if (oldEntity != null) oldEntity.setRemoved();
+        grid.localData.remove(key);
+        grid.localVersion++;
+        grid.shapeVersion++;
+        LOGICAL_BLOCK_ENTITIES.remove(grid.toGrid(key).asLong());
+        grid.stampCell(key.getX(), key.getY(), key.getZ(), before, now);
+        grid.states[index] = now;
+        grid.rustIds[index] = removed ? 0 : stateId;
+        if (removed) {
+            grid.localMap.remove(key);
+            grid.offsetsByLocal.remove(key);
+            grid.indicesByLocal.remove(key);
+            LOGICAL_STATES.remove(grid.toGrid(key).asLong());
+            grid.freeSlots.add(index);
+        } else {
+            grid.offsets[index * 3] = ox; grid.offsets[index * 3 + 1] = oy; grid.offsets[index * 3 + 2] = oz;
+            grid.locals[index * 3] = key.getX(); grid.locals[index * 3 + 1] = key.getY(); grid.locals[index * 3 + 2] = key.getZ();
+            grid.localMap.put(key, now);
+            grid.offsetsByLocal.put(key, new float[]{ox, oy, oz});
+            grid.indicesByLocal.put(key, index);
+            LOGICAL_STATES.put(grid.toGrid(key).asLong(), now);
+            if (tag != null) {
+                CompoundTag payload = com.koper.koper_lib.api.local.KoperLocalData.unpack(tag);
+                if (payload != null) grid.localData.put(key, payload);
+                var level = Minecraft.getInstance().level;
+                if (level != null && tag.contains("id")) {
+                    BlockEntity loaded = BlockEntity.loadStatic(grid.toGrid(key), now, tag, level.registryAccess());
+                    if (loaded != null) {
+                        loaded.setLevel(level);
+                        grid.blockEntities.put(key, loaded);
+                        LOGICAL_BLOCK_ENTITIES.put(grid.toGrid(key).asLong(), loaded);
+                    }
+                }
+            }
+            float reach = (float)Math.sqrt(ox*ox + oy*oy + oz*oz) + 1.5f;
+            if (reach > RADII.getOrDefault(id, 0f)) { RADII.put(id, reach); KenderBodyBuckets.invalidate(); }
+        }
+        grid.renderMasks[index] = 0;
+        grid.fluidMasks[index] = 0;
+        grid.rebuildRenderMasksAround(key);
+        KontraLightBook.invalidate(grid, index);
+        if (KontraLightSpill.changesPropagation(before, now))
+            KontraLightSpill.markDirty(grid);
+        grid.invalidateExternalCache();
+        KontraHull.cellChanged(id, key, index, before, now);
+        STAMP_MISS.remove(id);
+        return true;
+    }
+
     private static void carryPose(KontraRenderData from, KontraRenderData to) {
         to.prevPos = from.prevPos; to.prevRot = from.prevRot;
         to.currPos = from.currPos; to.currRot = from.currRot;
@@ -713,21 +940,10 @@ public class KenderClientState {
         to.currServerTick = from.currServerTick;
         to.lastUpdateNanos = from.lastUpdateNanos;
         to.renderStartNanos = from.renderStartNanos;
+        to.alignedRotation = from.alignedRotation;
         to.aligned = from.aligned;
         // Geometry changed, not the authority or the next client tick's queued pose.
-        to.authoritativePrevPos = from.authoritativePrevPos;
-        to.authoritativePrevRot = from.authoritativePrevRot;
-        to.authoritativePos = from.authoritativePos;
-        to.authoritativeRot = from.authoritativeRot;
-        to.authoritativePrevTick = from.authoritativePrevTick;
-        to.authoritativeTick = from.authoritativeTick;
-        to.pendingPos = from.pendingPos;
-        to.pendingRot = from.pendingRot;
-        to.pendingServerTick = from.pendingServerTick;
-        to.pendingAligned = from.pendingAligned;
-        to.hasPending = from.hasPending;
-        to.poseQueue.clear();
-        to.poseQueue.addAll(from.poseQueue);
+        to.history.copyFrom(from.history);
     }
 
     // one ask per kontra per ~5 heartbeats, whoever noticed the drift
@@ -752,13 +968,16 @@ public class KenderClientState {
     }
 
     public static void remove(long id) {
+        KontraTerrainLight.remove(id);
         KontraRenderData removed = KONTRAS.remove(id);
+        KenderBodyBuckets.invalidate();
         if (removed != null) {
             for (BlockPos local : removed.localMap.keySet())
                 LOGICAL_STATES.remove(removed.toGrid(local).asLong());
             for (BlockPos local : removed.blockEntities.keySet())
                 LOGICAL_BLOCK_ENTITIES.remove(removed.toGrid(local).asLong());
         }
+        KontraHull.drop(id);
         RADII.remove(id);
         STAMP_MISS.remove(id);
         GONE_MISS.remove(id);
@@ -767,7 +986,12 @@ public class KenderClientState {
         KenderBridge.remove(id); // free Rust geometry data
     }
     public static void clear() {
+        KontraTerrainLight.clear();
+        KontraHull.clear();
+        KhysDryHullClient.clear();
         KONTRAS.clear();
+        KenderBodyBuckets.invalidate();
+        CLOCK.reset();
         LOGICAL_STATES.clear();
         LOGICAL_BLOCK_ENTITIES.clear();
         PHYSICAL_BLOCK_ENTITIES.clear();
@@ -781,6 +1005,8 @@ public class KenderClientState {
     }
     public static boolean isEmpty()              { return KONTRAS.isEmpty(); }
     public static Collection<KontraRenderData> all() { return KONTRAS.values(); }
+
+    static float radiusOf(long id) { Float r = RADII.get(id); return r == null ? 8f : r; }
 
     private static final ThreadLocal<KontraRenderData> ACTIVE_GRID = new ThreadLocal<>();
 
@@ -798,7 +1024,16 @@ public class KenderClientState {
     }
 
     public static BlockEntity logicalBlockEntityAt(BlockPos gridPos) {
-        return LOGICAL_BLOCK_ENTITIES.get(gridPos.asLong());
+        return matchingBlockEntity(logicalBlockStateAt(gridPos), LOGICAL_BLOCK_ENTITIES.get(gridPos.asLong()));
+    }
+
+    public static BlockEntity ownedBlockEntity(KontraRenderData grid, BlockPos local) {
+        return matchingBlockEntity(grid.localMap.get(local), grid.blockEntities.get(local));
+    }
+
+    private static BlockEntity matchingBlockEntity(BlockState state, BlockEntity entity) {
+        return state != null && entity != null && !entity.isRemoved() && entity.isValidBlockState(state)
+            ? entity : null;
     }
 
     public static BlockEntity physicalBlockEntityAt(BlockPos worldPos) {
@@ -833,19 +1068,54 @@ public class KenderClientState {
         if (com.koper.koper_lib.config.KoperLibConfig.get().debugMode)
             com.koper.koper_lib.coremod.KoperCore.LOGGER.info("[GridDbg-C] beUpd kontra={} local={} be={}",
                 id, local, be != null ? be.getType() : "MISS");
-        if (be == null) {
-            // brand-new BE at this cell (piston move spawns PistonMovingBlockEntity into a cell that
-            // never had one) — loadStatic reads the type from the tag, EntityBlock path returns null here
+        if (tag.getBooleanOr(com.koper.koper_lib.physics.KontraGrid.PLACED_MARK, false)) {
+            // the full data right after a placement: a fresh instance, as vanilla's first load would make (KL-161)
             BlockState state = grid.localMap.get(local);
             if (state == null) return;
-            BlockEntity created = BlockEntity.loadStatic(grid.toGrid(local), state, tag, level.registryAccess());
-            if (created == null) return;
-            created.setLevel(level);
-            grid.blockEntities.put(local.immutable(), created);
+            CompoundTag clean = tag.copy();
+            clean.remove(com.koper.koper_lib.physics.KontraGrid.PLACED_MARK);
+            BlockEntity fresh = inGrid(grid, () -> BlockEntity.loadStatic(grid.toGrid(local), state, clean, level.registryAccess()));
+            if (fresh == null) {
+                com.koper.koper_lib.coremod.KoperCore.LOGGER.error("[Kender] block entity at {} on body {} would not load from its placed data", local, id);
+                return;
+            }
+            fresh.setLevel(level);
+            BlockEntity before = grid.blockEntities.put(local.immutable(), fresh);
+            if (before != null) before.setRemoved();
+            LOGICAL_BLOCK_ENTITIES.put(grid.toGrid(local).asLong(), fresh);
+            grid.localVersion++;
             return;
         }
-        be.loadWithComponents(net.minecraft.world.level.storage.TagValueInput.create(
-            net.minecraft.util.ProblemReporter.DISCARDING, level.registryAccess(), tag));
+        inGrid(grid, () -> {
+            BlockEntity updated = grid.blockEntities.get(local);
+            if (updated == null) {
+                BlockState state = grid.localMap.get(local);
+                if (state == null) return null;
+                updated = com.koper.koper_lib.api.khysics.blockentity.KhysBlockEntityUpdates.instantiate(
+                    tag, grid.toGrid(local), state);
+                if (updated == null) return null;
+                updated.setLevel(level);
+                grid.blockEntities.put(local.immutable(), updated);
+                LOGICAL_BLOCK_ENTITIES.put(grid.toGrid(local).asLong(), updated);
+            }
+            BLOCK_ENTITY_UPDATES.apply(updated, net.minecraft.world.level.storage.TagValueInput.create(
+                net.minecraft.util.ProblemReporter.DISCARDING, level.registryAccess(), tag));
+            return null;
+        });
+    }
+
+    // This instance already received the live packets and events while geometry was in flight.
+    static boolean retainStreamBlockEntity(long id, BlockPos local, BlockEntity live) {
+        KontraRenderData grid = KONTRAS.get(id);
+        if (grid == null || live == null || live.isRemoved()) return false;
+        BlockState state = grid.localMap.get(local);
+        BlockEntity fresh = grid.blockEntities.get(local);
+        if (state == null || !live.isValidBlockState(state)
+                || fresh != null && fresh.getType() != live.getType()) return false;
+        live.setBlockState(state);
+        grid.blockEntities.put(local.immutable(), live);
+        LOGICAL_BLOCK_ENTITIES.put(grid.toGrid(local).asLong(), live);
+        return true;
     }
 
     // replayed placement must keep the instance that already received lid/press events
@@ -868,6 +1138,12 @@ public class KenderClientState {
         }
     }
 
+    // state updates for a cell this client was never told about. each one is a server publishing out
+    // of order and costs a full body resync; tests and diagnostics read it, nothing else should
+    private static final java.util.concurrent.atomic.AtomicInteger UNKNOWN_KEY_UPDATES = new java.util.concurrent.atomic.AtomicInteger();
+
+    public static int unknownKeyUpdates() { return UNKNOWN_KEY_UPDATES.get(); }
+
     public static void updateBlockState(long id, BlockPos local, int stateId) {
         KontraRenderData grid = KONTRAS.get(id);
         if (grid == null) return;
@@ -888,22 +1164,31 @@ public class KenderClientState {
                 "[Kender] kontra {} nie zna local={} ({}), sasiedzi ktorych zna: [{}], blokow={}, prosze o resync",
                 id, local, Block.stateById(stateId).getBlock(),
                 znani.isEmpty() ? "ZADNYCH" : znani.toString().trim(), grid.states.length);
+            UNKNOWN_KEY_UPDATES.incrementAndGet();
             askResync(id);
             return;
         }
         BlockState state = Block.stateById(stateId);
+        BlockState stateBefore = grid.states[index];
+        grid.stampCell(local.getX(), local.getY(), local.getZ(), stateBefore, state);
         grid.states[index] = state;
         grid.localMap.put(local, state);
         grid.rebuildRenderMasksAround(local);
-        // a lamp went in or out — the whole own-light flood has to be redone, it's cheap and rare
-        KontraLightSpill.markDirty(grid);
+        if (stateBefore.canOcclude() != state.canOcclude()) grid.shapeVersion++;
+        KontraHull.cellChanged(id, local.immutable(), index, stateBefore, state);
+        if (KontraLightSpill.changesPropagation(stateBefore, state))
+            KontraLightSpill.markDirty(grid);
         LOGICAL_STATES.put(grid.toGrid(local).asLong(), state);
         BlockEntity be = grid.blockEntities.get(local);
         if (be != null) {
             // same predicate the server grid uses — a finished piston move swaps moving_piston for the
             // real block, the stale moving BE would keep ghost-rendering the head forever
             if (be.isValidBlockState(state)) be.setBlockState(state);
-            else { grid.blockEntities.remove(local); be.setRemoved(); }
+            else {
+                grid.blockEntities.remove(local);
+                LOGICAL_BLOCK_ENTITIES.remove(grid.toGrid(local).asLong());
+                be.setRemoved();
+            }
         }
         grid.rustIds[index] = stateId;
         grid.rustDirty = true;
@@ -915,6 +1200,7 @@ public class KenderClientState {
         for (KontraRenderData k : KONTRAS.values()) {
             if (!k.rustDirty) continue;
             k.rustDirty = false;
+            if (k.states.length >= GIANT_BLOCKS) continue; // this mesh serves the instanced path, a giant bakes its own
             KenderBridge.setBlocks(k.id, k.offsets, k.rustIds);
             KenderBridge.markDirty(k.id);
         }
@@ -933,11 +1219,10 @@ public class KenderClientState {
     public static <T> T outsideGrid(Supplier<T> action) {
         KontraRenderData old = ACTIVE_GRID.get();
         ACTIVE_GRID.remove();
-        boolean bypass = KoperPhys.CLIENT_BLOCK_LOOKUP_BYPASS.get();
-        KoperPhys.CLIENT_BLOCK_LOOKUP_BYPASS.set(true);
+        var lookupBypass = KhysScope.CLIENT_BLOCK_LOOKUP_BYPASS.enter();
         try { return action.get(); }
         finally {
-            KoperPhys.CLIENT_BLOCK_LOOKUP_BYPASS.set(bypass);
+            lookupBypass.close();
             if (old != null) ACTIVE_GRID.set(old);
         }
     }
@@ -962,6 +1247,17 @@ public class KenderClientState {
     }
 
     public static double[] boundGridPointToWorld(KontraRenderData grid, double x, double y, double z) {
+        return boundGridPointAt(grid, x, y, z, grid.currPos, grid.currRot);
+    }
+
+    /** Same point, but in the pose the body is drawn at this frame. Anything drawn on the body uses this. */
+    public static double[] boundGridPointToRender(KontraRenderData grid, double x, double y, double z, long nowNs) {
+        float[] pos = renderPos(grid, nowNs);
+        float[] rot = renderRot(grid, nowNs);
+        return boundGridPointAt(grid, x, y, z, pos == null ? null : pos.clone(), rot == null ? null : rot.clone());
+    }
+
+    private static double[] boundGridPointAt(KontraRenderData grid, double x, double y, double z, float[] pos, float[] rot) {
         double lx=x-grid.gridAnchor.getX()-0.5, ly=y-grid.gridAnchor.getY()-0.5, lz=z-grid.gridAnchor.getZ()-0.5;
         double best=Double.POSITIVE_INFINITY;
         BlockPos nearest=null;
@@ -971,12 +1267,12 @@ public class KenderClientState {
             double distance=dx*dx+dy*dy+dz*dz;
             if (distance < best) { best=distance; nearest=entry.getKey(); nearestOffset=entry.getValue(); }
         }
-        if (nearest == null || nearestOffset == null || grid.currPos == null || grid.currRot == null)
+        if (nearest == null || nearestOffset == null || pos == null || rot == null)
             return null;
         float ox=nearestOffset[0]+(float)(lx-nearest.getX());
         float oy=nearestOffset[1]+(float)(ly-nearest.getY());
         float oz=nearestOffset[2]+(float)(lz-nearest.getZ());
-        float[] world=KoperPhys.localToWorld(ox, oy, oz, grid.currPos, grid.currRot);
+        float[] world=KoperPhys.localToWorld(ox, oy, oz, pos, rot);
         return new double[]{world[0],world[1],world[2]};
     }
 
@@ -1011,8 +1307,7 @@ public class KenderClientState {
 
     public static BlockEntity gridBlockEntity(KontraRenderData grid, Level level, BlockPos gridPos) {
         BlockPos local = grid.toLocal(gridPos);
-        BlockEntity own = grid.blockEntities.get(local);
-        if (own != null) return own;
+        if (grid.localMap.containsKey(local)) return ownedBlockEntity(grid, local);
         ClientExternal external = externalCell(grid, level, local);
         return external.state().isAir() ? null : outsideGrid(() -> level.getBlockEntity(external.pos()));
     }
@@ -1144,7 +1439,7 @@ public class KenderClientState {
 
     private static BlockState getClientBlockStateAt(BlockPos worldPos, long nowNs) {
         if (KONTRAS.isEmpty()) return null;
-        for (KontraRenderData k : KONTRAS.values()) {
+        for (KontraRenderData k : KenderBodyBuckets.near(worldPos.getX() + 0.5, worldPos.getY() + 0.5, worldPos.getZ() + 0.5)) {
             float[] p = renderPos(k, nowNs);
             float[] r = renderRot(k, nowNs);
             if (p == null || r == null) continue;
@@ -1156,11 +1451,50 @@ public class KenderClientState {
         return null;
     }
 
+    // a body holding fluid near a world box, under this tick's pose
+    public static boolean bodyFluidNear(double x0, double y0, double z0, double x1, double y1, double z1) {
+        if (KONTRAS.isEmpty()) return false;
+        double cx = (x0 + x1) * 0.5, cy = (y0 + y1) * 0.5, cz = (z0 + z1) * 0.5;
+        double half = Math.sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0) + (z1 - z0) * (z1 - z0)) * 0.5;
+        for (KontraRenderData k : KenderBodyBuckets.withFluid()) {
+            float[] p = phasePos(k);
+            if (p == null || k.states == null) continue;
+            if (!com.koper.koper_lib.physics.KhysBodyFluids.holdsFluid(k.states, java.util.Arrays.asList(k.states))) continue;
+            Float radius = RADII.get(k.id);
+            double r = (radius == null ? 8.0 : radius) + half + 1.0;
+            double dx = cx - p[0], dy = cy - p[1], dz = cz - p[2];
+            if (dx * dx + dy * dy + dz * dz <= r * r) return true;
+        }
+        return false;
+    }
+
+    // body poses step forward at the START of a client tick, entities move after that and this turns true at
+    // the END. an entity's own reads during its tick (its fluid check, a click) must use the pose it stood
+    // in: the previous one until entities moved, the current one after
+    public static volatile boolean entitiesMoved = false;
+    public static float[] phasePos(KontraRenderData k) { return !entitiesMoved && k.prevPos != null ? k.prevPos : k.currPos; }
+    public static float[] phaseRot(KontraRenderData k) { return !entitiesMoved && k.prevRot != null ? k.prevRot : k.currRot; }
+
+    // the body block at a world cell under the pose of the tick entities are in
+    public static BlockState tickBlockStateAt(BlockPos worldPos) {
+        if (KONTRAS.isEmpty()) return null;
+        for (KontraRenderData k : KenderBodyBuckets.near(worldPos.getX() + 0.5, worldPos.getY() + 0.5, worldPos.getZ() + 0.5)) {
+            float[] p = phasePos(k), r = phaseRot(k);
+            if (p == null || r == null) continue;
+            BlockPos local = localAtWorldCell(k, worldPos, p, r);
+            BlockState bs = local != null ? k.localMap.get(local) : null;
+            if (bs != null) return bs;
+        }
+        return null;
+    }
+
+    public static boolean anyBodies() { return !KONTRAS.isEmpty(); }
+
     // solid-block lookup for BlockCollisions (KontraSolidBook.CLIENT). uses the CURRENT server
     // transform, not the render lerp — collision has to agree with the server, not the eye candy
     public static BlockState alignedSolidAt(BlockPos worldPos) {
         if (KONTRAS.isEmpty()) return null;
-        for (KontraRenderData k : KONTRAS.values()) {
+        for (KontraRenderData k : KenderBodyBuckets.near(worldPos.getX() + 0.5, worldPos.getY() + 0.5, worldPos.getZ() + 0.5)) {
             if (!k.aligned) continue;
             float[] p = k.currPos;
             float[] r = k.currRot;
@@ -1172,12 +1506,70 @@ public class KenderClientState {
         return null;
     }
 
+    /** Id of the parked, grid-aligned body that fills this world cell, 0 when none does. */
+    public static long alignedOwnerAt(BlockPos worldPos) {
+        if (KONTRAS.isEmpty()) return 0L;
+        for (KontraRenderData k : KenderBodyBuckets.near(worldPos.getX() + 0.5, worldPos.getY() + 0.5, worldPos.getZ() + 0.5)) {
+            if (!k.aligned) continue;
+            float[] p = k.currPos;
+            float[] r = k.currRot;
+            if (p == null || r == null) continue;
+            BlockPos local = localAtWorldCell(k, worldPos, p, r);
+            if (local != null && k.localMap.get(local) != null) return k.id;
+        }
+        return 0L;
+    }
+
+    // is any body's bounding sphere within reach of this vertical segment (x, z, from y0 up to y1)? the cheap
+    // question a per-entity, per-frame caller asks first, so 100+ parked bodies cost one pass and no cell lookups
+    public static boolean anyBodyNearColumn(double x, double y0, double y1, double z, double reach) {
+        if (KONTRAS.isEmpty()) return false;
+        for (KontraRenderData k : KONTRAS.values()) {
+            float[] p = k.currPos;
+            if (p == null) continue;
+            Float radius = RADII.get(k.id);
+            double r = (radius == null ? 8.0 : radius) + reach;
+            double dx = x - p[0], dz = z - p[2];
+            double dy = p[1] < y0 ? y0 - p[1] : p[1] > y1 ? p[1] - y1 : 0;
+            if (dx * dx + dy * dy + dz * dz <= r * r) return true;
+        }
+        return false;
+    }
+
+    // the block a kontra holds in this world cell at its current transform, aligned or not. for gameplay
+    // reads the client has to answer itself (climbing), never for drawing
+    public static BlockState currentStateAt(BlockPos worldPos) {
+        if (KONTRAS.isEmpty()) return null;
+        for (KontraRenderData k : KenderBodyBuckets.near(worldPos.getX() + 0.5, worldPos.getY() + 0.5, worldPos.getZ() + 0.5)) {
+            float[] p = k.currPos, r = k.currRot;
+            if (p == null || r == null) continue;
+            BlockPos local = localAtWorldCell(k, worldPos, p, r);
+            BlockState bs = local != null ? k.localMap.get(local) : null;
+            if (bs != null) return bs;
+        }
+        return null;
+    }
+
+    // the block holding this very point. a world cell on a turned or moving body can have its middle in the
+    // neighbour of the block the point is in
+    public static BlockState currentStateAt(net.minecraft.world.phys.Vec3 at) {
+        if (KONTRAS.isEmpty()) return null;
+        for (KontraRenderData k : KenderBodyBuckets.near(at.x, at.y, at.z)) {
+            float[] p = k.currPos, r = k.currRot;
+            if (p == null || r == null) continue;
+            BlockPos local = localAtPoint(k, at.x, at.y, at.z, p, r);
+            BlockState bs = local != null ? k.localMap.get(local) : null;
+            if (bs != null) return bs;
+        }
+        return null;
+    }
+
     // same walk as above but answering with the SHAPE. has to exist or the client keeps using the
     // state shape (empty for a micro block) while the server uses the real cells, and you get
     // rubber-banded off a parked lift
     public static java.util.List<net.minecraft.world.phys.AABB> alignedShapeAt(BlockPos worldPos) {
         if (KONTRAS.isEmpty()) return null;
-        for (KontraRenderData k : KONTRAS.values()) {
+        for (KontraRenderData k : KenderBodyBuckets.near(worldPos.getX() + 0.5, worldPos.getY() + 0.5, worldPos.getZ() + 0.5)) {
             if (!k.aligned) continue;
             float[] p = k.currPos;
             float[] r = k.currRot;
@@ -1185,7 +1577,7 @@ public class KenderClientState {
             BlockPos local = localAtWorldCell(k, worldPos, p, r);
             BlockState bs = local != null ? k.localMap.get(local) : null;
             if (bs == null) continue;
-            return com.koper.koper_lib.physics.shape.KhysShapeCache.get(bs, k.localData.get(local));
+            return KhysShapeCache.inWorldAxes(KhysShapeCache.get(bs, k.localData.get(local)), k.alignedRotation);
         }
         return null;
     }

@@ -1,0 +1,4 @@
+{
+  "death.attack.koperlib.kontraImpact": "%1$s was hit by a moving machine",
+  "death.attack.koperlib.kontraImpact.player": "%1$s was hit by a moving machine while fighting %2$s"
+}

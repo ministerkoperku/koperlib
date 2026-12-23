@@ -110,6 +110,49 @@ class BedrockPaczkomatTest {
     }
 
     @Test
+    void corruptArchiveDoesNotBlockOtherAddons(@TempDir Path fullpacks) throws Exception {
+        Files.writeString(fullpacks.resolve("aaa_broken.mcpack"), "not a zip");
+        Files.write(fullpacks.resolve("valid.mcpack"), zipOf(sample().resolve("BP")));
+        assertDoesNotThrow(() -> BedrockPaczkomat.przerob(fullpacks, List.of(fullpacks)));
+        assertTrue(Files.isRegularFile(fullpacks.resolve("valid_bedrock/items/zap_wand.json")));
+    }
+
+    @Test
+    void malformedManifestDoesNotBlockOtherAddons(@TempDir Path fullpacks) throws Exception {
+        Path broken = Files.createDirectories(fullpacks.resolve("aaa_broken"));
+        Files.writeString(broken.resolve("manifest.json"),
+            "{\"header\":{\"uuid\":\"broken\"},\"modules\":{}}");
+        Files.write(fullpacks.resolve("valid.mcpack"), zipOf(sample().resolve("BP")));
+        assertDoesNotThrow(() -> BedrockPaczkomat.przerob(fullpacks, List.of(fullpacks)));
+        assertTrue(Files.isRegularFile(fullpacks.resolve("valid_bedrock/items/zap_wand.json")));
+    }
+
+    @Test
+    void changedMergedSubpackInvalidatesConversion(@TempDir Path fullpacks, @TempDir Path merged) throws Exception {
+        try (Stream<Path> files = Files.walk(sample().resolve("RP"))) {
+            for (Path source : files.filter(Files::isRegularFile).toList()) {
+                Path target = merged.resolve(sample().resolve("RP").relativize(source));
+                Files.createDirectories(target.getParent());
+                Files.copy(source, target);
+            }
+        }
+        Path texture = merged.resolve("textures/items/zap_wand.png");
+        Path stamp = merged.resolve(".bedrock_stamp");
+        Files.writeString(stamp, "same-archive|first-subpack");
+        assertEquals("variant_bedrock", BedrockPaczkomat.zrob(fullpacks, "variant", sample().resolve("BP"), merged, "same-archive"));
+        Path converted = fullpacks.resolve("variant_bedrock/assets/kbt/textures/item/zap_wand.png");
+        assertArrayEquals(Files.readAllBytes(texture), Files.readAllBytes(converted));
+
+        byte[] changed = Files.readAllBytes(merged.resolve("textures/blocks/glow_crate.png"));
+        assertFalse(java.util.Arrays.equals(changed, Files.readAllBytes(texture)));
+        Files.delete(texture);
+        Files.write(texture, changed);
+        Files.writeString(stamp, "same-archive|second-subpack");
+        BedrockPaczkomat.zrob(fullpacks, "variant", sample().resolve("BP"), merged, "same-archive");
+        assertArrayEquals(changed, Files.readAllBytes(converted), "selected subpack must reach the converted textures");
+    }
+
+    @Test
     void detection() throws Exception {
         assertTrue(BedrockPaczkomat.isBedrockDir(sample()));
         assertTrue(BedrockPaczkomat.isBedrockDir(sample().resolve("BP")));

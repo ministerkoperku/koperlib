@@ -15,6 +15,17 @@ public class KoperLibDirectories {
         createDir(FULLPACKS.toFile());
     }
 
+    // a file under dir, or null when the typed name would land anywhere else
+    public static Path inside(Path dir, String name) {
+        try {
+            Path base = dir.toAbsolutePath().normalize();
+            Path file = base.resolve(name).normalize();
+            return file.startsWith(base) && !file.equals(base) ? file : null;
+        } catch (java.nio.file.InvalidPathException bad) {
+            return null;
+        }
+    }
+
     private static void createDir(File file) {
         if (!file.exists()) {
             file.mkdirs();

@@ -24,6 +24,7 @@ public final class KontraMotionClient {
         if (p.body()==0) {
             pending=null;
             var mind=KontraGlue.mind(mc.player);
+            com.koper.koper_lib.physics.carry.KhysCarryTrace.event(true,"session-left",mc.player.getId(),0,"deck "+mind.deckId);
             KontraGlue.release(mc.player,mind,"server-frame-left",false);
             mind.ghostX=p.linearVelocity().x/20;mind.ghostY=p.linearVelocity().y/20;mind.ghostZ=p.linearVelocity().z/20;
             return;
@@ -35,21 +36,44 @@ public final class KontraMotionClient {
         var mc=Minecraft.getInstance();
         var p=pending;
         if (p==null || mc.player==null || !mc.player.level().dimension().identifier().toString().equals(p.dimension())) return;
+        // riding something that is not a seat (a boat or a turret on a deck): that vehicle places the player
+        // every tick. the session's spot on the body fought it, the player jumped between the two
+        var vehicle=mc.player.getVehicle();
+        if (vehicle!=null && !(vehicle instanceof com.koper.koper_lib.physics.KontraSeat)) { pending=null; return; }
+        // a seat exit's spot comes before the packet that takes the player off the seat; applied now the seat
+        // would put the player straight back, so it waits until they are off
+        if (vehicle!=null && p.correction()) return;
         var frame=frame(p.body());
         if (frame==null) return; // geometry can arrive in fragments; wait rather than move into an absent hull
         {
-            mc.player.setPos(frame.toWorld(p.local()));
             var mind=KontraGlue.mind(mc.player);
-            mind.deckId=p.body(); mind.basePos=null; mind.baseRot=null;
+            Vec3 own=frame.toLocal(mc.player.position());
+            // a new session starts from where the server last heard of the player, which on a moving body is
+            // ticks behind. a client already riding this body keeps its own spot and reports it; the server
+            // takes it if it fits its replay, and only a real disagreement comes back as a correction
+            boolean keep=!initialized && !p.correction() && mind.deckId!=0 && KontraGlue.inCarryZone(mc.player,p.body(),mc.player.position());
+            Vec3 local=keep?own:p.local();
+            var target=frame.toWorld(local);
+            com.koper.koper_lib.physics.carry.KhysCarryTrace.event(true,keep?"session-init-kept":p.correction()?"session-correction":"session-init",
+                mc.player.getId(),mc.player.position().distanceTo(target),
+                String.format(java.util.Locale.ROOT,"epoch %d seq %d server local (%.2f %.2f %.2f) client local (%.2f %.2f %.2f)",
+                    p.epoch(),p.sequence(),p.local().x,p.local().y,p.local().z,own.x,own.y,own.z));
+            mc.player.setPos(target);
+            // the frame the player was just put in is the base of the next carry. clearing it skipped the
+            // carry for one tick after every correction: a tick of travel behind, 2 blocks at 40 blocks/s
+            var o=frame.origin(); var q=frame.rotation();
+            mind.deckId=p.body();
+            mind.basePos=new float[]{(float)o.x,(float)o.y,(float)o.z};
+            mind.baseRot=new float[]{(float)q.x,(float)q.y,(float)q.z,(float)q.w};
             boolean first=!initialized;
             initialized=true; pending=null;
             if(first && ClientPlayNetworking.canSend(KontraMotionPayload.TYPE))
-                ClientPlayNetworking.send(new KontraMotionPayload(p.body(),p.dimension(),p.epoch(),++sequence,p.local(),mc.player.getYRot(),mc.player.getXRot()));
+                ClientPlayNetworking.send(new KontraMotionPayload(p.body(),p.dimension(),p.epoch(),++sequence,local,mc.player.getYRot(),mc.player.getXRot()));
         }
     }
     public static boolean managed(LocalPlayer p) {
         return initialized && session!=null && session.body()!=0 && session.dimension().equals(p.level().dimension().identifier().toString())
-            && session.body()==KontraGlue.mind(p).deckId && !p.isPassenger() && !p.getAbilities().flying
+            && KontraGlue.mind(p).deckId!=0 && !p.isPassenger()
             && frame(session.body())!=null && ClientPlayNetworking.canSend(KontraMotionPayload.TYPE);
     }
     public static boolean fast(net.minecraft.world.entity.Entity e) {

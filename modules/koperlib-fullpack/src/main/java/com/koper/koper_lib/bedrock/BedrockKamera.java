@@ -122,6 +122,15 @@ public final class BedrockKamera {
         patrzNaEntity = -1;
     }
 
+    // a cutscene cut short by leaving kept the view and the movement keys locked in the next world
+    public static void clear() {
+        puscic(Minecraft.getInstance());
+        przed = null;
+        shakeStrength = 0;
+        fadeIn = fadeHold = fadeOut = 0;
+        cameraLocked = movementLocked = false;
+    }
+
     private static float shakeStrength;
     private static long shakeEnd;
     private static boolean shakeRotational;

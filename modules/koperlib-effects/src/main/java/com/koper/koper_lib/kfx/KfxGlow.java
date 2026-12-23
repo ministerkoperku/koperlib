@@ -37,8 +37,9 @@ public final class KfxGlow {
 
     private KfxGlow() {}
 
-    // null when the pipeline could not be built; the error is logged once and particles still draw
-    static RenderType type() {
+    // null when the pipeline could not be built; the error is logged once and particles still draw.
+    // public for other additive light that must not clip itself where it overlaps (a mod's searchlight)
+    public static RenderType type() {
         if (type != null || broken) return type;
         try {
             RenderPipeline src = RenderPipelines.LIGHTNING;
@@ -64,7 +65,9 @@ public final class KfxGlow {
                 else b.withUnusedColorTargetState(i);
             }
             b.withPushConstantSize(src.pushConstantSize());
-            RenderSetup setup = RenderSetup.builder(b.build()).sortOnUpload().createRenderSetup();
+            RenderPipeline glow = b.build();
+            mapForIris(src, glow);
+            RenderSetup setup = RenderSetup.builder(glow).sortOnUpload().createRenderSetup();
             var create = RenderType.class.getDeclaredMethod("create", String.class, RenderSetup.class);
             create.setAccessible(true);
             type = (RenderType) create.invoke(null, "koper_kfx_glow", setup);
@@ -74,6 +77,19 @@ public final class KfxGlow {
                 "[KFX] glow halos do not work: can't build the additive glow render type, particles draw without halos", e);
         }
         return type;
+    }
+
+    // Iris skips every world draw whose pipeline it does not know, so with a shader pack on all sparks and halos
+    // were gone. ours is lightning without the depth write and takes over lightning's place in the pack
+    private static void mapForIris(RenderPipeline known, RenderPipeline ours) {
+        if (!net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("iris")) return;
+        try {
+            Class.forName("net.irisshaders.iris.pipeline.IrisPipelines")
+                .getMethod("copyPipeline", RenderPipeline.class, RenderPipeline.class).invoke(null, known, ours);
+        } catch (ReflectiveOperationException | LinkageError e) {
+            com.koper.koper_lib.coremod.KoperCore.LOGGER.warn(
+                "[KFX] this Iris does not take our glow pipeline, sparks and halos are missing while a shader pack is on", e);
+        }
     }
 
     static void setCamera(org.joml.Vector3fc left, org.joml.Vector3fc up) {

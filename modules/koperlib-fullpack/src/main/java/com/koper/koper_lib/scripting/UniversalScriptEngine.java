@@ -157,13 +157,28 @@ public class UniversalScriptEngine {
         if (known != null) return known;
         // not computeIfAbsent: the install below runs lua, and lua that reaches back into this map
         // from inside the mapping function breaks a HashMap
-        long h = RustBridge.scriptCreateVm();
+        KoperMeta meta = PackApi.metaFor(namespace);
+        PackApi.Sandbox sandbox = PackApi.sandboxFor(meta);
+        if (sandbox == PackApi.Sandbox.REFUSED) {
+            // a 0 handle makes every script of the pack skip with one warning each, which is the point
+            KoperLib.LOGGER.error("[Script] {} wants Lua outside the sandbox and trustFullpacks is off, so its scripts do not run. "
+                + "Set trustFullpacks to true in config/koperlib/fullpack.json if you trust it.", namespace);
+            PACK_VMS.put(namespace, 0L);
+            PackApi.tellOperators(cachedServer);
+            return 0L;
+        }
+        long h = RustBridge.scriptCreateVm(sandbox == PackApi.Sandbox.INSIDE);
         if (h != 0) KoperLib.LOGGER.debug("[Script] Created VM for: {}", namespace);
         else        KoperLib.LOGGER.error("[Script] Failed to create VM for: {}", namespace);
         PACK_VMS.put(namespace, h);
         if (h != 0) {
+            if (sandbox == PackApi.Sandbox.OUTSIDE)
+                KoperLib.LOGGER.warn("[Script] {} runs Lua OUTSIDE the sandbox (trustFullpacks is on)", namespace);
             String addonInstall = LuaAddonRegistry.installAllScript();
             if (!addonInstall.isBlank()) RustBridge.scriptExec(h, addonInstall);
+            // gate after the java modules are in, so their experimental functions get gated too
+            RustBridge.scriptSetPolicy(h, PackApi.policyJson(meta, namespace));
+            PackApi.tellOperators(cachedServer);
         }
         return h;
     }
@@ -173,7 +188,10 @@ public class UniversalScriptEngine {
         if (script.isBlank()) return;
         try (Guard guard = Guard.enter()) {
             for (long handle : liveVms()) {
-                if (handle != 0L && !retired(handle)) RustBridge.scriptExec(handle, script);
+                if (handle != 0L && !retired(handle)) {
+                    RustBridge.scriptExec(handle, script);
+                    RustBridge.scriptRegate(handle);
+                }
             }
         }
     }
@@ -335,7 +353,7 @@ public class UniversalScriptEngine {
             }
             sb.append("}\n");
 
-            sb.append("koper.events.fire(\"gui:").append(action).append("\", {")
+            sb.append("koper.events.fire(\"gui:").append(luaStr(action)).append("\", {")
               .append("gui=\"").append(luaStr(guiId)).append("\",")
               .append("widget=\"").append(luaStr(widget)).append("\",")
               .append("value=").append(value).append(",")
@@ -387,6 +405,47 @@ public class UniversalScriptEngine {
                 if (!RustBridge.scriptExec(vmHandle, sb.toString()))
                     KoperLib.LOGGER.debug("[ScriptCmd] handler error for {}", commandId);
 
+                if (!RustBridge.isUpcallActive()) {
+                    String cmds = RustBridge.scriptDrainCommands(vmHandle);
+                    if (!cmds.isEmpty()) ScriptCommandDispatcher.dispatch(cmds, new Object[]{ player });
+                }
+            }
+        }
+    }
+
+    // the wheel with Ctrl or Alt on a pack item with "scroll": true. goes to the vm of each of the item's
+    // scripts as koper.events "item:scroll", the same way gui clicks do, so no new handler name is needed
+    public static void fireItemScroll(net.minecraft.server.level.ServerPlayer player,
+                                      com.koper.koper_lib.network.ItemScrollPayload scroll) {
+        if (player == null) return;
+        var itemId = net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(player.getMainHandItem().getItem());
+        var data = com.koper.koper_lib.loader.ContentRegistry.getItemData(itemId);
+        if (data == null || !data.scroll) return;
+        java.util.List<String> scripts = new java.util.ArrayList<>(data.scripts);
+        if (scripts.isEmpty()) scripts.add(itemId.toString());   // a script bound by file name
+        try (Guard guard = Guard.enter()) {
+            java.util.Set<Long> done = new java.util.HashSet<>();
+            for (String scriptId : scripts) {
+                if (FAILED_SCRIPTS.contains(scriptId)) continue;
+                loadScript(scriptId);
+                if (resolveScriptPath(scriptId) == null) continue;
+                long vmHandle = PACK_VMS.getOrDefault(extractNamespace(scriptId), 0L);
+                if (vmHandle == 0 || !done.add(vmHandle)) continue;
+                StringBuilder sb = INVOKE_BUF.get();
+                sb.setLength(0);
+                appendWorld(sb);
+                sb.append("koper._ctx = {}\n");
+                appendEntitySetup(sb, "_kp", player);
+                sb.append("koper._ctx.player = _kp\n");
+                sb.append("koper.events.fire(\"item:scroll\", {")
+                  .append("item=\"").append(luaStr(itemId.toString())).append("\",")
+                  .append("delta=").append(scroll.delta()).append(",")
+                  .append("ctrl=").append(scroll.ctrl()).append(",")
+                  .append("shift=").append(scroll.shift()).append(",")
+                  .append("alt=").append(scroll.alt()).append(",")
+                  .append("player=_kp})\n");
+                if (!RustBridge.scriptExec(vmHandle, sb.toString()))
+                    KoperLib.LOGGER.debug("[Script] item:scroll handler error in: {}", scriptId);
                 if (!RustBridge.isUpcallActive()) {
                     String cmds = RustBridge.scriptDrainCommands(vmHandle);
                     if (!cmds.isEmpty()) ScriptCommandDispatcher.dispatch(cmds, new Object[]{ player });
@@ -475,6 +534,59 @@ public class UniversalScriptEngine {
         }
     }
 
+    /** koper.later / koper.every clock. One native call per pack VM per tick; idle VMs return at once. */
+    public static void tickTimers(net.minecraft.server.MinecraftServer server) {
+        if (PACK_VMS.isEmpty() || server == null) return;
+        net.minecraft.server.level.ServerLevel overworld = server.overworld();
+        long time = overworld != null ? overworld.getGameTime() : 0L;
+        boolean day = overworld == null || overworld.getDefaultClockTime() % 24000 < 12000;
+        try (Guard guard = Guard.enter()) {
+            for (long vmHandle : liveVms()) {
+                if (vmHandle == 0L || retired(vmHandle)) continue;
+                RustBridge.scriptTick(vmHandle, time, day);
+                if (!RustBridge.isUpcallActive()) {
+                    String cmds = RustBridge.scriptDrainCommands(vmHandle);
+                    if (!cmds.isEmpty()) ScriptCommandDispatcher.dispatch(cmds, new Object[0]);
+                }
+            }
+        }
+    }
+
+    /**
+     * A "before" world event. Every pack hears it; true when any listener set {@code e.cancel = true},
+     * and the caller then stops the action.
+     */
+    public static boolean fireCancellable(String what, net.minecraft.server.level.ServerPlayer player,
+                                          java.util.Map<String, String> bits) {
+        if (what == null || player == null || PACK_VMS.isEmpty()) return false;
+        boolean cancelled = false;
+        try (Guard guard = Guard.enter()) {
+            for (long vmHandle : liveVms()) {
+                if (vmHandle == 0 || retired(vmHandle)) continue;
+                StringBuilder sb = INVOKE_BUF.get();
+                sb.setLength(0);
+                appendWorld(sb);
+                sb.append("koper._ctx = {}\n");
+                appendEntitySetup(sb, "_kp", player);
+                sb.append("koper._ctx.player = _kp\n");
+                sb.append("return koper.events.fire(\"").append(luaStr(what)).append("\", {player=_kp,cancel=")
+                  .append(cancelled).append(',');
+                if (bits != null) for (var bit : bits.entrySet()) {
+                    sb.append(bit.getKey()).append("=\"").append(luaStr(bit.getValue())).append("\",");
+                }
+                sb.append("})\n");
+                // later packs see that an earlier one cancelled, and may still un-cancel
+                int flag = RustBridge.scriptExecFlag(vmHandle, sb.toString());
+                if (flag >= 0) cancelled = flag == 1;
+                if (!RustBridge.isUpcallActive()) {
+                    String cmds = RustBridge.scriptDrainCommands(vmHandle);
+                    if (!cmds.isEmpty()) ScriptCommandDispatcher.dispatch(cmds, new Object[]{ player });
+                }
+            }
+        }
+        return cancelled;
+    }
+
     // snitch skips building anything when nothing can listen
     public static boolean anyVmAlive() {
         return !PACK_VMS.isEmpty();
@@ -482,7 +594,7 @@ public class UniversalScriptEngine {
 
     private static String luaStr(String s) {
         if (s == null) return "";
-        return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ");
+        return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", " ");
     }
 
     /*

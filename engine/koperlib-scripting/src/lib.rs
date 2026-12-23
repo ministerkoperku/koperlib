@@ -5,6 +5,8 @@
 ///
 /// API design goal: match or exceed Bedrock Scripting API coverage,
 /// while being simpler to use (no module imports required).
+pub mod api;
+
 use mlua::prelude::*;
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
@@ -55,10 +57,122 @@ const EVENT_KEYS: &[&str] = &[
     "on_ai",
 ];
 
+// Pack scripts are downloads from strangers. No files, no processes, no module paths, no
+// bytecode (a crafted 5.4 chunk walks straight out of the VM). os keeps only the clocks.
+const SANDBOX_PRELUDE: &str = r##"
+local os_time, os_clock, os_date, os_difftime = os.time, os.clock, os.date, os.difftime
+os = { time = os_time, clock = os_clock, date = os_date, difftime = os_difftime }
+io, package, require, dofile, loadfile = nil, nil, nil, nil, nil
+string.dump = nil
+local raw_load = load
+load = function(chunk, name, _mode, ...)
+    if select("#", ...) > 0 then return raw_load(chunk, name, "t", ...) end
+    return raw_load(chunk, name, "t")
+end
+"##;
+
+/// Per pack VM heap cap. `string.rep` in a loop used to eat the whole server's RAM.
+/// Java overrides it from FullpackConfig.scriptMemoryMb.
+pub const DEFAULT_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+
+const TIMEOUT_MESSAGE: &str = "koperlib: script ran past scriptTimeoutMs and was killed";
+
+// The kill switch is a hook, and a hook lives on one Lua thread. Without these a script
+// spins forever inside a coroutine, or pcall swallows the kill and the loop goes again.
+// Runs after coroutine.create is swapped for the hooked Rust one.
+const TIMEOUT_PRELUDE: &str = r##"
+local timeout = ...
+local raw_pcall, raw_xpcall, raw_resume = pcall, xpcall, coroutine.resume
+local create, pack, unpack, find = coroutine.create, table.pack, table.unpack, string.find
+local function killed(err) return find(tostring(err), timeout, 1, true) ~= nil end
+local function rethrow(r)
+    if not r[1] and killed(r[2]) then error(r[2], 0) end
+    return unpack(r, 1, r.n)
+end
+pcall = function(...) return rethrow(pack(raw_pcall(...))) end
+xpcall = function(f, handler, ...)
+    return rethrow(pack(raw_xpcall(f, function(e) if killed(e) then return e end return handler(e) end, ...)))
+end
+coroutine.resume = function(...) return rethrow(pack(raw_resume(...))) end
+coroutine.wrap = function(f)
+    local co = create(f)
+    return function(...)
+        local r = pack(raw_resume(co, ...))
+        if not r[1] then error(r[2], 0) end
+        return unpack(r, 2, r.n)
+    end
+end
+"##;
+
+fn timeout_hook(
+    deadline: Arc<AtomicU64>,
+    epoch: Instant,
+) -> impl Fn(&Lua, mlua::Debug) -> LuaResult<mlua::VmState> + Send + 'static {
+    move |_lua, _dbg| {
+        let at = deadline.load(Ordering::Relaxed);
+        if at != 0 && epoch.elapsed().as_millis() as u64 >= at {
+            return Err(LuaError::RuntimeError(TIMEOUT_MESSAGE.into()));
+        }
+        Ok(mlua::VmState::Continue)
+    }
+}
+
+// every 20k instructions is cheap enough to not show up in profiles but tight enough
+// that a `while true do end` dies in single-digit ms past its budget
+fn timeout_triggers() -> LuaHookTriggers {
+    LuaHookTriggers::new().every_nth_instruction(20_000)
+}
+
+fn install_timeout(lua: &Lua, deadline: &Arc<AtomicU64>, epoch: Instant) -> LuaResult<()> {
+    lua.set_hook(timeout_triggers(), timeout_hook(deadline.clone(), epoch));
+    let coroutine: LuaTable = lua.globals().get("coroutine")?;
+    let watch = deadline.clone();
+    coroutine.set(
+        "create",
+        lua.create_function(move |lua, f: LuaFunction| {
+            let thread = lua.create_thread(f)?;
+            thread.set_hook(timeout_triggers(), timeout_hook(watch.clone(), epoch));
+            Ok(thread)
+        })?,
+    )?;
+    lua.load(TIMEOUT_PRELUDE)
+        .set_name("=koperlib_timeout")
+        .set_mode(mlua::ChunkMode::Text)
+        .call::<()>(TIMEOUT_MESSAGE)
+}
+
+fn sandboxed_lua() -> LuaResult<Lua> {
+    let libs = LuaStdLib::COROUTINE
+        | LuaStdLib::TABLE
+        | LuaStdLib::STRING
+        | LuaStdLib::UTF8
+        | LuaStdLib::MATH
+        | LuaStdLib::OS;
+    let lua = Lua::new_with(libs, LuaOptions::default())?;
+    lua.load(SANDBOX_PRELUDE)
+        .set_name("=koperlib_sandbox")
+        .set_mode(mlua::ChunkMode::Text)
+        .exec()?;
+    Ok(lua)
+}
+
+// trusted noapiver packs only: full safe stdlib (io, os, package). the timeout still applies,
+// because trusting a pack with files is not the same as letting it hang the server
+fn unsandboxed_lua() -> LuaResult<Lua> {
+    Ok(Lua::new())
+}
+
 impl LuaVm {
     pub fn new() -> LuaResult<Self> {
-        let lua = Lua::new();
+        Self::new_with(true)
+    }
+
+    pub fn new_with(sandboxed: bool) -> LuaResult<Self> {
+        let lua = if sandboxed { sandboxed_lua()? } else { unsandboxed_lua()? };
         install_koper_api(&lua)?;
+        api::apply(&lua, &api::ApiPolicy::default())?;
+        // set after the api is built so the bindings never count against a pack's budget
+        lua.set_memory_limit(DEFAULT_MEMORY_LIMIT)?;
         // per-script handler table: _KOPER_SCRIPTS["abs/path"] = {on_use=fn, ...}
         lua.globals().set("_KOPER_SCRIPTS", lua.create_table()?)?;
         // upcall slot — 0 until Java calls koper_script_set_upcall
@@ -66,21 +180,7 @@ impl LuaVm {
 
         let epoch = Instant::now();
         let deadline = Arc::new(AtomicU64::new(0));
-        let watch = deadline.clone();
-        // every 20k instructions is cheap enough to not show up in profiles but tight enough
-        // that a `while true do end` dies in single-digit ms past its budget
-        lua.set_hook(
-            LuaHookTriggers::new().every_nth_instruction(20_000),
-            move |_lua, _dbg| {
-                let at = watch.load(Ordering::Relaxed);
-                if at != 0 && epoch.elapsed().as_millis() as u64 >= at {
-                    return Err(LuaError::RuntimeError(
-                        "koperlib: script ran past scriptTimeoutMs and was killed".into(),
-                    ));
-                }
-                Ok(mlua::VmState::Continue)
-            },
-        );
+        install_timeout(&lua, &deadline, epoch)?;
 
         Ok(Self {
             lua,
@@ -92,16 +192,74 @@ impl LuaVm {
         })
     }
 
-    fn arm(&self) {
-        if self.budget_ms == 0 {
-            return;
+    /// One server tick. Runs every timer that is due, under the normal timeout. A timer that
+    /// gets killed by the timeout is cancelled so it cannot eat every tick after it.
+    pub fn tick(&mut self, game_time: i64, is_day: bool) -> LuaResult<()> {
+        let due: Vec<(i64, LuaTable)> = {
+            let Some(mut clock) = self.lua.app_data_mut::<TimerClock>() else { return Ok(()) };
+            clock.now += 1;
+            if clock.pending == 0 {
+                return Ok(());
+            }
+            let now = clock.now;
+            drop(clock);
+            let timers: LuaTable = self.lua.named_registry_value(TIMERS)?;
+            let mut due = Vec::new();
+            for pair in timers.pairs::<i64, LuaTable>() {
+                let (id, t) = pair?;
+                if t.get::<u64>("at")? <= now {
+                    due.push((id, t));
+                }
+            }
+            due.sort_by_key(|(id, _)| *id);
+            due
+        };
+        if due.is_empty() {
+            return Ok(());
+        }
+        let koper: LuaTable = self.lua.globals().get("koper")?;
+        let world = self.lua.create_table()?;
+        world.set("time", game_time)?;
+        world.set("day", is_day)?;
+        koper.set("_world", world)?;
+        koper.set("_ctx", self.lua.create_table()?)?;
+        let now = self.lua.app_data_ref::<TimerClock>().map(|c| c.now).unwrap_or(0);
+        for (id, t) in due {
+            match t.get::<Option<u64>>("every")? {
+                Some(every) => t.set("at", now + every)?,
+                None => {
+                    cancel_timer(&self.lua, id)?;
+                }
+            }
+            let f: LuaFunction = t.get("f")?;
+            let outer = self.arm();
+            let result = f.call::<()>(());
+            self.disarm(outer);
+            if let Err(err) = result {
+                let msg = err.to_string();
+                eprintln!("[KoperScript/ERROR] timer {id} failed: {msg}");
+                if msg.contains(TIMEOUT_MESSAGE) {
+                    cancel_timer(&self.lua, id)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // a call from inside another one (an upcall that runs the same vm) shares the outer deadline
+    // and hands it back, otherwise the outer script ran on without a limit
+    fn arm(&self) -> u64 {
+        let outer = self.deadline.load(Ordering::Relaxed);
+        if self.budget_ms == 0 || outer != 0 {
+            return outer;
         }
         let at = self.epoch.elapsed().as_millis() as u64 + self.budget_ms;
         self.deadline.store(at.max(1), Ordering::Relaxed);
+        0
     }
 
-    fn disarm(&self) {
-        self.deadline.store(0, Ordering::Relaxed);
+    fn disarm(&self, outer: u64) {
+        self.deadline.store(outer, Ordering::Relaxed);
     }
 
     pub fn load(&mut self, path: &str) -> LuaResult<()> {
@@ -116,7 +274,11 @@ impl LuaVm {
             self.lua.globals().set(*k, LuaValue::Nil)?;
         }
 
-        self.lua.load(&src).exec()?;
+        self.lua
+            .load(&src)
+            .set_name(format!("@{path}"))
+            .set_mode(mlua::ChunkMode::Text)
+            .exec()?;
 
         // snapshot whatever event handlers this script defined, then wipe globals
         // so the next script loaded into the same VM doesn't see them
@@ -211,9 +373,13 @@ fn install_koper_api(lua: &Lua) -> LuaResult<()> {
     events.set("_listeners", listeners.clone())?;
     events.set(
         "on",
-        lua.create_function(move |lua, (event, cb): (String, LuaFunction)| {
+        lua.create_function(move |lua, (event, cb, opts): (String, LuaFunction, Option<LuaTable>)| {
             // one name, many callbacks. used to overwrite, which quietly killed the first listener
             // whenever two scripts in a pack cared about the same thing (kui_demo did exactly that)
+            let priority: i64 = match &opts {
+                Some(o) => o.get::<Option<i64>>("priority")?.unwrap_or(0),
+                None => 0,
+            };
             let bucket: LuaTable = match listeners_clone.get::<LuaTable>(event.clone()) {
                 Ok(existing) => existing,
                 Err(_) => {
@@ -222,23 +388,26 @@ fn install_koper_api(lua: &Lua) -> LuaResult<()> {
                     fresh
                 }
             };
-            bucket.push(cb)?;
+            // higher priority first, equal priority keeps registration order
+            let len = bucket.raw_len();
+            let mut at = len + 1;
+            for i in 1..=len {
+                let other: LuaTable = bucket.raw_get(i)?;
+                if other.get::<i64>("p")? < priority {
+                    at = i;
+                    break;
+                }
+            }
+            let entry = lua.create_table()?;
+            entry.set("f", cb)?;
+            entry.set("p", priority)?;
+            bucket.raw_insert(at as i64, entry)?;
             Ok(())
         })?,
     )?;
     events.set(
         "fire",
-        lua.create_function(|lua, (event, data): (String, LuaValue)| {
-            let koper: LuaTable = lua.globals().get("koper")?;
-            let evts: LuaTable = koper.get("events")?;
-            let listeners: LuaTable = evts.get("_listeners")?;
-            if let Ok(bucket) = listeners.get::<LuaTable>(event) {
-                for cb in bucket.sequence_values::<LuaFunction>().flatten() {
-                    let _ = cb.call::<LuaValue>(data.clone());
-                }
-            }
-            Ok(())
-        })?,
+        lua.create_function(|lua, (event, data): (String, LuaValue)| fire_event(lua, &event, data))?,
     )?;
     events.set(
         "fire_json",
@@ -246,13 +415,13 @@ fn install_koper_api(lua: &Lua) -> LuaResult<()> {
             let json: JsonValue = serde_json::from_str(&raw)
                 .map_err(|error| LuaError::RuntimeError(format!("invalid event json: {error}")))?;
             let data = json_to_lua(lua, &json)?;
-            let koper: LuaTable = lua.globals().get("koper")?;
-            let evts: LuaTable = koper.get("events")?;
-            let fire: LuaFunction = evts.get("fire")?;
-            fire.call::<()>((event, data))
+            fire_event(lua, &event, data)
         })?,
     )?;
     koper.set("events", events)?;
+
+    // ── koper.later / koper.every ─────────────────────────────────────────
+    install_timers(lua, &koper)?;
 
     // ── koper.world ───────────────────────────────────────────────────────
     let world = lua.create_table()?;
@@ -1051,6 +1220,107 @@ fn install_koper_api(lua: &Lua) -> LuaResult<()> {
     Ok(())
 }
 
+/// Runs every listener for `event`, highest priority first. A listener cancels by setting
+/// `data.cancel = true` (Bedrock's beforeEvents shape); the rest still run and can see it.
+/// A failing listener is logged and skipped, but the timeout kill always propagates.
+fn fire_event(lua: &Lua, event: &str, data: LuaValue) -> LuaResult<bool> {
+    let koper: LuaTable = lua.globals().get("koper")?;
+    let evts: LuaTable = koper.get("events")?;
+    let listeners: LuaTable = evts.get("_listeners")?;
+    if let Ok(bucket) = listeners.get::<LuaTable>(event) {
+        // snapshot: a listener that registers another one mid-fire must not shift the loop
+        let entries: Vec<LuaTable> = bucket.sequence_values::<LuaTable>().flatten().collect();
+        for entry in entries {
+            let cb: LuaFunction = entry.get("f")?;
+            if let Err(err) = cb.call::<LuaValue>(data.clone()) {
+                if err.to_string().contains(TIMEOUT_MESSAGE) {
+                    return Err(err);
+                }
+                eprintln!("[KoperScript/ERROR] listener for {event} failed: {err}");
+            }
+        }
+    }
+    Ok(match &data {
+        LuaValue::Table(t) => t.get::<Option<bool>>("cancel")?.unwrap_or(false),
+        _ => false,
+    })
+}
+
+// ── timers ─────────────────────────────────────────────────────────────────
+// koper.later / koper.every. ticks are counted by java calling scripting_tick once per server
+// tick, so they pause with the server and die with the vm on reload, like everything else here
+
+const TIMERS: &str = "koper.timers";
+const MAX_TIMERS: usize = 4096;
+
+#[derive(Default)]
+struct TimerClock {
+    now: u64,
+    next_id: i64,
+    pending: usize,
+}
+
+fn add_timer(lua: &Lua, ticks: i64, f: LuaFunction, every: bool) -> LuaResult<LuaTable> {
+    let ticks = ticks.max(1) as u64;
+    let id = {
+        let mut clock = lua
+            .app_data_mut::<TimerClock>()
+            .ok_or_else(|| LuaError::RuntimeError("timers are not available in this vm".into()))?;
+        if clock.pending >= MAX_TIMERS {
+            return Err(LuaError::RuntimeError(format!(
+                "too many pending timers ({MAX_TIMERS}); cancel the ones you no longer need"
+            )));
+        }
+        clock.next_id += 1;
+        clock.pending += 1;
+        let at = clock.now + ticks;
+        (clock.next_id, at)
+    };
+    let timers: LuaTable = lua.named_registry_value(TIMERS)?;
+    let t = lua.create_table()?;
+    t.set("f", f)?;
+    t.set("at", id.1)?;
+    if every {
+        t.set("every", ticks)?;
+    }
+    timers.set(id.0, t)?;
+
+    let handle = lua.create_table()?;
+    handle.set("id", id.0)?;
+    let timer_id = id.0;
+    handle.set(
+        "cancel",
+        lua.create_function(move |lua, _: LuaMultiValue| cancel_timer(lua, timer_id))?,
+    )?;
+    Ok(handle)
+}
+
+fn cancel_timer(lua: &Lua, id: i64) -> LuaResult<bool> {
+    let timers: LuaTable = lua.named_registry_value(TIMERS)?;
+    if timers.get::<Option<LuaTable>>(id)?.is_none() {
+        return Ok(false);
+    }
+    timers.set(id, LuaValue::Nil)?;
+    if let Some(mut clock) = lua.app_data_mut::<TimerClock>() {
+        clock.pending = clock.pending.saturating_sub(1);
+    }
+    Ok(true)
+}
+
+fn install_timers(lua: &Lua, koper: &LuaTable) -> LuaResult<()> {
+    lua.set_named_registry_value(TIMERS, lua.create_table()?)?;
+    lua.set_app_data(TimerClock::default());
+    koper.set(
+        "later",
+        lua.create_function(|lua, (ticks, f): (i64, LuaFunction)| add_timer(lua, ticks, f, false))?,
+    )?;
+    koper.set(
+        "every",
+        lua.create_function(|lua, (ticks, f): (i64, LuaFunction)| add_timer(lua, ticks, f, true))?,
+    )?;
+    Ok(())
+}
+
 /// Push a command string.
 /// If Java registered a synchronous upcall stub → call it immediately (no drain needed, zero alloc).
 /// Otherwise fall back to the koper._cmds queue — Java drains after exec.
@@ -1648,6 +1918,36 @@ pub fn make_entity_table(lua: &Lua, id: &str, health: f64, max_health: f64) -> L
     e.set("_name", id)?;
     e.set("_data", lua.create_table()?)?;
     e.set("_memory", lua.create_table()?)?;
+    e.set_metatable(Some(shared_meta(lua, ENTITY_METHODS, entity_methods)?));
+    Ok(e)
+}
+
+// one method table per vm behind __index. these were ~55 fresh closures per entity per event,
+// and api gating needs a single place to swap a method anyway
+pub(crate) const ENTITY_METHODS: &str = "koper.entity_methods";
+pub(crate) const ITEM_METHODS: &str = "koper.item_methods";
+
+fn shared_meta(lua: &Lua, key: &str, build: fn(&Lua) -> LuaResult<LuaTable>) -> LuaResult<LuaTable> {
+    let mt_key = format!("{key}.mt");
+    if let Ok(mt) = lua.named_registry_value::<LuaTable>(&mt_key) {
+        return Ok(mt);
+    }
+    let methods = build(lua)?;
+    lua.set_named_registry_value(key, methods.clone())?;
+    let mt = lua.create_table()?;
+    mt.set("__index", methods)?;
+    lua.set_named_registry_value(&mt_key, mt.clone())?;
+    Ok(mt)
+}
+
+pub(crate) fn methods_table(lua: &Lua, key: &str) -> LuaResult<LuaTable> {
+    let build = if key == ENTITY_METHODS { entity_methods } else { item_methods };
+    shared_meta(lua, key, build)?;
+    lua.named_registry_value(key)
+}
+
+fn entity_methods(lua: &Lua) -> LuaResult<LuaTable> {
+    let e = lua.create_table()?;
 
     // ── getters ───────────────────────────────────────────────────────────
     e.set(
@@ -2068,6 +2368,12 @@ pub fn make_item_table(lua: &Lua, id: &str, count: i32) -> LuaResult<LuaTable> {
     t.set("_id", id)?;
     t.set("_count", count)?;
     t.set("_data", lua.create_table()?)?;
+    t.set_metatable(Some(shared_meta(lua, ITEM_METHODS, item_methods)?));
+    Ok(t)
+}
+
+fn item_methods(lua: &Lua) -> LuaResult<LuaTable> {
+    let t = lua.create_table()?;
 
     t.set(
         "get_id",
@@ -2138,7 +2444,13 @@ fn vm_from_handle(handle: i64) -> Option<&'static mut LuaVm> {
 }
 
 pub fn scripting_create_vm() -> i64 {
-    match LuaVm::new() {
+    scripting_create_vm_with(true)
+}
+
+/// `sandboxed = false` is only for noapiver packs that both sides of the game trust.
+/// Java makes that call; this just builds what it is told to.
+pub fn scripting_create_vm_with(sandboxed: bool) -> i64 {
+    match LuaVm::new_with(sandboxed) {
         Ok(vm) => Box::into_raw(Box::new(vm)) as i64,
         Err(e) => {
             eprintln!("[KoperScripting] Failed to create VM: {e}");
@@ -2172,9 +2484,9 @@ pub fn scripting_exec(handle: i64, code: &str) -> i32 {
     match vm_from_handle(handle) {
         None => 1,
         Some(vm) => {
-            vm.arm();
-            let result = vm.lua.load(code).exec();
-            vm.disarm();
+            let outer = vm.arm();
+            let result = vm.lua.load(code).set_mode(mlua::ChunkMode::Text).exec();
+            vm.disarm(outer);
             match result {
                 Ok(()) => 0,
                 Err(e) => {
@@ -2193,6 +2505,82 @@ pub fn scripting_exec(handle: i64, code: &str) -> i32 {
                     1
                 }
             }
+        }
+    }
+}
+
+/// Like exec, but the chunk's first return value is the answer: 1 truthy, 0 falsy, -1 error.
+/// Cancellable events go through this so Java learns whether a listener set `cancel`.
+pub fn scripting_exec_flag(handle: i64, code: &str) -> i32 {
+    match vm_from_handle(handle) {
+        None => -1,
+        Some(vm) => {
+            let outer = vm.arm();
+            let result = vm.lua.load(code).set_mode(mlua::ChunkMode::Text).eval::<LuaValue>();
+            vm.disarm(outer);
+            match result {
+                Ok(LuaValue::Nil) | Ok(LuaValue::Boolean(false)) => 0,
+                Ok(_) => 1,
+                Err(e) => {
+                    eprintln!("[KoperScripting] Exec error: {e}");
+                    -1
+                }
+            }
+        }
+    }
+}
+
+/// Stores the pack's api policy (JSON from KoperMeta) and gates the bindings to it.
+/// Returns 0, or 1 when the JSON or the gating failed.
+pub fn scripting_set_policy(handle: i64, json: &str) -> i32 {
+    let Some(vm) = vm_from_handle(handle) else { return 1 };
+    let policy = match api::ApiPolicy::from_json(json) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[KoperScripting] bad api policy: {e}");
+            return 1;
+        }
+    };
+    match api::apply(&vm.lua, &policy) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("[KoperScripting] api gating failed: {e}");
+            1
+        }
+    }
+}
+
+/// Re-gates after Java installed or replaced a module in a live VM.
+pub fn scripting_regate(handle: i64) -> i32 {
+    let Some(vm) = vm_from_handle(handle) else { return 1 };
+    match api::reapply(&vm.lua) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("[KoperScripting] api gating failed: {e}");
+            1
+        }
+    }
+}
+
+/// Advances the VM's timer clock by one server tick and runs what is due.
+pub fn scripting_tick(handle: i64, game_time: i64, is_day: bool) -> i32 {
+    let Some(vm) = vm_from_handle(handle) else { return 1 };
+    match vm.tick(game_time, is_day) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("[KoperScripting] tick failed: {e}");
+            1
+        }
+    }
+}
+
+/// Heap cap for the VM in bytes; 0 = unlimited. Hitting it raises a normal Lua "not enough
+/// memory" error in the script that allocated, the VM itself survives.
+pub fn scripting_set_memory_limit(handle: i64, bytes: i64) {
+    if let Some(vm) = vm_from_handle(handle) {
+        let limit = if bytes <= 0 { 0 } else { bytes as usize };
+        if let Err(e) = vm.lua.set_memory_limit(limit) {
+            eprintln!("[KoperScripting] set_memory_limit failed: {e}");
         }
     }
 }
@@ -2295,7 +2683,100 @@ mod tests {
         examples
     }
 
+    // kfx is experimental, so a pack has to opt in like the guide tells it to
+    fn kfx_vm() -> i64 {
+        let vm = scripting_create_vm();
+        assert_eq!(scripting_set_policy(vm, r#"{"pack":"test","experimental":["kfx"]}"#), 0);
+        vm
+    }
+
+    #[test]
+    fn pack_scripts_cannot_touch_files_processes_or_bytecode() {
+        let vm = scripting_create_vm();
+        let code = r#"
+            assert(io == nil and package == nil and require == nil)
+            assert(dofile == nil and loadfile == nil and string.dump == nil)
+            assert(os.execute == nil and os.remove == nil and os.getenv == nil and os.exit == nil)
+            assert(type(os.time()) == "number" and type(os.clock()) == "number")
+            assert(load("return 1 + 1")() == 2)
+            local env = { x = 5 }
+            assert(load("return x", "env", "t", env)() == 5)
+            local f, err = load("\27Lua", "bin", "b")
+            assert(f == nil and err ~= nil)
+            assert(math.floor(2.7) == 2 and string.upper("a") == "A" and utf8.char(65) == "A")
+        "#;
+        assert_eq!(scripting_exec(vm, code), 0, "sandbox check failed, see stderr");
+        scripting_destroy_vm(vm);
+    }
+
+    #[test]
+    fn a_bytecode_file_is_refused() {
+        let dir = std::env::temp_dir().join(format!("koper_lua_bin_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("evil.lua");
+        std::fs::write(&path, b"\x1bLua\x54\x00garbage").unwrap();
+        let vm = scripting_create_vm();
+        assert_eq!(scripting_load(vm, path.to_str().unwrap()), 1);
+        scripting_destroy_vm(vm);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_spinning_coroutine_is_still_killed() {
+        let vm = scripting_create_vm();
+        scripting_set_timeout(vm, 50);
+        let started = Instant::now();
+        let code = "coroutine.wrap(function() while true do end end)()";
+        assert_eq!(scripting_exec(vm, code), 1);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        scripting_destroy_vm(vm);
+    }
+
+    #[test]
+    fn pcall_cannot_swallow_the_kill_switch() {
+        let vm = scripting_create_vm();
+        scripting_set_timeout(vm, 50);
+        let started = Instant::now();
+        let code = r#"
+            while true do
+                pcall(function() while true do end end)
+                xpcall(function() while true do end end, function(e) return e end)
+                coroutine.resume(coroutine.create(function() while true do end end))
+            end
+        "#;
+        assert_eq!(scripting_exec(vm, code), 1);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // ordinary errors still behave like plain Lua
+        scripting_set_timeout(vm, 0);
+        let ordinary = r#"
+            local ok, err = pcall(error, "boom", 0)
+            assert(not ok and err == "boom")
+            local ok2, msg = xpcall(function() error("x", 0) end, function(e) return "handled " .. e end)
+            assert(not ok2 and msg == "handled x")
+            local gen = coroutine.wrap(function(a) local b = coroutine.yield(a + 1) return b * 2 end)
+            assert(gen(1) == 2 and gen(5) == 10)
+            local co = coroutine.create(function() error("inner", 0) end)
+            local okc, errc = coroutine.resume(co)
+            assert(not okc and errc == "inner")
+        "#;
+        assert_eq!(scripting_exec(vm, ordinary), 0, "plain pcall/coroutine semantics broke");
+        scripting_destroy_vm(vm);
+    }
+
     // used to overwrite silently, so this is the whole point
+    #[test]
+    fn a_nested_call_keeps_the_outer_deadline() {
+        let handle = scripting_create_vm();
+        scripting_set_timeout(handle, 60_000);
+        let vm = vm_from_handle(handle).unwrap();
+        let outer = vm.arm();
+        assert_eq!(scripting_exec(handle, "x = 1"), 0);
+        assert_ne!(vm.deadline.load(Ordering::Relaxed), 0);
+        vm.disarm(outer);
+        assert_eq!(vm.deadline.load(Ordering::Relaxed), 0);
+        scripting_destroy_vm(handle);
+    }
+
     #[test]
     fn every_listener_on_one_name_gets_called() {
         let vm = scripting_create_vm();
@@ -2326,7 +2807,7 @@ mod tests {
 
     #[test]
     fn kfx_builder_emits_graph_play_and_returns_a_live_handle() {
-        let vm = scripting_create_vm();
+        let vm = kfx_vm();
         let code = r##"
             local fx = koper.kfx.graph("test:lua_spell")
             fx:include("ring", "test:json_ring", { accent = "#55ccff" })
@@ -2382,7 +2863,7 @@ mod tests {
         assert!(!examples.is_empty(), "KFX guide needs Lua examples");
 
         for (index, example) in examples.iter().enumerate() {
-            let vm = scripting_create_vm();
+            let vm = kfx_vm();
             let prelude = r#"
                 local function fake_entity(id)
                     return {

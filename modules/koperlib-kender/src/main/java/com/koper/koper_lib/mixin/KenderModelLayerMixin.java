@@ -24,8 +24,13 @@ public abstract class KenderModelLayerMixin {
                                           UvMapping uvMapping, int outlineColor,
                                           CallbackInfo ci) {
         // crumbling goes through submitCrumblingOverlay in 26.3, it never reaches submitModel
-        if (uvMapping != null || overlay != OverlayTexture.NO_OVERLAY || outlineColor != 0
+        if (overlay != OverlayTexture.NO_OVERLAY || outlineColor != 0
                 || !KenderEntityBatch.supportedLayerType(renderType)) return;
+        // a block entity's model (chest, bed, bell, sign...) comes with a sprite of the block atlas and its own
+        // small state (a chest passes its lid's openness, a Float), never an entity's render state
+        boolean blockEntity = uvMapping != null && !(state instanceof net.minecraft.client.renderer.entity.state.EntityRenderState);
+        if (uvMapping != null && !blockEntity) return;
+        if (blockEntity && !com.koper.koper_lib.kender.KenderConfig.get().kenderBlockEntities) return;
         var collector = (SubmitNodeCollection)(Object)this;
         int requestedOrder = KenderEntityBatch.worldOrder(collector);
         if (requestedOrder < 0 || requestedOrder > 15) return;
@@ -36,6 +41,11 @@ public abstract class KenderModelLayerMixin {
         Identifier texture = textureBinding.koperlib$location();
         Matrix4f uv = ((RenderSetupAccessor)(Object)((RenderTypeAccessor)(Object)renderType)
             .koperlib$state()).koperlib$textureTransform().createMatrix();
+        if (blockEntity) {
+            if (requestedOrder == 0 && VanillaEntityKender.submitBlockEntity((Model)model, state, poseStack,
+                    collector, texture, renderType, light, tint, uvMapping)) ci.cancel();
+            return;
+        }
         if (!KenderEntityBatch.hasGpuState(state)) {
             if (requestedOrder == 0 && VanillaEntityKender.submitModel((Model)model, state, poseStack,
                     collector, texture, renderType, light, overlay, tint, outlineColor, null)) ci.cancel();

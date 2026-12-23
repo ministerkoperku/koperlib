@@ -11,10 +11,18 @@ public final class KoperKenderClient implements ClientModInitializer {
     @Override
     public void onInitializeClient() {
         KenderConfig.load();
+        KenderConfigScreen.register();
         com.koper.koper_lib.api.core.KoperConfigs.register("kender", KenderConfig::load, KenderConfig::save);
         KenderEntityBench.register();
         installKodelGpuPath();
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> KenderFrame.reset());
+        net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents.START_CLIENT_TICK.register(
+            client -> KenderVk.loadPendingTextures());
+        // optional: the bridge class touches GreenMarine types, so it is only loaded when GM is here
+        if (net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("greenmarine")) {
+            try { Class.forName("com.koper.koper_lib.compat.greenmarine.KenderGreenMarine").getMethod("install").invoke(null); }
+            catch (Throwable t) { com.koper.koper_lib.coremod.KoperCore.LOGGER.warn("[Kender/GreenMarine] bridge failed to install", t); }
+        }
     }
 
     // kodel draws through blaze3d when nobody installs this; with it, kodel meshes ride the batch

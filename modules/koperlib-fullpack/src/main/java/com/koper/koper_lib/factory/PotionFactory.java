@@ -96,7 +96,7 @@ public class PotionFactory {
         addBrewing(id, "lingering_potion_" + id.getPath() + "_from_splash_potion", "splash_potion", id,
             Identifier.withDefaultNamespace("dragon_breath"), "lingering_potion", id);
 
-        KoperLib.LOGGER.info("PotionFactory: Registered potion: " + idStr);
+        com.koper.koper_lib.core.KoperLog.detail(KoperLib.LOGGER, "PotionFactory: Registered potion: " + idStr);
     }
 
     private static final String[] BOTTLES = {"potion", "splash_potion", "lingering_potion"};

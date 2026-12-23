@@ -1,5 +1,6 @@
 package com.koper.koper_lib.mixin;
 
+import com.koper.koper_lib.physics.scope.KhysScope;
 import com.koper.koper_lib.physics.KontraGrid;
 import com.koper.koper_lib.physics.KontraGridContext;
 import com.koper.koper_lib.physics.KoperPhys;
@@ -23,21 +24,26 @@ public abstract class ServerLevelBlockAccessMixin {
         // out at the grid anchors there is no real world, only grids. a read of a cell no grid owns
         // (a neighbour update, a stair looking at its neighbours, a random tick next to a body) used to
         // fall through to vanilla, which GENERATED the chunk: every machine grew the save for good.
-        // an unloaded chunk out there is air, full stop
-        if (KontraGrid.inGridRegion(pos) && !level.getChunkSource().hasChunk(pos.getX() >> 4, pos.getZ() >> 4)) {
+        // the whole anchor region is reserved: even where a chunk exists (old saves generated them, or
+        // somebody flew twenty million blocks) its terrain must never become a body's neighbour
+        // an unowned cell out there is air, full stop
+        if (KontraGrid.inGridRegion(pos)) {
             KontraGrid active = KontraGridContext.active();
             if (active != null && active.ownsGridPos(pos)) { cir.setReturnValue(active.getBlockState(level, pos)); return; }
             BlockState logical = KoperPhys.getLogicalBlockStateAt(level, pos);
             cir.setReturnValue(logical != null ? logical : net.minecraft.world.level.block.Blocks.AIR.defaultBlockState());
             return;
         }
-        if (KoperPhys.REAL_WORLD_LOOKUP.get() || KoperPhys.worldWriting()) return;
-        KontraGrid grid = KontraGridContext.active();
-        if (grid != null) { cir.setReturnValue(grid.getBlockState(level, pos)); return; }
+        // nothing of any body at this cell: vanilla whatever the scopes say. checked first because this
+        // runs on every world block read and the scope flags below are a dozen thread-local lookups
+        if (!KoperPhys.mayProjectAt(level, pos)) return;
+        if (KhysScope.REAL_WORLD_LOOKUP.active() || KoperPhys.worldWriting()) return;
+        // Grid tick callbacks can also visit real world objects, whose positions are already physical.
+        if (KontraGridContext.active() != null || KhysScope.WORLD_PLACEMENT.active()) return;
         BlockState logical = KoperPhys.getLogicalBlockStateAt(level, pos);
         if (logical != null) { cir.setReturnValue(logical); return; }
-        if (BYPASS.get() || KoperPhys.ASSEMBLY_ACTIVE.get() || KoperPhys.TERRAIN_SCAN_ACTIVE.get()
-                || KoperPhys.ENTITY_COLLISION_ACTIVE.get() || KoperPhys.WORLD_RANDOM_TICK.get()) return;
+        if (BYPASS.get() || KhysScope.ASSEMBLY.active() || KhysScope.TERRAIN_SCAN.active()
+                || KhysScope.ENTITY_COLLISION.active() || KhysScope.WORLD_RANDOM_TICK.active()) return;
         BlockState physical = KoperPhys.getBlockStateAt(level, pos);
         if (physical == null) return;
         BYPASS.set(true);
@@ -52,7 +58,7 @@ public abstract class ServerLevelBlockAccessMixin {
     @Inject(method = "getFluidState", at = @At("HEAD"), cancellable = true)
     private void koperlib$gridRegionFluid(BlockPos pos, CallbackInfoReturnable<net.minecraft.world.level.material.FluidState> cir) {
         if (!((Object)this instanceof ServerLevel level)) return;
-        if (!KontraGrid.inGridRegion(pos) || level.getChunkSource().hasChunk(pos.getX() >> 4, pos.getZ() >> 4)) return;
+        if (!KontraGrid.inGridRegion(pos)) return;
         KontraGrid active = KontraGridContext.active();
         if (active != null && active.ownsGridPos(pos)) { cir.setReturnValue(active.getBlockState(level, pos).getFluidState()); return; }
         BlockState logical = KoperPhys.getLogicalBlockStateAt(level, pos);
@@ -63,15 +69,15 @@ public abstract class ServerLevelBlockAccessMixin {
     @Inject(method = "getBlockEntity", at = @At("HEAD"), cancellable = true)
     private void koperlib$serverGridBlockEntity(BlockPos pos, CallbackInfoReturnable<BlockEntity> cir) {
         if (!((Object)this instanceof ServerLevel level)) return;
-        if (KontraGrid.inGridRegion(pos) && !level.getChunkSource().hasChunk(pos.getX() >> 4, pos.getZ() >> 4)) {
+        if (KontraGrid.inGridRegion(pos)) {
             KontraGrid active = KontraGridContext.active();
             if (active != null && active.ownsGridPos(pos)) { cir.setReturnValue(active.getBlockEntity(level, pos)); return; }
             cir.setReturnValue(KoperPhys.getLogicalBlockEntityAt(level, pos));
             return;
         }
-        if (KoperPhys.REAL_WORLD_LOOKUP.get() || KoperPhys.worldWriting()) return;
-        KontraGrid grid = KontraGridContext.active();
-        if (grid != null) { cir.setReturnValue(grid.getBlockEntity(level, pos)); return; }
+        if (!KoperPhys.mayProjectAt(level, pos)) return;
+        if (KhysScope.REAL_WORLD_LOOKUP.active() || KoperPhys.worldWriting()) return;
+        if (KontraGridContext.active() != null || KhysScope.WORLD_PLACEMENT.active()) return;
         BlockEntity logical = KoperPhys.getLogicalBlockEntityAt(level, pos);
         if (logical != null) { cir.setReturnValue(logical); return; }
         BlockEntity physical = KoperPhys.getBlockEntityAt(level, pos);
@@ -91,8 +97,11 @@ public abstract class ServerLevelBlockAccessMixin {
         KontraGrid grid = KontraGridContext.active();
         if (grid == null) return;
         BlockPos worldPos = grid.toWorldPos(pos);
+        // the player who clicked the body predicted nothing on the client, so vanilla leaving them out meant
+        // they never heard their own block go down (KL-162)
+        net.minecraft.world.entity.Entity heard = except instanceof net.minecraft.world.entity.player.Player ? null : except;
         if (worldPos != null) KontraGridContext.outside(() -> {
-            level.playSound(except, worldPos, sound, source, volume, pitch);
+            level.playSound(heard, worldPos, sound, source, volume, pitch);
             return null;
         });
         ci.cancel();

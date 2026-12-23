@@ -11,5 +11,6 @@ public final class KfxBuiltinFx {
         done = true;
         KfxLasers.register();
         KfxObjects.register();
+        KfxDeepFx.register();
     }
 }

@@ -1,5 +1,6 @@
 package com.koper.koper_lib.mixin;
 
+import com.koper.koper_lib.physics.scope.KhysScope;
 import com.koper.koper_lib.kender.KenderClientState;
 import com.koper.koper_lib.physics.KoperPhys;
 import net.fabricmc.api.EnvType;
@@ -42,12 +43,11 @@ public class KontraScreenEffectMixin {
     }
 
     private static BlockState koper$realBlockOnly(Level level, BlockPos pos) {
-        boolean prev = KoperPhys.CLIENT_BLOCK_LOOKUP_BYPASS.get();
-        KoperPhys.CLIENT_BLOCK_LOOKUP_BYPASS.set(true);
+        var lookupBypass = KhysScope.CLIENT_BLOCK_LOOKUP_BYPASS.enter();
         try {
             return level.getBlockState(pos);
         } finally {
-            KoperPhys.CLIENT_BLOCK_LOOKUP_BYPASS.set(prev);
+            lookupBypass.close();
         }
     }
 }

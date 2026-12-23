@@ -1,0 +1,26 @@
+{
+  "comment": "Rules `koperlib migrate` applies to Lua pack scripts. Every legacy or removed entry in engine/koperlib-scripting/src/api.rs needs one; the scripting tests check that.",
+  "kinds": {
+    "rename_method": "obj:from(...) becomes obj:to(...)",
+    "to_method": "koper.ns.from(obj, ...) becomes obj:to(...)",
+    "manual": "no automatic rewrite; the CLI lists the file and line with the hint"
+  },
+  "rules": [
+    { "from": "Entity:get_look_direction", "to": "Entity:get_look_dir", "kind": "rename_method", "removed_in": "K2" },
+    { "from": "Entity:give_item", "to": "Entity:give", "kind": "rename_method", "removed_in": "K2" },
+    { "from": "koper.entity.get_pos", "to": "Entity:get_pos", "kind": "to_method", "removed_in": "K2" },
+    { "from": "koper.entity.get_health", "to": "Entity:get_health", "kind": "to_method", "removed_in": "K2" },
+    { "from": "koper.entity.get_max_health", "to": "Entity:get_max_health", "kind": "to_method", "removed_in": "K2" },
+    { "from": "koper.entity.get_id", "to": "Entity:get_id", "kind": "to_method", "removed_in": "K2" },
+    { "from": "koper.entity.get_name", "to": "Entity:get_name", "kind": "to_method", "removed_in": "K2" },
+    { "from": "koper.entity.get_look_dir", "to": "Entity:get_look_dir", "kind": "to_method", "removed_in": "K2" },
+    { "from": "koper.entity.apply_effect", "to": "Entity:add_effect", "kind": "to_method", "removed_in": "K2" },
+    { "from": "koper.entity.teleport", "to": "Entity:teleport", "kind": "to_method", "removed_in": "K2" },
+    { "from": "koper.physics.spawn_ragdoll", "kind": "manual", "hint": "spawn a small kontraption and push it with koper.kontra.apply_impulse" },
+    { "from": "koper.physics.set_gravity_zone", "kind": "manual", "hint": "set gravity per dimension in the pack's khysics json" },
+    { "from": "koper.ui.screen", "kind": "manual", "hint": "define a page in guis/ and open it with koper.gui.open" },
+    { "from": "koper.mixin.inject", "kind": "manual", "hint": "use a @KoperHook in the pack's java/ folder" },
+    { "from": "koper.mixin.override", "kind": "manual", "hint": "use a @KoperHook in the pack's java/ folder" },
+    { "from": "koper.register_attribute", "kind": "manual", "hint": "use the attributes field in item or entity json" }
+  ]
+}

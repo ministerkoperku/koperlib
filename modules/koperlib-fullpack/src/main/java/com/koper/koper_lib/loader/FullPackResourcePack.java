@@ -104,6 +104,9 @@ public class FullPackResourcePack implements PackResources {
         scanLegacySubdir(root, "models", prefix, namespace, consumer);
         scanLegacySubdir(root, "lang", prefix, namespace, consumer);
         scanLegacySubdir(root, "blockstates", prefix, namespace, consumer);
+        // minecraft finds sound files by listing sounds/, not by asking for each one: unlisted, every
+        // pack .ogg was "does not exist" and its event played nothing
+        scanLegacySubdir(root, "sounds", prefix, namespace, consumer);
 
         // GeckoLib 5 expects geckolib/animations/ and geckolib/models/ prefixes
         // Map legacy flat dirs: animations/ → geckolib/animations/, geo/ → geckolib/models/
@@ -127,7 +130,7 @@ public class FullPackResourcePack implements PackResources {
                 String fileName = dir.relativize(p).toString().replace('\\', '/');
                 String mappedPath = targetPrefix + "/" + fileName;
                 if (!mappedPath.startsWith(prefix)) return;
-                Identifier id = Identifier.fromNamespaceAndPath(namespace, mappedPath);
+                Identifier id = Identifier.tryBuild(namespace, mappedPath);
                 if (id != null) {
                     consumer.accept(id, () -> Files.newInputStream(p));
                 }
@@ -157,7 +160,11 @@ public class FullPackResourcePack implements PackResources {
                 for (String kind : java.util.List.of("block", "item")) {
                     String mapped = "textures/" + kind + "/" + name;
                     if (!mapped.startsWith(prefix)) continue;
-                    Identifier id = Identifier.fromNamespaceAndPath(namespace, mapped);
+                    Identifier id = Identifier.tryBuild(namespace, mapped);
+                    if (id == null) {
+                        KoperLib.LOGGER.warn("Skipping texture with invalid resource name (use a-z, 0-9, _ - .): {}", path);
+                        break;
+                    }
                     consumer.accept(id, () -> Files.newInputStream(path));
                 }
             });
@@ -202,7 +209,9 @@ public class FullPackResourcePack implements PackResources {
                     KoperLib.LOGGER.warn("Skipping corrupt PNG in findResources: {}", p);
                     return;
                 }
-                Identifier id = Identifier.fromNamespaceAndPath(namespace, relative);
+                // a README.txt or Credits.txt next to the files is not a resource: an invalid name
+                // thrown from here took down the whole resource reload and left the game black
+                Identifier id = Identifier.tryBuild(namespace, relative);
                 if (id != null) {
                     consumer.accept(id, () -> Files.newInputStream(p));
                 }

@@ -14,11 +14,15 @@ public final class KuiSessions {
 
     private KuiSessions() {}
 
+    // client widget names are free text, so one gui keeps at most this many. far past any real layout
+    static final int MAX_WIDGETS = 1024;
+
     public static void put(UUID player, String guiId, String widget, String value) {
         if (widget == null || widget.isEmpty()) return;
-        STATE.computeIfAbsent(player, p -> new ConcurrentHashMap<>())
-             .computeIfAbsent(guiId, g -> new ConcurrentHashMap<>())
-             .put(widget, value);
+        Map<String, String> widgets = STATE.computeIfAbsent(player, p -> new ConcurrentHashMap<>())
+             .computeIfAbsent(guiId, g -> new ConcurrentHashMap<>());
+        if (widgets.size() >= MAX_WIDGETS && !widgets.containsKey(widget)) return;
+        widgets.put(widget, value);
     }
 
     // current widget values as a flat json object, "" if the player never touched this gui

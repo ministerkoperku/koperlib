@@ -1,5 +1,6 @@
 package com.koper.koper_lib.mixin;
 
+import com.koper.koper_lib.physics.scope.KhysScope;
 import com.koper.koper_lib.physics.KontraGlue;
 import com.koper.koper_lib.physics.KontraRide;
 import com.koper.koper_lib.physics.KoperPhys;
@@ -79,6 +80,13 @@ public abstract class KontraCollideRedirectMixin implements KontraGlue.MindHaver
         // subtracted it: riders got dragged BACKWARD into deck walls or left behind entirely
         // (koper's budget log: own was exactly minus fed. fuck me). backoff/stuck upstream
         // still see only the entity's own motion, which was the whole point of moving it here.
+        // a body carries this entity and the client puts it on the body every frame: its own client-side
+        // move (an item's gravity, a mob's leftover push) would only drag it off the spot the server sent
+        if (self.level().isClientSide() && KontraGlue.CLIENT_FRAMED.test(self)) {
+            koper$solveRan = false;
+            koper$deckGrounded = false;
+            return Vec3.ZERO;
+        }
         Vec3 delta = KontraGlue.feedInherited(self, koper$moveType, rawDelta);
         KontraRide.Ride r;
         if (self.level().isClientSide()) {
@@ -92,7 +100,7 @@ public abstract class KontraCollideRedirectMixin implements KontraGlue.MindHaver
 
         Vec3 solved = r != null ? r.delta : delta;
         Vec3 afterVanilla;
-        KoperPhys.ENTITY_COLLISION_ACTIVE.set(true);
+        var entityCollision = KhysScope.ENTITY_COLLISION.enter();
         try {
             var mind = KontraGlue.mind(self);
             if (mind.fedCarry && KontraGlue.fastCarry(self)) {
@@ -106,16 +114,20 @@ public abstract class KontraCollideRedirectMixin implements KontraGlue.MindHaver
                 }
             } else afterVanilla = this.collide(solved);
         } finally {
-            KoperPhys.ENTITY_COLLISION_ACTIVE.set(false);
+            entityCollision.close();
         }
         koper$deckGrounded = r != null && r.onGround && r.kontraId != 0L;
-        koper$solveRan = r != null;
+        // fed momentum alone (deck gone, no kontra near) also makes vanilla's raw compare see a wall:
+        // it wanted rawDelta and got rawDelta + ghost, so every free-flight tick zeroed the mob's
+        // own speed and bled the ghost 0.8x. a mob thrown off a destroyed deck just dropped
+        koper$solveRan = r != null || delta != rawDelta;
         koper$flagDelta = delta;
         koper$solvedVec = solved;
         koper$solveHitX = r != null && r.hitX;
         koper$solveHitZ = r != null && r.hitZ;
         KontraGlue.budgetDbg(self, delta, solved, afterVanilla);
         KontraGlue.afterMove(self, r, solved, afterVanilla);
+        if (r != null && r.pushId != 0L) com.koper.koper_lib.physics.KontraImpact.pushed(self, r.pushId);
         return afterVanilla;
     }
 

@@ -4,11 +4,17 @@ plugins {
 }
 
 apply from: rootProject.file('gradle/module-common.gradle')
+apply from: rootProject.file('gradle/create-fly.gradle')
+apply from: rootProject.file('gradle/greenmarine.gradle')
 base { archivesName = 'koperlib-kender' }
 loom { accessWidenerPath = file('src/main/resources/koperlib_kender.classtweaker') }
 
 dependencies {
     implementation project(':koperlib-core')
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+    compileOnly greenmarineFiles   // compat/greenmarine only, loaded when GreenMarine is present
+    compileOnly createFlyFiles     // compat/create Flywheel backend, mixins gated by KenderMixinPlugin
 }
 
 // The Kender native ships here, not in Core. KenderNative is the resource anchor,
@@ -17,3 +23,5 @@ processResources {
     dependsOn rootProject.tasks.named('bundleKenderNative')
     from(rootProject.layout.buildDirectory.dir('generated/native-kender'))
 }
+
+test { useJUnitPlatform() }

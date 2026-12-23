@@ -59,8 +59,14 @@ public final class KfxBook {
             return;
         }
         if (!success) {
+            Map<Identifier, KfxDef> loaded = stagedDefs;
             stagedDefs = null;
-            com.koper.koper_lib.kfx.graph.KfxGraphs.abortReload();
+            if (com.koper.koper_lib.kfx.graph.KfxGraphs.finishFailedReload()) {
+                loaded.forEach(DEFS::putIfAbsent);
+                com.koper.koper_lib.coremod.KoperCore.LOGGER.error("[KFX] a pack failed to load: its effects do not work, every other pack's effects do");
+            } else {
+                com.koper.koper_lib.coremod.KoperCore.LOGGER.error("[KFX] a pack failed to load: reload dropped, the effects from before it stay");
+            }
             return;
         }
         Map<Identifier, KfxDef> candidate = stagedDefs;

@@ -3,6 +3,7 @@ package com.koper.koper_lib.mixin;
 import com.koper.koper_lib.kender.KenderClientState;
 import com.koper.koper_lib.kender.KenderTargeting;
 import com.koper.koper_lib.network.KenderUsePayload;
+import com.koper.koper_lib.physics.scope.KhysScope;
 import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.minecraft.client.Minecraft;
@@ -28,6 +29,16 @@ public class KenderPlaceClientMixin {
         if (mc.player == null || mc.level == null) return;
 
         KenderTargeting.PhysHit hit = KenderTargeting.refreshHit(mc);
+        com.koper.koper_lib.kender.KhysRecClientProbes.click(mc, "use");
+
+        if ((rightClickDelay == 0 || KenderTargeting.freshRightClick) && FabricLoader.getInstance().isModLoaded("create")
+                && com.koper.koper_lib.compat.create.KoperPhysicalTrainsClient.useControls(
+                    mc, hit == null ? Float.POSITIVE_INFINITY : hit.dist())) {
+            KenderTargeting.freshRightClick = false;
+            rightClickDelay = 4;
+            ci.cancel();
+            return;
+        }
 
         if (hit != null) {
             // vanilla gates only the HOLD path with rightClickDelay — fresh clicks always fire
@@ -42,29 +53,25 @@ public class KenderPlaceClientMixin {
                 return;
             }
             if (FabricLoader.getInstance().isModLoaded("create")
-                    && com.koper.koper_lib.compat.create.KenderCreateValueSettings.tryActivate(mc, hit)) {
+                    && com.koper.koper_lib.compat.create.KenderCreateInteractionView.tryUse(mc)) {
                 ci.cancel();
                 return;
             }
+            // Create opens most of its screens from the client half of the click, which this path skips
+            if (FabricLoader.getInstance().isModLoaded("create"))
+                com.koper.koper_lib.compat.create.KenderCreateInteractionView.openClientScreen(mc);
             if (KenderClientState.getById(hit.kontraId()) != null)
                 ClientPlayNetworking.send(new KenderUsePayload(hit.networkRef()));
             ci.cancel();
             return;
         }
 
-        // KenderTargeting missed — but vanilla hitResult might be pointing at a physics block position
-        // block vanilla placement there so you don't get real blocks inside kontraktion blocks
-        // guard the cell a block would be PUT into, and only while holding a block. it used to guard the
-        // clicked cell: a machine part overlapping that cell (a bearing's turning half, a suspension
-        // head) then ate every right click on the real block under it, UI and building included
-        if (mc.hitResult instanceof BlockHitResult bhr
-                && mc.player.getMainHandItem().getItem() instanceof net.minecraft.world.item.BlockItem) {
-            var into = bhr.getBlockPos().relative(bhr.getDirection());
-            var projected = KenderClientState.getClientBlockStateAt(into);
-            if (projected != null
-                    && projected.getRenderShape() != net.minecraft.world.level.block.RenderShape.INVISIBLE) {
-                ci.cancel();
-            }
-        }
+        // A missed physics hit can leave a stale projected cell in vanilla’s pick.
+        // A real block at the clicked position still supports ordinary placement.
+        if (mc.level != null && mc.hitResult instanceof BlockHitResult blockHit
+                && blockHit.getType() == net.minecraft.world.phys.HitResult.Type.BLOCK
+                && KenderClientState.getClientBlockStateAt(blockHit.getBlockPos()) != null
+                && KhysScope.CLIENT_BLOCK_LOOKUP_BYPASS.call(() -> mc.level.getBlockState(blockHit.getBlockPos())).isAir())
+            ci.cancel();
     }
 }

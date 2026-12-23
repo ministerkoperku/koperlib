@@ -1,11 +1,13 @@
 use super::{DebugColor, DebugRenderBackend, outlines};
 use crate::alloc_prelude::*;
 use crate::dynamics::{
-    GenericJoint, ImpulseJointSet, MultibodyJointSet, RigidBodySet, RigidBodyType,
+    GenericJoint, ImpulseJointSet, MultibodyJointSet, RigidBody, RigidBodySet, RigidBodyType,
 };
 use crate::geometry::{Ball, ColliderSet, Cuboid, NarrowPhase, Shape, TypedShape};
 #[cfg(feature = "dim3")]
 use crate::geometry::{Cone, Cylinder};
+#[cfg(feature = "dim2")]
+use crate::geometry::{ConvexPolygon, RoundShape};
 use crate::math::{DIM, Matrix, Pose, Vector};
 use crate::pipeline::debug_render_pipeline::DebugRenderStyle;
 use crate::pipeline::debug_render_pipeline::debug_render_backend::DebugRenderObject;
@@ -79,6 +81,25 @@ impl DebugRenderPipeline {
         }
     }
 
+    /// The color multiplier for one body's attached entities: disabled, asleep, sleep-eligible,
+    /// or plain awake. `eligible_tint` opts out for entities whose hue already carries meaning.
+    fn body_color_multiplier(
+        &self,
+        rb: &RigidBody,
+        co_enabled: bool,
+        eligible_tint: bool,
+    ) -> DebugColor {
+        if !rb.is_enabled() || !co_enabled {
+            self.style.disabled_color_multiplier
+        } else if rb.is_sleeping() {
+            self.style.sleep_color_multiplier
+        } else if eligible_tint && !rb.is_fixed() && rb.activation().is_eligible_for_sleep() {
+            self.style.sleep_eligible_color_multiplier
+        } else {
+            [1.0; 4]
+        }
+    }
+
     /// Creates a new debug-render pipeline that renders everything
     /// it can from the physics state.
     pub fn render_all(style: DebugRenderStyle) -> Self {
@@ -121,11 +142,11 @@ impl DebugRenderPipeline {
                         for manifold in &pair.manifolds {
                             for contact in manifold.contacts() {
                                 let world_subshape_pos1 =
-                                    manifold.subshape_pos1.prepend_to(co1.position());
+                                    manifold.subshape_pos1().prepend_to(co1.position());
                                 backend.draw_line(
                                     object,
                                     world_subshape_pos1 * contact.local_p1,
-                                    manifold.subshape_pos2.prepend_to(co2.position())
+                                    manifold.subshape_pos2().prepend_to(co2.position())
                                         * contact.local_p2,
                                     self.style.contact_depth_color,
                                 );
@@ -153,8 +174,21 @@ impl DebugRenderPipeline {
 
                     if backend.filter_object(object) {
                         for manifold in &pair.manifolds {
+                            let world_pos1 = manifold.subshape_pos1().prepend_to(co1.position());
+                            let world_pos2 = manifold.subshape_pos2().prepend_to(co2.position());
                             for contact in &manifold.data.solver_contacts {
-                                let point = contact.point;
+                                // Solver contacts store body-local anchors; without
+                                // the rigid-body set at hand, resolve the world
+                                // point through the matching manifold point (equal
+                                // up to the contact-skin shift and hook edits).
+                                let cid = (contact.contact_id[0]
+                                    & !crate::geometry::NEW_CONTACT_BIT)
+                                    as usize;
+                                let Some(pt) = manifold.points.get(cid) else {
+                                    continue;
+                                };
+                                let point =
+                                    (world_pos1 * pt.local_p1).midpoint(world_pos2 * pt.local_p2);
                                 backend.draw_line(
                                     object,
                                     point,
@@ -189,12 +223,15 @@ impl DebugRenderPipeline {
             }
 
             if let (Some(rb1), Some(rb2)) = (bodies.get(body1), bodies.get(body2)) {
+                let settled = |rb: &RigidBody| rb.is_fixed() || rb.is_sleeping();
+                let eligible =
+                    |rb: &RigidBody| settled(rb) || rb.activation().is_eligible_for_sleep();
                 let coeff = if !data.is_enabled() || !rb1.is_enabled() || !rb2.is_enabled() {
                     self.style.disabled_color_multiplier
-                } else if (rb1.is_fixed() || rb1.is_sleeping())
-                    && (rb2.is_fixed() || rb2.is_sleeping())
-                {
+                } else if settled(rb1) && settled(rb2) {
                     self.style.sleep_color_multiplier
+                } else if eligible(rb1) && eligible(rb2) {
+                    self.style.sleep_eligible_color_multiplier
                 } else {
                     [1.0; 4]
                 };
@@ -270,13 +307,7 @@ impl DebugRenderPipeline {
                 let basis = Matrix::from_angle(rb.rotation().angle());
                 #[cfg(feature = "dim3")]
                 let basis = Matrix::from_quat(*rb.rotation());
-                let coeff = if !rb.is_enabled() {
-                    self.style.disabled_color_multiplier
-                } else if rb.is_sleeping() {
-                    self.style.sleep_color_multiplier
-                } else {
-                    [1.0; 4]
-                };
+                let coeff = self.body_color_multiplier(rb, true, false);
                 let colors = [
                     [0.0 * coeff[0], 1.0 * coeff[1], 0.25 * coeff[2], coeff[3]],
                     [120.0 * coeff[0], 1.0 * coeff[1], 0.1 * coeff[2], coeff[3]],
@@ -307,13 +338,7 @@ impl DebugRenderPipeline {
 
                 if backend.filter_object(object) {
                     let color = if let Some(parent) = co.parent().and_then(|p| bodies.get(p)) {
-                        let coeff = if !parent.is_enabled() || !co.is_enabled() {
-                            self.style.disabled_color_multiplier
-                        } else if parent.is_sleeping() {
-                            self.style.sleep_color_multiplier
-                        } else {
-                            [1.0; 4]
-                        };
+                        let coeff = self.body_color_multiplier(parent, co.is_enabled(), true);
                         let c = match parent.body_type {
                             RigidBodyType::Fixed => self.style.collider_fixed_color,
                             RigidBodyType::Dynamic => self.style.collider_dynamic_color,
@@ -447,8 +472,20 @@ impl DebugRenderPipeline {
                 backend.draw_line_strip(object, &vtx, pos, Vector::splat(1.0), color, true)
             }
             TypedShape::RoundTriangle(s) => {
-                // TODO: take roundness into account.
-                self.render_shape(object, backend, &s.inner_shape, pos, color)
+                // Parry doesn’t implement `to_polyline` for `RoundTriangle`, so convert it
+                // to a round convex polygon which discretizes to the same rounded boundary.
+                let tri = &s.inner_shape;
+                if let Some(inner_shape) = ConvexPolygon::from_convex_hull(&[tri.a, tri.b, tri.c]) {
+                    let poly = RoundShape {
+                        inner_shape,
+                        border_radius: s.border_radius,
+                    };
+                    let vtx = poly.to_polyline(self.style.border_subdivisions);
+                    backend.draw_line_strip(object, &vtx, pos, Vector::splat(1.0), color, true)
+                } else {
+                    // Degenerate triangle: render the flat inner shape instead.
+                    self.render_shape(object, backend, &s.inner_shape, pos, color)
+                }
             }
             // TypedShape::RoundTriMesh(s) => self.render_shape(backend, &s.inner_shape, pos, color),
             // TypedShape::RoundHeightField(s) => {
@@ -581,7 +618,9 @@ impl DebugRenderPipeline {
                 backend.draw_polyline(object, &vtx, &idx, pos, Vector::splat(1.0), color)
             }
             TypedShape::RoundTriangle(s) => {
-                // TODO: take roundness into account.
+                // Parry doesn’t implement `to_outline` for `RoundTriangle` in 3D
+                // (the impl is currently disabled upstream), so fall back to
+                // rendering the flat inner triangle.
                 self.render_shape(object, backend, &s.inner_shape, pos, color)
             }
             // TypedShape::RoundTriMesh(s) => self.render_shape(object, backend, &s.inner_shape, pos, color),

@@ -1,0 +1,12 @@
+{
+  "id": "physics_testing:khysics_wand",
+  "type": "khysics_wand",
+  "name": "Khysics Wand",
+  "max_stack": 1,
+  "texture": "minecraft:item/blaze_rod",
+  "creative_tab": "physics_testing:main",
+  "lore": [
+    "right-click a structure to kontraktionize it",
+    "hold + crouch on deck = pilot mode (WASD flies, jump climbs)"
+  ]
+}

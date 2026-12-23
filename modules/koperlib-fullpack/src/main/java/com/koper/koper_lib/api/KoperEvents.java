@@ -7,6 +7,7 @@ import java.util.function.Consumer;
 
 // wrap fabric events with stale-generation check so we don't accumulate dead handlers after reload
 // pack java/ code uses these instead of registering directly on Fabric event buses
+@KoperApi.Level(KoperApi.Tier.STABLE)
 public final class KoperEvents {
     private KoperEvents() {}
 

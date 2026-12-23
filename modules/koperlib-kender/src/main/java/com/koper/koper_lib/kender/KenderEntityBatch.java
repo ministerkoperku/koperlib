@@ -165,6 +165,8 @@ public final class KenderEntityBatch {
                                               Object stateKey, float uOffset, float vOffset) {
         if (!available() || meshIdentity == null || texture == null || renderType == null || transform == null
                 || boneCount <= 0 || boneWriter == null || renderType.isOutline()) return false;
+        if (recording != null) return recording.capture(meshIdentity, debugName, meshBake, texture, renderType,
+            transform, light, tint, boneCount, boneWriter, order, uOffset, vOffset);
         int pass = pass(renderType);
         int material = material(renderType);
         Batch batch = batch(meshIdentity, debugName, meshBake, texture, pass, order, material, 0);
@@ -203,6 +205,7 @@ public final class KenderEntityBatch {
                                                           RenderType renderType, Matrix4fc transform,
                                                           int light, int tint, int order,
                                                           float uOffset, float vOffset) {
+        if (recording != null) { recording.spoil(); return false; }
         GpuPose pose = GPU_POSES.get(stateKey);
         if (pose == null || pose.meshIdentity != meshIdentity || !available()
                 || texture == null || renderType == null || transform == null || renderType.isOutline()) return false;
@@ -373,6 +376,7 @@ public final class KenderEntityBatch {
     }
 
     public static synchronized void clear() {
+        for (StaticGroup group : new ArrayList<>(GROUPS)) group.release();
         for (Batch batch : BATCHES) KenderBridge.geoRemove(batch.id);
         BATCHES.clear();
         BATCHES_BY_MESH.clear();
@@ -405,6 +409,206 @@ public final class KenderEntityBatch {
         }
     }
 
+    // block entities that stay put on a physics body. each one goes through the normal submit once, is kept in
+    // the body's own space on the GPU, and the whole group moves by one parent matrix a frame. re-extracting and
+    // re-submitting 115k chests on a body every frame cost 160 ms (owner, 2026-12-17)
+    private static StaticGroup recording;
+    private static final java.util.Set<StaticGroup> GROUPS = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+
+    public static synchronized StaticGroup staticGroup() {
+        StaticGroup group = new StaticGroup();
+        GROUPS.add(group);
+        return group;
+    }
+
+    public static final class StaticGroup {
+        private final Map<Object, Record> records = new java.util.HashMap<>();
+        private final List<GroupBatch> batches = new ArrayList<>();
+        private final Matrix4f toLocal = new Matrix4f();
+        private final float[] parent = new float[16];
+        private final FloatArrayList scratchBones = new FloatArrayList();
+        private Record current;
+        private boolean dirty, hidden, released;
+        private long seenStamp;
+        private int seen;
+
+        private StaticGroup() {}
+
+        private final java.util.Set<Object> refused = new java.util.HashSet<>();
+
+        public synchronized boolean contains(Object key) { return records.containsKey(key); }
+        /** A block entity that drew something the group cannot keep: it stays on the per-frame path. */
+        public synchronized boolean refused(Object key) { return refused.contains(key); }
+        private void spoil() { if (current != null) current.spoiled = true; }
+        public synchronized int size() { return records.size(); }
+
+        /** Marks a recorded block entity as still there this frame; returns false if it was never recorded. */
+        public synchronized boolean keep(Object key) {
+            Record record = records.get(key);
+            if (record == null) return false;
+            record.stamp = seenStamp;
+            seen++;
+            return true;
+        }
+
+        /** Light the block entity was recorded with, or -1 if it is not in the group. */
+        public synchronized int light(Object key) {
+            Record record = records.get(key);
+            return record == null ? -1 : record.light;
+        }
+
+        public synchronized void forget(Object key) {
+            if (records.remove(key) != null) dirty = true;
+        }
+
+        public synchronized void beginFrame() {
+            seenStamp++;
+            seen = 0;
+        }
+
+        /** Drops records whose block entity was not seen this frame (broken, moved off the body). */
+        public synchronized void endFrame() {
+            if (seen == records.size()) return;
+            records.values().removeIf(r -> r.stamp != seenStamp);
+            dirty = true;
+        }
+
+        /** Route the submits of one block entity into this group. bodyPose: the body in render-origin space (originRelative), as the submits are. */
+        public void beginRecord(Object key, Matrix4fc bodyPose, int light) {
+            synchronized (KenderEntityBatch.class) {
+                if (released) return;
+                toLocal.set(bodyPose).invert();
+                current = new Record();
+                current.light = light;
+                current.stamp = seenStamp;
+                recording = this;
+            }
+        }
+
+        /** True if the block entity landed in the group; false means it went nowhere and must draw normally. */
+        public boolean endRecord(Object key) {
+            synchronized (KenderEntityBatch.class) {
+                recording = null;
+                Record record = current;
+                current = null;
+                if (record == null || record.parts.isEmpty()) return false;
+                if (record.spoiled) { refused.add(key); return false; }
+                records.put(key, record);
+                seen++;
+                dirty = true;
+                return true;
+            }
+        }
+
+        private boolean capture(Object meshIdentity, String name, Supplier<float[]> meshBake, Identifier texture,
+                                RenderType renderType, Matrix4fc transform, int light, int tint, int boneCount,
+                                BoneWriter boneWriter, int order, float uOffset, float vOffset) {
+            if (current == null) return false;
+            int pass = pass(renderType);
+            int material = material(renderType);
+            GroupBatch target = null;
+            for (GroupBatch gb : batches)
+                if (gb.meshIdentity == meshIdentity && gb.batch.pass == pass && gb.batch.order == order
+                        && gb.batch.material == material && gb.batch.texture.equals(texture)) { target = gb; break; }
+            if (target == null) {
+                float[] mesh;
+                try { mesh = meshBake.get(); } catch (Throwable t) { return false; }
+                if (mesh == null || mesh.length == 0 || mesh.length % (SKIN_STRIDE * 4) != 0) return false;
+                long id = nextId++;
+                target = new GroupBatch(meshIdentity, renderType, new Batch(id, name + "@static", texture, pass, order, material, id, mesh));
+                batches.add(target);
+            }
+            if (target.batch.failed || !target.batch.ensureReady()) return false;
+            scratchBones.clear();
+            try { boneWriter.append(scratchBones); } catch (Throwable t) { return false; }
+            if (scratchBones.size() != boneCount * 16) return false;
+            Part part = new Part();
+            part.batch = target;
+            part.bones = scratchBones.toFloatArray();
+            Matrix4f local = new Matrix4f(toLocal).mul(transform);
+            part.instance = new float[22];
+            local.get(part.instance, 0);
+            part.instance[16] = light4(light);
+            part.instance[17] = sky4(light);
+            part.instance[19] = com.koper.koper_lib.kender.KenderFrame.tintEnc(tint);
+            part.instance[20] = uOffset;
+            part.instance[21] = vOffset;
+            current.parts.add(part);
+            submitted++;
+            return true;
+        }
+
+        /** Once a frame while the body is drawn: re-upload if the set changed, move to the body's pose, open the pass. */
+        public void draw(Matrix4fc bodyPose, OrderedSubmitNodeCollector collector, PoseStack poseStack) {
+            synchronized (KenderEntityBatch.class) {
+                if (released || records.isEmpty() && !dirty) return;
+                if (dirty || hidden) upload();
+                bodyPose.get(parent);
+                for (GroupBatch gb : batches) {
+                    if (gb.instances == 0) continue;
+                    KenderBridge.geoSetParent(gb.batch.id, parent);
+                    ensurePass(collector, poseStack, gb.renderType, gb.batch.texture);
+                }
+            }
+        }
+
+        /** The body is not drawn this frame (out of view, unloaded): its chests must not stay floating. */
+        public void hide() {
+            synchronized (KenderEntityBatch.class) {
+                if (hidden || released) return;
+                for (GroupBatch gb : batches) KenderBridge.geoSetInstancesSkinned(gb.batch.id, null);
+                hidden = true;
+            }
+        }
+
+        public void release() {
+            synchronized (KenderEntityBatch.class) {
+                if (released) return;
+                released = true;
+                for (GroupBatch gb : batches) KenderBridge.geoRemove(gb.batch.id);
+                batches.clear();
+                records.clear();
+                GROUPS.remove(this);
+            }
+        }
+
+        private void upload() {
+            for (GroupBatch gb : batches) { gb.batch.bones.clear(); gb.batch.instances.clear(); gb.instances = 0; }
+            for (Record record : records.values())
+                for (Part part : record.parts) {
+                    Batch b = part.batch.batch;
+                    int boneBase = b.bones.size() / 16;
+                    b.bones.addElements(b.bones.size(), part.bones);
+                    part.instance[18] = boneBase;
+                    b.instances.addElements(b.instances.size(), part.instance);
+                    part.batch.instances++;
+                }
+            for (GroupBatch gb : batches) {
+                Batch b = gb.batch;
+                if (gb.instances == 0) { KenderBridge.geoSetInstancesSkinned(b.id, null); continue; }
+                KenderBridge.geoSetBones(b.id, b.bones.elements(), b.bones.size());
+                KenderBridge.geoSetInstancesSkinned(b.id, b.instances.elements(), b.instances.size());
+                // the CPU copies are only for building the upload
+                b.bones.clear(); b.bones.trim();
+                b.instances.clear(); b.instances.trim();
+            }
+            dirty = false;
+            hidden = false;
+        }
+
+        private static final class GroupBatch {
+            final Object meshIdentity;
+            final RenderType renderType;
+            final Batch batch;
+            int instances;
+            GroupBatch(Object meshIdentity, RenderType renderType, Batch batch) {
+                this.meshIdentity = meshIdentity; this.renderType = renderType; this.batch = batch;
+            }
+        }
+        private static final class Record { final List<Part> parts = new ArrayList<>(1); long stamp; int light; boolean spoiled; }
+        private static final class Part { GroupBatch batch; float[] bones; float[] instance; }
+    }
+
     private static final class GpuPose {
         Object meshIdentity;
         Batch batch;
@@ -429,6 +633,7 @@ public final class KenderEntityBatch {
         final float[] matrix = new float[16];
         long touchedFrame = -1;
         long textureView;
+        int lostTextures;
         boolean uploaded;
         boolean failed;
         boolean live;
@@ -471,7 +676,9 @@ public final class KenderEntityBatch {
                     com.koper.koper_lib.coremod.KoperCore.LOGGER.info("[kender-entity] {} -> GPU skinning pass={} order={} sharedBones={}",
                         name, pass, order, boneSource != id);
             }
-            if (textureView == 0L) {
+            if (textureView == 0L || lostTextures != KenderVk.lostTextures()) {
+                lostTextures = KenderVk.lostTextures();
+                textureView = 0L;
                 long view = KenderVk.textureImageView(texture);
                 if (view == 0L || KenderBridge.geoSetTexture(id, view) != 0) return false;
                 textureView = view;

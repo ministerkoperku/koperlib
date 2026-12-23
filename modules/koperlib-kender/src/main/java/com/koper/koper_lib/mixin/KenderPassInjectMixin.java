@@ -116,6 +116,9 @@ public class KenderPassInjectMixin {
     // the pass MC draws the world's solid geometry into. 26.2 and sodium name it after terrain or the
     // opaque layer; 26.3 calls it "Main", or "Solid" when improved transparency is on
     private static boolean koperlib$worldPass(String low) {
+        // Distant Horizons' LOD pass ("distantHorizons:TerrainRenderer") is main-sized with depth and runs
+        // before MC terrain; drawing there got our geometry copied in and then painted over by the terrain
+        if (low.startsWith("distanthorizons:")) return false;
         return low.contains("opaque") || low.contains("terrain") || koperlib$singleWorldPass(low);
     }
 
@@ -152,6 +155,7 @@ public class KenderPassInjectMixin {
     private static final java.util.Set<String> SHADOW_SEEN = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     private static final float[] CASCADE_VP = new float[16];
+    private static final org.joml.Matrix4f CASCADE_M = new org.joml.Matrix4f();
 
     // Sulkan cascade pass. Everything kender draws goes through its own pipeline, so none of it was
     // ever in this depth target — that's why the player's shadow walked straight through kontraktions,
@@ -172,25 +176,35 @@ public class KenderPassInjectMixin {
         // frames stale; alternate between them and it visibly flickers. So route by what the geometry
         // IS — kontras ride the entity map, world-static geo rides the terrain map.
         String lbl = acc.koperlib$label() == null ? "" : String.valueOf(acc.koperlib$label().get());
-        int wantDynamic = lbl.toLowerCase().contains("entity") ? 1 : 0;
+        // Sulkan 0.6 names them "Sulkan shadow entities" / "Sulkan shadow terrain" ("entities" has no
+        // "entity" in it, so bodies went to the cached terrain map and their shadow never moved)
+        int wantDynamic = lbl.toLowerCase().contains("entit") ? 1 : 0;
 
         // sodium opens several passes per cascade — feed each (cascade, kind) once a frame
         long frame = com.koper.koper_lib.kender.KenderFrame.frameNo();
         if (frame != koperlib$smapFrame) { koperlib$smapFrame = frame; koperlib$smapDone = 0; }
-        int bit = 1 << Math.min(15, cascade * 2 + wantDynamic);
+        int bit = 1 << Math.min(15, cascade * 2 + (wantDynamic != 0 ? 1 : 0));
         if ((koperlib$smapDone & bit) != 0) return;
         koperlib$smapDone |= bit;
 
         float[] vp = SulkanHandshake.cascadeViewProj(CASCADE_VP);
         if (vp == null) return;
+        // the cascade matrix is camera-relative like everything MC draws, but kender's instances sit
+        // relative to its 256-quantized render origin: without this shift a body's shadow landed up to
+        // 256 blocks away (the main pass does the same translate in KenderGeoDrawMixin)
+        var camPos = Minecraft.getInstance().gameRenderer.mainCamera().position();
+        CASCADE_M.set(vp).translate(
+            (float) (com.koper.koper_lib.kender.KenderFrame.renderOriginX() - camPos.x),
+            (float) (com.koper.koper_lib.kender.KenderFrame.renderOriginY() - camPos.y),
+            (float) (com.koper.koper_lib.kender.KenderFrame.renderOriginZ() - camPos.z)).get(vp);
 
         int drawn = com.koper.koper_lib.kender.KenderBridge.geoDrawShadowMap(
             cmd.address(), w, h, vp, koperlib$colorFmt, koperlib$depthFmt, wantDynamic);
 
         if (!KoperLibConfig.get().debugMode) return;
-        String key = lbl + "|" + w + "x" + h + "|c" + cascade;
+        String key = lbl + "|" + w + "x" + h + "|c" + cascade + (drawn > 0 ? "|drew" : "|none");
         if (SHADOW_SEEN.add(key) && SHADOW_SEEN.size() <= 32)
             com.koper.koper_lib.coremod.KoperCore.LOGGER.info("[Sulkan] cascade {} '{}' {}x{} {} -> {} models",
-                cascade, lbl, w, h, wantDynamic == 1 ? "kontra" : "static", drawn);
+                cascade, lbl, w, h, wantDynamic == 1 ? "moving" : "static", drawn);
     }
 }

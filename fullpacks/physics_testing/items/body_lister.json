@@ -1,0 +1,17 @@
+{
+  "id": "physics_testing:body_lister",
+  "type": "item",
+  "name": "Khys Kontra Lister",
+  "max_stack": 1,
+  "texture": "minecraft:item/paper",
+  "creative_tab": "physics_testing:main",
+  "cooldown_ticks": 10,
+  "lore": [
+    "lists every live kontraktion: id, blocks, aero mode, position"
+  ],
+  "events": {
+    "on_use": {
+      "command": "koperlib physics list"
+    }
+  }
+}

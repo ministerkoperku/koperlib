@@ -9,6 +9,11 @@ import net.minecraft.resources.Identifier;
 // serverTick keeps client render interpolation on a stable 20Hz timeline.
 public record KenderUpdatePayload(long serverTick, long[] ids, float[][] transforms) implements CustomPacketPayload {
 
+    public static final int ALIGNED = 1;
+    public static final int SLEEPING = 2;
+    // Older receivers test > 0.5 for alignment. Keep sleeping below that threshold.
+    public static final float SLEEP_MARK = 0.25f;
+
     public static final Type<KenderUpdatePayload> TYPE =
         new Type<>(Identifier.fromNamespaceAndPath("koper_lib", "kender_update"));
 
@@ -25,7 +30,7 @@ public record KenderUpdatePayload(long serverTick, long[] ids, float[][] transfo
             long serverTick = buf.readLong();
             int n = buf.readInt();
             long[] ids = new long[n];
-            // 8 floats per kontra: pos3, rot4, flags (bit-ish: aligned = 1.0)
+            // Eight floats per body: position, rotation, flags.
             float[][] t = new float[n][8];
             for (int i = 0; i < n; i++) {
                 ids[i] = buf.readLong();

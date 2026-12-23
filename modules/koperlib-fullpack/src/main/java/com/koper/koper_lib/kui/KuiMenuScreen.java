@@ -59,6 +59,7 @@ public class KuiMenuScreen extends AbstractContainerScreen<KuiMenu> {
     public void extractBackground(GuiGraphicsExtractor g, int mouseX, int mouseY, float a) {
         super.extractBackground(g, mouseX, mouseY, a);
         KuiElement tip = null;
+        net.minecraft.world.item.ItemStack itemTip = null;
         KuiPaint.beginFrame(mouseX, mouseY);
         if (textureMode) {
             if (texId != null)
@@ -70,6 +71,7 @@ public class KuiMenuScreen extends AbstractContainerScreen<KuiMenu> {
                 if (e.type.equals("player_inv")) KuiPaint.playerInv(g, e.absX, e.absY);
                 else KuiPaint.overlay(g, this.font, e, mouseX, mouseY);
                 if (!e.tooltip.isEmpty() && e.hit(mouseX, mouseY)) tip = e;
+                else if (itemTip == null) itemTip = KuiPaint.hoveredItem(e, mouseX, mouseY);
             }
         } else {
             KuiPaint.panel(g, leftPos, topPos, data.w(), data.h());
@@ -79,6 +81,7 @@ public class KuiMenuScreen extends AbstractContainerScreen<KuiMenu> {
             for (KuiElement e : widgets.elements()) {
                 KuiPaint.widget(g, this.font, e, mouseX, mouseY);
                 if (!e.tooltip.isEmpty() && e.hit(mouseX, mouseY)) tip = e;
+                else if (itemTip == null) itemTip = KuiPaint.hoveredItem(e, mouseX, mouseY);
             }
         }
         boolean themeHover = themeHit(mouseX, mouseY);
@@ -87,8 +90,12 @@ public class KuiMenuScreen extends AbstractContainerScreen<KuiMenu> {
         if (themeHover)
             g.setTooltipForNextFrame(this.font,
                 Component.literal("Theme: " + KuiThemes.displayName() + " (click to change)"), mouseX, mouseY);
+        else if (tip != null && KuiPaint.tooltipItem(tip.tooltip) != null)
+            g.setTooltipForNextFrame(this.font, KuiPaint.tooltipItem(tip.tooltip), mouseX, mouseY);
         else if (tip != null)
             g.setTooltipForNextFrame(this.font.split(Component.literal(tip.tooltip), 240), mouseX, mouseY);
+        else if (itemTip != null)
+            g.setTooltipForNextFrame(this.font, itemTip, mouseX, mouseY);
         else if (KuiPaint.clippedHover() != null)
             g.setTooltipForNextFrame(this.font.split(Component.literal(KuiPaint.clippedHover()), 240), mouseX, mouseY);
     }

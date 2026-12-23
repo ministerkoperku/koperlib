@@ -1,5 +1,6 @@
 package com.koper.koper_lib.physics;
 
+import com.koper.koper_lib.physics.scope.KhysScope;
 import com.google.gson.*;
 import com.koper.koper_lib.network.KenderSpawnPayload;
 import com.koper.koper_lib.network.KoperNetworking;
@@ -33,7 +34,7 @@ import java.util.List;
 public class KontraWorldData {
 
     private static final int    MAGIC    = 0x4B4B4F4E; // "KKON"
-    private static final byte   VERSION  = 11; // 11 blade hand; 10 poses are exact, no ground fit; 9 body stash; 8 joint limits; 7 block origins; 6 saved ids + joints
+    private static final byte   VERSION  = 12; // 12 joint turn; 11 blade hand; 10 poses are exact, no ground fit; 9 body stash; 8 joint limits; 7 block origins; 6 saved ids + joints
     private static final int    MAX_RECORDS = 100_000;
     private static final int    MAX_RECORD_BYTES = 32 * 1024 * 1024;
     private static final String DIR      = "kontrakcions";
@@ -48,10 +49,24 @@ public class KontraWorldData {
     // the load: writing then put an empty file over every saved body
     private static volatile MinecraftServer loadedFor;
 
-    public static void unload() { loadedFor = null; }
+    public static void unload() {
+        flush();
+        loadedFor = null;
+        written = null;
+        writtenDir = null;
+        lastSaveTick = Long.MIN_VALUE / 2;
+    }
 
     public static void save(MinecraftServer server) {
         if (loadedFor != server) return;
+        if (!KoperPhys.all().isEmpty() || hasSave(server)) saveBodies(server);
+        KoperPhysicsEvents.fireBodiesSaved(server);
+        KhysSaveHold.saved();
+    }
+
+    private static void saveBodies(MinecraftServer server) {
+        KontraRiderMemory.rememberAll(server);
+        KontraRiderMemory.save(dir(server));
         // serialize each kontra to its own byte[] first so we can length-frame it (and one bad block
         // can't desync the whole file — the reader skips exactly recordLength bytes)
         List<byte[]> records = new ArrayList<>();
@@ -118,10 +133,10 @@ public class KontraWorldData {
         }
 
         Path dir = dir(server);
+        byte[] file;
         try {
-            Files.createDirectories(dir);
-            Path tmp = dir.resolve(BIN + ".tmp");
-            try (DataOutputStream o = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(tmp)))) {
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream(64 + records.size() * 4096);
+            try (DataOutputStream o = new DataOutputStream(bytes)) {
                 o.writeInt(MAGIC);
                 o.writeByte(VERSION);
                 o.writeInt(records.size());
@@ -147,18 +162,72 @@ public class KontraWorldData {
                     o.writeFloat(js.motorVel()); o.writeFloat(js.motorForce());
                     o.writeFloat(js.limitMin()); o.writeFloat(js.limitMax());
                     o.writeFloat(KoperPhys.jointBladeHand(saved.getKey()));
+                    float[] turn = KoperPhys.jointTurn(saved.getKey());
+                    if (turn == null) turn = new float[]{0f, 0f, 0f, 1f};
+                    for (float f : turn) o.writeFloat(f);
                 }
             }
+            file = bytes.toByteArray();
+        } catch (IOException ex) {
+            com.koper.koper_lib.coremod.KoperCore.LOGGER.error("[KontraWorldData] save failed: {}", ex.getMessage());
+            return;
+        }
+        lastSaveTick = server.getTickCount();
+        // parked bodies give the same bytes every autosave: nothing to write. MechanikaCraft (2026-12-10) wrote
+        // the unchanged file twice every five minutes on the server thread, one rename took 465 ms
+        if (dir.equals(writtenDir) && java.util.Arrays.equals(file, written)) return;
+        writtenDir = dir;
+        written = file;
+        int count = records.size();
+        // closing the client window kills the JVM mid-shutdown, so a singleplayer save stays on this thread
+        if (server.isDedicatedServer()) pendingWrite = WRITER.submit(() -> write(dir, file, count));
+        else write(dir, file, count);
+    }
+
+    // the last file handed to the writer, so an unchanged world is not written again
+    private static volatile Path writtenDir;
+    private static volatile byte[] written;
+    private static volatile long lastSaveTick = Long.MIN_VALUE / 2;
+    private static volatile java.util.concurrent.Future<?> pendingWrite;
+    // one writer, so files land in the order they were saved
+    private static final java.util.concurrent.ExecutorService WRITER = java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+        Thread thread = new Thread(r, "KoperLib kontra save");
+        thread.setDaemon(true);
+        return thread;
+    });
+
+    private static void write(Path dir, byte[] file, int count) {
+        try {
+            Files.createDirectories(dir);
+            Path tmp = dir.resolve(BIN + ".tmp");
+            Files.write(tmp, file);
             Path target = dir.resolve(BIN);
             try {
                 Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
             } catch (AtomicMoveNotSupportedException amnse) {
                 Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
             }
-            com.koper.koper_lib.coremod.KoperCore.LOGGER.info("[KontraWorldData] saved {} kontraktions", records.size());
+            com.koper.koper_lib.coremod.KoperCore.LOGGER.info("[KontraWorldData] saved {} kontraktions", count);
         } catch (IOException ex) {
             com.koper.koper_lib.coremod.KoperCore.LOGGER.error("[KontraWorldData] save failed: {}", ex.getMessage());
+            written = null;
         }
+    }
+
+    // waits until the last save is on disk: at shutdown, and before a world is read again
+    public static void flush() {
+        var pending = pendingWrite;
+        if (pending == null) return;
+        try { pending.get(); }
+        catch (InterruptedException ex) { Thread.currentThread().interrupt(); }
+        catch (java.util.concurrent.ExecutionException ex) {
+            com.koper.koper_lib.coremod.KoperCore.LOGGER.error("[KontraWorldData] save failed: {}", ex.getCause().getMessage());
+        }
+    }
+
+    // true when no save ran in the last interval, so the fallback timer does not repeat vanilla's autosave
+    public static boolean saveDue(MinecraftServer server, int interval) {
+        return (long) server.getTickCount() - lastSaveTick >= interval;
     }
 
     // a world that had bodies keeps its file. with every body gone the save still has to run, or the
@@ -170,7 +239,9 @@ public class KontraWorldData {
     // ── load ────────────────────────────────────────────────────────────────────
 
     public static void load(MinecraftServer server) {
+        flush();
         loadedFor = server;
+        KontraRiderMemory.load(dir(server), server);
         Path bin = dir(server).resolve(BIN);
         if (Files.exists(bin)) { loadBinary(server, bin); return; }
         // first run after the rewrite — migrate the legacy root JSON if it's there
@@ -235,7 +306,7 @@ public class KontraWorldData {
         int jointCount = in.readInt();
         if (jointCount < 0 || jointCount > 100_000) throw new IOException("insane joint count " + jointCount);
         record KoperSavedJoint(long a, long b, float[] aa, float[] ab, float[] ax, boolean prismatic,
-                               float motorVel, float motorForce, float limitMin, float limitMax, float hand) {}
+                               float motorVel, float motorForce, float limitMin, float limitMax, float hand, float[] turn) {}
         List<KoperSavedJoint> saved = new ArrayList<>();
         for (int i = 0; i < jointCount; i++) {
             long oldA = in.readLong(), oldB = in.readLong();
@@ -247,19 +318,36 @@ public class KontraWorldData {
             float limitMin = version >= 8 ? in.readFloat() : Float.NaN;
             float limitMax = version >= 8 ? in.readFloat() : Float.NaN;
             float hand = version >= 11 ? in.readFloat() : 1f;
+            float[] turn = version >= 12 ? new float[]{ in.readFloat(), in.readFloat(), in.readFloat(), in.readFloat() } : null;
             Long a = remap.get(oldA), b = oldB == 0L ? 0L : remap.get(oldB);
             if (a == null || b == null) continue; // one end didn't come back — joint dies with it
-            saved.add(new KoperSavedJoint(a, b, aa, ab, ax, prismatic, motorVel, motorForce, limitMin, limitMax, hand));
+            saved.add(new KoperSavedJoint(a, b, aa, ab, ax, prismatic, motorVel, motorForce, limitMin, limitMax, hand, turn));
         }
         // the ground fit in spawnRestored can't tell a part that sits inside a bearing's cell on purpose
         // from a body sunk into terrain, so it lifted it ~2 blocks and every joint came back stretched.
         // the joints were closed when saved: put each body back where its joint says. world ends
         // first, then down the chains (a mounted part on a part on a bearing), a few passes deep
+        // a slider has no point to snap to: its body keeps the place it was saved at on its parent and goes
+        // along with whatever the parent moved. left where it stood, a knuckle snapped by 0.2 came back with
+        // its suspension stretched by 0.2 and the springs fired for the first ticks of every load
+        var moved = new java.util.HashMap<Long, float[]>();
         for (var j : saved)
-            if (j.b() == 0L && !j.prismatic()) koperSnapToWorldAnchor(j.a(), j.aa(), j.ab());
+            if (j.b() == 0L && !j.prismatic()) note(moved, j.a(), koperSnapToWorldAnchor(j.a(), j.aa(), j.ab()));
         for (int pass = 0; pass < 4; pass++)
-            for (var j : saved)
-                if (j.b() != 0L && !j.prismatic()) koperSnapChild(j.a(), j.aa(), j.b(), j.ab());
+            for (var j : saved) {
+                if (j.b() == 0L) continue;
+                if (!j.prismatic()) {
+                    note(moved, j.b(), koperSnapChild(j.a(), j.aa(), j.b(), j.ab()));
+                    continue;
+                }
+                float[] parent = moved.get(j.a());
+                if (parent == null) continue;
+                float[] own = moved.getOrDefault(j.b(), new float[3]);
+                float dx = parent[0] - own[0], dy = parent[1] - own[1], dz = parent[2] - own[2];
+                if (dx * dx + dy * dy + dz * dz < 1.0e-6f) continue;
+                KoperPhys.translateKontraktion(j.b(), dx, dy, dz);
+                note(moved, j.b(), new float[]{dx, dy, dz});
+            }
         int revived = 0;
         for (var j : saved) {
             long a = j.a(), b = j.b();
@@ -287,17 +375,28 @@ public class KontraWorldData {
             if (Float.isFinite(j.limitMin()) && Float.isFinite(j.limitMax()))
                 KoperPhys.setJointLimits(jid, j.limitMin(), j.limitMax());
             if (j.motorForce() > 0f) KoperPhys.setJointMotor(jid, j.motorVel(), j.motorForce());
-            if (!prismatic && j.hand() == -1f) KoperPhys.setJointBladeHandedness(jid, -1f);
+            if (!prismatic && j.hand() != 1f) KoperPhys.setJointBladeCode(jid, j.hand());
+            if (!KoperPhys.setJointTurn(jid, j.turn())) {
+                com.koper.koper_lib.coremod.KoperCore.LOGGER.error("[KontraWorldData] joint {}-{} was saved turned and cannot be turned here, left out so it does not tear", a, b);
+                KoperPhys.destroyJoint(jid);
+                continue;
+            }
             revived++;
         }
         if (jointCount > 0)
             com.koper.koper_lib.coremod.KoperCore.LOGGER.info("[KontraWorldData] revived {}/{} joints", revived, jointCount);
     }
 
-    private static void koperSnapToWorldAnchor(long id, float[] localAnchor, float[] worldAnchor) {
+    private static void note(java.util.Map<Long, float[]> moved, long id, float[] by) {
+        if (by == null) return;
+        moved.merge(id, by, (a, b) -> new float[]{a[0] + b[0], a[1] + b[1], a[2] + b[2]});
+    }
+
+    // what the body was moved by, null = not at all
+    private static float[] koperSnapToWorldAnchor(long id, float[] localAnchor, float[] worldAnchor) {
         float[] pos = KoperPhys.getCachedPos(id);
         float[] rot = KoperPhys.getCachedRot(id);
-        if (pos == null || rot == null) return;
+        if (pos == null || rot == null) return null;
         float[] at = KoperPhys.localToWorld(localAnchor[0], localAnchor[1], localAnchor[2], pos, rot);
         float dx = worldAnchor[0] - at[0], dy = worldAnchor[1] - at[1], dz = worldAnchor[2] - at[2];
         float off = dx * dx + dy * dy + dz * dz;
@@ -307,21 +406,23 @@ public class KontraWorldData {
                 com.koper.koper_lib.coremod.KoperCore.LOGGER.info("[KontraWorldData] snapped kontra {} onto its joint by {} {} {}",
                     id, String.format("%.2f", dx), String.format("%.2f", dy), String.format("%.2f", dz));
             KoperPhys.translateKontraktion(id, dx, dy, dz);
+            return new float[]{dx, dy, dz};
         }
+        return null;
     }
 
     // b hangs off a: move b so its anchor lands on a's
-    private static void koperSnapChild(long a, float[] anchorA, long b, float[] anchorB) {
+    private static float[] koperSnapChild(long a, float[] anchorA, long b, float[] anchorB) {
         float[] posA = KoperPhys.getCachedPos(a), rotA = KoperPhys.getCachedRot(a);
-        if (posA == null || rotA == null) return;
-        koperSnapToWorldAnchor(b, anchorB, KoperPhys.localToWorld(anchorA[0], anchorA[1], anchorA[2], posA, rotA));
+        if (posA == null || rotA == null) return null;
+        return koperSnapToWorldAnchor(b, anchorB, KoperPhys.localToWorld(anchorA[0], anchorA[1], anchorA[2], posA, rotA));
     }
 
     // returns [savedId, newId] on spawn (savedId 0 for pre-v6 files), null if dropped
     private static long[] restoreRecord(MinecraftServer server, DataInputStream in, byte version,
                                         HolderGetter<Block> blockLookup) throws IOException {
         long savedId = version >= 6 ? in.readLong() : 0L;
-        String levelKey = in.readUTF();
+        String levelKey = KoperPhys.savedLevelKey(server, in.readUTF());
         float cx = in.readFloat(), cy = in.readFloat(), cz = in.readFloat();
         float qx = in.readFloat(), qy = in.readFloat(), qz = in.readFloat(), qw = in.readFloat();
         // 0 = follows the global default. old saves wrote CORRECT for everything because that WAS the
@@ -372,7 +473,7 @@ public class KontraWorldData {
             }
         }
         CompoundTag stash = version >= 9 ? NbtIo.read(in) : null;
-        long newId = spawnRestored(server, levelKey, cx, cy, cz, qx, qy, qz, qw, states, offsets, stateIds,
+        long newId = spawnRestored(server, savedId, levelKey, cx, cy, cz, qx, qy, qz, qw, states, offsets, stateIds,
             coords, masses, lightCount, aeroMode, blockEntityTags, origins, gridTicks, version < 10);
         // before ON_RESTORE fires, so a listener re-keying its data finds the stash already there
         if (newId > 0 && stash != null) {
@@ -382,8 +483,17 @@ public class KontraWorldData {
         return newId > 0 ? new long[]{savedId, newId} : null;
     }
 
+    private static boolean withinGrid(float[] offsets, int[] coords, int i) {
+        for (int k = 0; k < 3; k++) {
+            float off = offsets[i*3+k];
+            if (!Float.isFinite(off) || Math.abs(off) > KontraGrid.MAX_LOCAL_EXTENT) return false;
+            if (Math.abs(coords[i*3+k]) > KontraGrid.MAX_LOCAL_EXTENT) return false;
+        }
+        return true;
+    }
+
     // shared spawn for both binary + legacy-json restore — returns the new kontra id, -1 if dropped
-    private static long spawnRestored(MinecraftServer server, String levelKey,
+    private static long spawnRestored(MinecraftServer server, long savedId, String levelKey,
                                       float cx, float cy, float cz, float qx, float qy, float qz, float qw,
                                       List<BlockState> states, float[] offsets, int[] stateIds, int[] coords,
                                       float[] masses, int lightCount, AeroMode aeroMode, CompoundTag[] blockEntityTags,
@@ -395,9 +505,19 @@ public class KontraWorldData {
         }
         // air never comes back as a block: an old save that stored it, or a block whose mod is gone.
         // spawned as is it was a collider with nothing drawn in it
-        int kept = 0;
+        int kept = 0, impossible = 0;
         for (int i = 0; i < states.size(); i++) {
             if (states.get(i).isAir()) continue;
+            if (!withinGrid(offsets, coords, i)) {
+                // a save from 2026-10-26 carried a block 20 million blocks from its body (a grid
+                // coordinate written as an offset). priming terrain around it never finished and the
+                // world hung on load. such a block can't be placed anywhere sane; leave it out loudly
+                impossible++;
+                com.koper.koper_lib.coremod.KoperCore.LOGGER.error("[KontraWorldData] dropped {} from a restored body in {}: "
+                    + "offset ({}, {}, {}) local ({}, {}, {}) is outside any grid", states.get(i), levelKey,
+                    offsets[i*3], offsets[i*3+1], offsets[i*3+2], coords[i*3], coords[i*3+1], coords[i*3+2]);
+                continue;
+            }
             if (kept != i) {
                 states.set(kept, states.get(i));
                 System.arraycopy(offsets, i * 3, offsets, kept * 3, 3);
@@ -411,8 +531,9 @@ public class KontraWorldData {
         }
         if (kept == 0) return -1L;
         if (kept < states.size()) {
-            com.koper.koper_lib.coremod.KoperCore.LOGGER.warn("[KontraWorldData] left {} air/missing block(s) out of a restored kontra",
-                states.size() - kept);
+            if (states.size() - kept - impossible > 0)
+                com.koper.koper_lib.coremod.KoperCore.LOGGER.warn("[KontraWorldData] left {} air/missing block(s) out of a restored kontra",
+                    states.size() - kept - impossible);
             states = new ArrayList<>(states.subList(0, kept));
             offsets = java.util.Arrays.copyOf(offsets, kept * 3);
             coords = java.util.Arrays.copyOf(coords, kept * 3);
@@ -449,7 +570,7 @@ public class KontraWorldData {
         float[] rq = { qx, qy, qz, qw };
         double lift = 0;
         String liftedBy = "";
-        KoperPhys.TERRAIN_SCAN_ACTIVE.set(true);
+        var terrainScan = KhysScope.TERRAIN_SCAN.enter();
         try {
             for (int j = 0; fitGround && j < offsets.length; j += 3) {
                 float[] w = KoperPhys.localToWorld(offsets[j], offsets[j+1], offsets[j+2],
@@ -471,7 +592,7 @@ public class KontraWorldData {
                 }
             }
         } finally {
-            KoperPhys.TERRAIN_SCAN_ACTIVE.set(false);
+            terrainScan.close();
         }
         if (lift > 0.02) {
             com.koper.koper_lib.coremod.KoperCore.LOGGER.info("[KontraWorldData] restore lifted kontra out of the ground by {}: {}", String.format("%.2f", lift), liftedBy);
@@ -481,6 +602,8 @@ public class KontraWorldData {
         int ox = Math.round(cx), oy = Math.round(cy), oz = Math.round(cz);
         com.koper.koper_lib.physics.terrain.TerrainSlurper.primeArea(level, worldHandle,
             ox - r, oy - r, oz - r, ox + r, oy + r, oz + r);
+        // same id, same grid address: track graphs and anything else saved with grid positions stay true
+        if (savedId > 0 && !KoperPhys.all().containsKey(savedId)) KoperPhysBridge.reserveKontraId(worldHandle, savedId);
         long kontraId = KoperPhysBridge.spawnKontraktionOffsets(worldHandle, offsets, masses, lightCount, cx, cy, cz);
         if (kontraId <= 0) {
             com.koper.koper_lib.coremod.KoperCore.LOGGER.warn("[KontraWorldData] rust refused restored kontra in {} at {},{},{}", levelKey, cx, cy, cz);
@@ -532,7 +655,7 @@ public class KontraWorldData {
         for (JsonElement el : arr) {
             try {
                 JsonObject kt = el.getAsJsonObject();
-                String levelKey = kt.get("level").getAsString();
+                String levelKey = KoperPhys.savedLevelKey(server, kt.get("level").getAsString());
                 JsonArray blist = kt.getAsJsonArray("blocks");
                 if (blist == null || blist.isEmpty()) continue;
                 int n = blist.size();
@@ -557,7 +680,7 @@ public class KontraWorldData {
                 float cx = kt.get("px").getAsFloat(), cy = kt.get("py").getAsFloat(), cz = kt.get("pz").getAsFloat();
                 float qx = kt.get("qx").getAsFloat(), qy = kt.get("qy").getAsFloat();
                 float qz = kt.get("qz").getAsFloat(), qw = kt.get("qw").getAsFloat();
-                spawnRestored(server, levelKey, cx, cy, cz, qx, qy, qz, qw, states, offsets, stateIds,
+                spawnRestored(server, 0L, levelKey, cx, cy, cz, qx, qy, qz, qw, states, offsets, stateIds,
                     coords, masses, lightCount, AeroMode.CORRECT, new CompoundTag[n], new BlockPos[n], List.of(), true);
             } catch (Exception ex) {
                 com.koper.koper_lib.coremod.KoperCore.LOGGER.warn("[KontraWorldData] skipped a bad legacy kontra: {}", ex.getMessage());

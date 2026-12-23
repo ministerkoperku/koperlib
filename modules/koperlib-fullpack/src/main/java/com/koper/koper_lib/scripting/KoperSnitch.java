@@ -73,6 +73,18 @@ public final class KoperSnitch {
         EARS.computeIfAbsent(what, k -> new java.util.concurrent.CopyOnWriteArrayList<>()).add(ear);
     }
 
+    // cancellable: a pack listener sets e.cancel = true and the action does not happen
+    public static final String BEFORE_BREAK = "player:before_break";
+    public static final String BEFORE_PLACE = "player:before_place";
+
+    /** Asks every pack whether the action may go ahead. True means a listener cancelled it. */
+    public static boolean ask(ServerPlayer who, String what, String... kv) {
+        if (who == null || what == null || who.level().isClientSide() || !UniversalScriptEngine.anyVmAlive()) return false;
+        Map<String, String> bits = new LinkedHashMap<>();
+        for (int i = 0; i + 1 < kv.length; i += 2) bits.put(kv[i], kv[i + 1]);
+        return UniversalScriptEngine.fireCancellable(what, who, bits);
+    }
+
     // kv pairs flat: snitch(player, KILL, "id", "minecraft:zombie", "count", "1")
     public static void snitch(ServerPlayer who, String what, String... kv) {
         if (who == null || what == null || who.level().isClientSide()) return;

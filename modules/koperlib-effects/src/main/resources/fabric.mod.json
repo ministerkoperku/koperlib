@@ -20,6 +20,9 @@
 			"com.koper.koper_lib.kfx.KfxFullpackAddon"
 		]
 	},
+	"mixins": [
+		"koperlib_effects.mixins.json"
+	],
 	"depends": {
 		"koperlib_core": "*",
 		"koperlib_kender": "*",

@@ -1,0 +1,17 @@
+// GreenMarine is optional at runtime: the bridges load only when the mod is present.
+// Compile against its public API jar (api.external / api.render), never ship it.
+def gmRoot = project.hasProperty('koperlib_path')
+        ? project.file(project.property('koperlib_path')) : rootProject.projectDir
+ext.greenmarineJar = project.hasProperty('greenmarine_jar')
+        ? rootProject.file(project.property('greenmarine_jar'))
+        : new File(gmRoot, 'libs/greenmarine-api.jar')
+ext.greenmarineFiles = files(greenmarineJar)
+
+// No API jar (a fresh public clone): leave the bridges out instead of failing the build.
+// The callers load them by name, so a jar built this way simply runs without GreenMarine support.
+ext.greenmarinePresent = greenmarineJar.isFile()
+if (!greenmarinePresent) {
+    logger.lifecycle("GreenMarine API jar not found at ${greenmarineJar}; building ${project.name} without the GreenMarine bridges")
+    sourceSets.main.java.exclude('**/compat/greenmarine/**', '**/kodel/compat/KodelGreenMarine.java')
+    sourceSets.test.java.exclude('**/compat/greenmarine/**')
+}

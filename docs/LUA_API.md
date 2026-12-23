@@ -6,22 +6,35 @@ Lua bindings are supplied by the native scripting engine and Fullpack's Java bri
 
 ## Contents
 
-1. [Read this first: what does not work yet](#read-this-first-what-does-not-work-yet)
-2. [Objects versus namespaces](#objects-versus-namespaces)
-3. [How a script is loaded](#how-a-script-is-loaded)
-4. [Event handlers](#event-handlers)
-5. [Entity and player methods](#entity-and-player-methods)
-6. [Item stack methods](#item-stack-methods)
-7. [koper.world](#koperworld)
-8. [koper.gui](#kopergui)
-9. [koper.pstate and koper.bstate](#koperpstate-and-koperbstate)
-10. [koper.events](#koperevents), including [World events](#world-events-player)
-11. [koper.quest](#koperquest)
-12. [koper.kontra and koper.physics](#koperkontra-and-koperphysics)
-13. [koper.particles and koper.kfx](#koperparticles-and-koperkfx)
-14. [koper.commands, koper.network, koper.data](#kopercommands-kopernetwork-koperdata)
-15. [koper.math](#kopermath)
-16. [Limits and how to get around them](#limits-and-how-to-get-around-them)
+1. [Stability](#stability)
+2. [Read this first: what does not work yet](#read-this-first-what-does-not-work-yet)
+3. [Objects versus namespaces](#objects-versus-namespaces)
+4. [How a script is loaded](#how-a-script-is-loaded)
+5. [Event handlers](#event-handlers)
+6. [Entity and player methods](#entity-and-player-methods)
+7. [Item stack methods](#item-stack-methods)
+8. [koper.world](#koperworld)
+9. [koper.gui](#kopergui)
+10. [koper.pstate and koper.bstate](#koperpstate-and-koperbstate)
+11. [koper.events](#koperevents), including [World events](#world-events-player)
+12. [koper.quest](#koperquest)
+13. [koper.kontra and koper.physics](#koperkontra-and-koperphysics)
+14. [koper.particles and koper.kfx](#koperparticles-and-koperkfx)
+15. [koper.commands, koper.network, koper.data](#kopercommands-kopernetwork-koperdata)
+16. [koper.math](#kopermath)
+17. [Limits and how to get around them](#limits-and-how-to-get-around-them)
+
+## Stability
+
+This is apiver **1.0.0**, the first stable Lua API. Everything on this page is **stable** unless it is listed below: the name, arguments, return value and meaning stay the same until the next apiver major. [KOPERLIB.md](KOPERLIB.md#versions-and-stability) explains the versions and the pack keys.
+
+**Experimental** functions need an opt in. List the feature key under `experimental` in `pack.kopermeta`, or set `"experimental": true` for all of them. Without it the call raises an error naming the feature. They may change in any update.
+
+**Legacy** names still work in K1, print one warning per pack, and are removed in K2. `koperlib migrate` rewrites them.
+
+[LUA_API_REFERENCE.md](LUA_API_REFERENCE.md) lists every function with its tier, every feature key and every legacy name. That page is generated from the same table the runtime gate reads, so it is always current.
+
+A pack with `"api": "none"` skips all of this: no opt ins, no legacy warnings, and no promise that it keeps working across KoperLib versions.
 
 ## Read this first: what does not work yet
 
@@ -34,7 +47,7 @@ Unsupported entrypoints:
 * `koper.ui.screen(title)`. Replaced by KUI. Define a page in `guis/` and open it with `koper.gui.open`.
 * `koper.mixin.inject(...)` and `koper.mixin.override(...)`. A pack is hot reloaded and class loading happens once, so a mixin in a pack could never work. Use a `@KoperHook` in the pack's `java/` folder, or write a real Fabric mod.
 * `koper.register_attribute(name, opts)`. Attributes must exist before the world loads. Use the `attributes` field in item or entity JSON.
-* `koper.physics.spawn_ragdoll(opts)`. No ragdoll system exists. Spawn a small kontraption and push it with `koper.kontra.apply_impulse`.
+* `koper.physics.spawn_ragdoll(opts)`. Ragdolls are not spawned as objects. Living entities hit by a fast kontraption ragdoll on their own (see [KHYSICS.md](KHYSICS.md#impacts-and-ragdolls)); for a loose physical object, spawn a small kontraption and push it with `koper.kontra.apply_impulse`.
 * `koper.physics.set_gravity_zone(opts)`. Khysics gravity is per dimension, not per region. Set `gravity` for the dimension in the pack's khysics json.
 
 ### One thing with a sharp edge
@@ -137,7 +150,7 @@ entity:teleport(x, y, z [, dimension])
 entity:get_look_dir()              -> {x=, y=, z=}
 ```
 
-`get_look_direction` is an alias of `get_look_dir`. `teleport` with a dimension id such as `"mypack:moon"` moves the entity to that dimension; `koper.entity.teleport(e, x, y, z, dimension)` takes it the same way.
+`get_look_direction` is a legacy alias of `get_look_dir`. `teleport` with a dimension id such as `"mypack:moon"` moves the entity to that dimension; the legacy `koper.entity.teleport(e, x, y, z, dimension)` takes it the same way.
 
 ### Health and damage
 
@@ -174,7 +187,7 @@ player:kick(reason)
 player:give(itemId [, count])
 ```
 
-`give_item` is an alias of `give`. Calling a player method on a non player entity is harmless, the command just goes nowhere.
+`give_item` is a legacy alias of `give`. Calling a player method on a non player entity is harmless, the command just goes nowhere.
 
 ### State queries
 
@@ -219,7 +232,7 @@ koper.world.set_time(ticks)
 koper.world.set_weather(name)
 
 koper.world.set_block(x, y, z, blockId)
-koper.world.fill_blocks(x1,y1,z1, x2,y2,z2, blockId)
+koper.world.fill_blocks(x1,y1,z1, x2,y2,z2, blockId)   -- experimental: fill_blocks
 
 koper.world.summon(entityId, x, y, z)
 koper.world.drop_item(x, y, z, itemId [, count])
@@ -243,7 +256,7 @@ koper.world.log(message)
 ```
 koper.gui.open(player, pageId)
 koper.gui.close(player)
-koper.gui.hud(player, pageId [, show])
+koper.gui.hud(player, pageId [, show])        -- experimental: hud
 koper.gui.set(widgetId, value)
 koper.gui.set_slot(slot, itemId [, count])
 koper.gui.clear_slot(slot)
@@ -288,15 +301,45 @@ These go through a synchronous bridge, so a `get` immediately after a `set` sees
 The cross pack bus.
 
 ```
-koper.events.on(name, function(data) end)
-koper.events.fire(name, data)
+koper.events.on(name, function(data) end [, { priority = 0 }])
+koper.events.fire(name, data)          -> cancelled
+koper.events.fire_json(name, json)     -> cancelled
 ```
 
 Two packs can talk without knowing about each other. Namespaced names like `mypack:door_opened` avoid collisions.
 
-Every handler registered for a name gets called, in registration order. This used to overwrite instead, so two scripts in one pack caring about the same event meant the second one silently won. Older docs that mention that limit are out of date.
+Every handler registered for a name gets called. Higher `priority` runs first; equal priorities run in registration order. Between two packs, priority is the only ordering there is.
+
+A handler cancels by setting `data.cancel = true`, the same shape as Bedrock's before events. The remaining handlers still run and can see the flag, or clear it. `fire` returns `true` when the event ends cancelled. Cancelling only stops the game for events that say they can be cancelled, such as `player:before_break`; for anything else it is a flag the listeners agree on.
+
+```lua
+koper.events.on("player:before_break", function(e)
+  if e.id == "minecraft:diamond_block" then e.cancel = true end
+end, { priority = 10 })
+```
+
+A handler that raises an error is logged and skipped, and the others still run. The script timeout is the exception: it stops the whole fire.
 
 Java can fire into the same bus, and `@KoperSubscribe` methods receive bus events.
+
+### Timers
+
+Experimental, feature `timers`.
+
+```
+koper.later(ticks, fn)    -> handle     -- once, after ticks server ticks
+koper.every(ticks, fn)    -> handle     -- every ticks server ticks
+handle:cancel()           -> boolean    -- false if it already ran or was cancelled
+```
+
+Ticks are server ticks, so timers pause with the server and die on reload with the rest of the VM. `fn` gets no arguments and no `koper._ctx`; capture the player or position in a local. A timer killed by the script timeout is cancelled so it cannot eat every following tick. A pack can have 4096 pending timers.
+
+```lua
+function on_use(player, pos)
+  player:send_message("3...")
+  koper.later(60, function() player:send_message("go!") end)
+end
+```
 
 ### World events (`player:*`)
 
@@ -316,6 +359,8 @@ end)
 | `player:got` | `id`, `count` | something entered the inventory by pickup or `/give`. **Not** menu transfers: shift-clicking a crafting result or a chest stack is silent, see the note below |
 | `player:advancement` | `id`, `criterion` | an advancement finished, not merely progressed |
 | `player:join` / `player:left` | `id` | connection |
+| `player:before_break` | `id`, `x`, `y`, `z` | about to break a block. **Cancellable** |
+| `player:before_place` | `id`, `x`, `y`, `z` | about to place a block. **Cancellable** |
 | `player:dimension` | `from`, `to` | changed dimension |
 | `player:chunk` | `x`, `z` | crossed into another chunk |
 | `player:heartbeat` | `dim` | once a second, per player |
@@ -349,6 +394,8 @@ These go through the synchronous addon path, the same one `koper.pstate` uses, s
 
 ## koper.kontra and koper.physics
 
+Experimental: `koper.kontra` needs the `kontra` feature, `launch` and `spawn_projectile` need `physics`.
+
 The split is not the obvious one. **`koper.kontra` acts on an existing kontraption by id. `koper.physics` makes new physical things.**
 
 ```
@@ -364,11 +411,36 @@ koper.physics.spawn_projectile({ entity_type =, x =, y =, z =, ... })
 
 `spawn_ragdoll` and `set_gravity_zone` raise an error saying what to use instead: a small kontraption with an impulse, and per dimension gravity in the khysics json.
 
+`koper.grab` (feature `grab`, needs Khysics) is the grab key's hold for a pack's item: the same pull, throw and limits as pressing H.
+
+```
+koper.grab.start(player)    -- grab the body under the crosshair; nil, or why not
+koper.grab.held(player)     -- id of the body in hand, or nil
+koper.grab.let_go(player)
+koper.grab.throw(player)    -- let go and push it the way the player looks
+koper.grab.pocket(player)   -- into the inventory as its blocks; nil, or why not
+koper.grab.reach(player [, distance])     -- hand distance from the eyes, 1 to 12; sets when given
+koper.grab.strength(player [, multiplier]) -- 1 is the grab key's; up to grabMaxStrength (khysics.json)
+koper.grab.grip(player)     -- {body, x, y, z}: the held point in the body's frame, for a KFX body anchor
+```
+
+`reach` and `strength` return the value after clamping, or nil when nothing is held. Strength scales both what the hand lifts (`grabLiftMass`) and how hard it pulls and throws. A hold started this way ends when the player switches away from the item they held.
+
+**The mouse wheel.** An item with `"scroll": true` takes the wheel while Ctrl or Alt is held (a plain wheel still changes hotbar slot). Each notch arrives in the item's pack as a bus event:
+
+```lua
+koper.events.on("item:scroll", function(e)
+  -- e.item, e.delta (+1 away from the player, -1 toward), e.ctrl, e.shift, e.alt, e.player
+end)
+``` The Physics Testing Fullpack's gravity gun (`fullpacks/physics_testing/scripts/gravity_gun.lua`) is the whole example.
+
 Kontraption lifecycle events arrive on the normal bus: listen for `kontra_spawn`, `kontra_tick`, `kontra_destroy`.
 
 Deeper material in [KHYSICS.md](KHYSICS.md).
 
 ## koper.particles and koper.kfx
+
+`koper.particles` is stable. `koper.kfx` is experimental, feature `kfx`.
 
 ```
 koper.particles.spawn(id, x, y, z [, count])
@@ -420,7 +492,7 @@ scripts are dynamic declarations and are linked on their next lookup.
 `link`, `output`, `on`, `budget`, `register`, and `play`; they return the builder for chaining. `play`
 registers/validates the graph, accepts `start`, `finish` (or `end`), `parameters`, and optional `seed`,
 then returns a live handle. A vector array such as `{1, 2, 3}` is a fixed world anchor. Explicit anchor
-tables support `world`, `entity`, `bone`, and `between`, plus `socket`, `offset`, and missing policies
+tables support `world`, `entity`, `bone`, `between` and `body` (`{type = "body", body = id, ["local"] = {x, y, z}}`, a point on a Khysics body in its own frame, as `koper.grab.grip` gives it), plus `socket`, `offset`, and missing policies
 `detach`, `freeze`, `fade`, or `kill`. Entity sockets are `feet`, `center`, `eyes`, `main_hand`, and
 `off_hand`.
 
@@ -435,7 +507,7 @@ Effect authoring is covered in [KFX_PARTICLE_ENGINE.md](KFX_PARTICLE_ENGINE.md).
 ## koper.commands, koper.network, koper.data
 
 ```
-koper.commands.run(commandString)         -- works, runs as the server
+koper.commands.run(commandString)         -- runs as the server, without chat feedback
 koper.network.send_to_player(uuid, msg)   -- works
 koper.network.broadcast(msg)              -- works
 koper.network.send_title_all(title [, sub])
@@ -467,17 +539,19 @@ Note these are convenience wrappers; plain Lua arithmetic is fine and often clea
 
 ## Limits and how to get around them
 
-**Everything is synchronous.** There is no async, no coroutine that survives a tick, no timer. To do something later, use the JSON action `later` with a delay, or count ticks in `on_tick`.
+**The standard library is sandboxed.** `math`, `string`, `table`, `utf8` and `coroutine` work as in plain Lua 5.4. `os` has only `time`, `clock`, `date` and `difftime`. There is no `io`, `package`, `require`, `dofile`, `loadfile` or `string.dump`, and `load` compiles source text only. Share code between scripts of one pack through globals, and between packs through `koper.events`. The only exception is a noapiver pack with `"sandbox": false` on a server and clients that all set `trustFullpacks` (see [KOPERLIB.md](KOPERLIB.md#versions-and-stability)).
 
-**No timer API.** Count in `on_tick` against `koper.world.get_time()`, or store a deadline in `bstate`.
+**Everything is synchronous.** There is no async and no coroutine survives a tick. To do something later, use the experimental `koper.later` / `koper.every`, the JSON action `later`, or count ticks in `on_tick`. Timers do not survive a reload; for a deadline that must, store it in `bstate`.
 
-**Handlers on one event name run in registration order** and none of them can cancel the rest. Order between two packs cannot be expressed, so nothing should depend on it.
+**Handlers on one event name run by priority**, then in registration order. A cancel does not stop later handlers; it is a flag they all see.
 
 **World reads are bounded on purpose.** `get_entities_in_radius` caps at 64 entities and a 128 block radius, because the query crosses to Java synchronously and an unbounded sweep would stall the tick. Larger queries belong in a pack Java hook, which holds the real `ServerLevel`.
 
 **Reads cost a round trip.** Every `get_block` is a synchronous call into Java. One per tick is nothing; a thousand in a loop is a stutter. Cache what is possible in a file local.
 
 **A new command needs a dispatcher rebuild.** `commands.register` during a reload takes effect after the next `/reload` or relog, because Brigadier builds its tree at server start. The return value says which happened.
+
+**Memory is capped per pack** at `scriptMemoryMb` (64 MB by default). Going over raises `not enough memory` in the script that allocated; the pack keeps running.
 
 **Heavy loops block the tick.** The timeout kills a runaway script, but a merely slow one just makes the server slow. Move real computation to Java or Rust.
 

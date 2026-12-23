@@ -163,3 +163,33 @@ fn struct_queries_spread_into_fields() {
     assert_eq!(run_with("t.left_arm = q.bone_origin('leftarm'); return t.left_arm.y - 2;", &q, |_| {}), 20.0);
     assert_eq!(run_with("v.trs = q.bone_orientation_trs('rightleg'); t.a = v.trs.r.x; return t.a;", &q, |_| {}), -30.0);
 }
+
+// a pack could take the game down with brackets: the parser overflowed the stack of whoever read it.
+// half a megabyte is less than any thread the game reads packs or draws on
+#[test]
+fn hostile_expressions_are_errors_and_long_honest_ones_run() {
+    let work = || {
+        let error = |src: String| Book::default().compile(&src).1.is_some();
+        let n = 200_000;
+        assert!(error("(".repeat(n)));
+        assert!(error(format!("{}1{}", "(".repeat(n), ")".repeat(n))));
+        assert!(error("math.abs(".repeat(n)));
+        assert!(error("{".repeat(n)));
+        assert!(error("a.b[".repeat(n)) && error("array.a[".repeat(n)) && error("loop(1,".repeat(n)));
+        assert!(error(format!("{}1", "1?".repeat(n))) && error(format!("{}1", "0?1:".repeat(n))));
+        assert!(error(format!("{}1", "v.x=".repeat(n))));
+        assert!(error(format!("{}1", "-".repeat(n))) && error(format!("{}1", "!".repeat(n))));
+        assert!(error(format!("1{}", "+q.x".repeat(n))) && error(format!("1{}", "&&q.x".repeat(n))));
+        // would be 2^40 ops
+        assert!(error(format!("{}q.x{}", "q.in_range(".repeat(40), ",0,1)".repeat(40))));
+
+        assert_eq!(run(&format!("{}1{}", "(".repeat(100), ")".repeat(100))), 1.0);
+        assert_eq!(run_with(&format!("0{}", "+q.x".repeat(900)), &[("x", 1.0)], |_| {}), 900.0);
+        assert_eq!(run_with(&format!("{}7", "q.x==5?1:".repeat(500)), &[("x", 1.0)], |_| {}), 7.0);
+        assert_eq!(run_with(&format!("{} return v.x;", "v.x = v.x + 1;".repeat(3000)), &[], |_| {}), 3000.0);
+        // the deepest tree the limits let through: every bracket opens before a long chain
+        let deep = format!("{}0{}", "(".repeat(120), format!("{})", "+q.x".repeat(8)).repeat(120));
+        assert_eq!(run_with(&deep, &[("x", 1.0)], |_| {}), 960.0);
+    };
+    std::thread::Builder::new().stack_size(512 << 10).spawn(work).unwrap().join().unwrap();
+}

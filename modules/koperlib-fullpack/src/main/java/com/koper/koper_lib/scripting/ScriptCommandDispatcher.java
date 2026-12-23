@@ -718,7 +718,8 @@ public final class ScriptCommandDispatcher {
             }
             case ScriptCommand.RunCmd(var command) -> {
                 try {
-                    server.getCommands().getDispatcher().execute(command, server.createCommandSourceStack());
+                    // silent: a script's /title or /effect must not tell every operator about it in chat
+                    server.getCommands().getDispatcher().execute(command, server.createCommandSourceStack().withSuppressedOutput());
                 } catch (Exception e) {
                     KoperLib.LOGGER.warn("[ScriptCmd] run_cmd failed '{}': {}", command, e.getMessage());
                 }

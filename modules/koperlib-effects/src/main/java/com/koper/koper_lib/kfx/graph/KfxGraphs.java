@@ -10,7 +10,7 @@ public final class KfxGraphs {
 
     public static void declare(KfxOrigin origin, KfxGraph graph) {
         REGISTRY.declare(origin, graph);
-        com.koper.koper_lib.coremod.KoperCore.LOGGER.info("[KFX] declared {} graph {}",
+        com.koper.koper_lib.core.KoperLog.detail(com.koper.koper_lib.coremod.KoperCore.LOGGER, "[KFX] declared {} graph {}",
             origin.name().toLowerCase(java.util.Locale.ROOT), graph.id());
     }
 
@@ -32,6 +32,10 @@ public final class KfxGraphs {
 
     public static Map<String, KfxLinkedGraph> commitReload() {
         return REGISTRY.commitReload();
+    }
+
+    public static boolean finishFailedReload() {
+        return REGISTRY.finishFailedReload();
     }
 
     public static void abortReload() {

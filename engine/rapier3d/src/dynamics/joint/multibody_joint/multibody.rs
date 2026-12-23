@@ -1,7 +1,11 @@
 use super::multibody_link::{MultibodyLink, MultibodyLinkVec};
 use super::multibody_workspace::MultibodyWorkspace;
 use crate::alloc_prelude::*;
-use crate::dynamics::{RigidBodyHandle, RigidBodySet, RigidBodyType, RigidBodyVelocity};
+use crate::dynamics::integration_parameters::SpringCoefficients;
+use crate::dynamics::solver::{GenericJointConstraint, WritebackId};
+use crate::dynamics::{
+    IntegrationParameters, RigidBodyHandle, RigidBodySet, RigidBodyType, RigidBodyVelocity,
+};
 use crate::math::{
     ANG_DIM, AngDim, AngVector, DIM, DVector, Dim, Jacobian, Pose, Real, SPATIAL_DIM,
     SimdAngVector, Vector,
@@ -58,6 +62,34 @@ fn concat_rb_mass_matrix(
     result
 }
 
+/// A holonomic coupling between two generalized coordinates of a single
+/// [`Multibody`], `q2 = coeff · q1 + offset`, enforced as a velocity-level
+/// equality constraint. This is how MuJoCo's `<equality><joint>` (a polynomial
+/// joint-to-joint coupling) is represented for the linear (first-order) case —
+/// e.g. the robotiq gripper's two driver joints moving together.
+#[cfg_attr(feature = "serde-serialize", derive(Serialize, Deserialize))]
+#[derive(Copy, Clone, Debug)]
+pub struct MultibodyDofCoupling {
+    /// Internal id of the link carrying the first joint.
+    pub link1: usize,
+    /// Local free-DoF index of the coupled DoF within `link1` (its position in
+    /// that link's slice of the generalized vectors).
+    pub dof1: usize,
+    /// Spatial-coordinate axis (`0..6`) of `link1`'s coupled DoF, used to read
+    /// its generalized position from the joint coords.
+    pub axis1: usize,
+    /// Internal id of the link carrying the second joint.
+    pub link2: usize,
+    /// Local free-DoF index of the coupled DoF within `link2`.
+    pub dof2: usize,
+    /// Spatial-coordinate axis (`0..6`) of `link2`'s coupled DoF.
+    pub axis2: usize,
+    /// Linear coupling coefficient: the constraint is `q2 − coeff·q1 − offset = 0`.
+    pub coeff: Real,
+    /// Constant offset of the coupling.
+    pub offset: Real,
+}
+
 /// An articulated body simulated using the reduced-coordinates approach.
 #[cfg_attr(feature = "serde-serialize", derive(Serialize, Deserialize))]
 #[derive(Clone, Debug)]
@@ -66,6 +98,10 @@ pub struct Multibody {
     pub(crate) links: MultibodyLinkVec,
     pub(crate) velocities: DVector,
     pub(crate) damping: DVector,
+    /// Per-DoF reflected rotor inertia (matches MuJoCo’s concept of `armature`).
+    pub(crate) armature: DVector,
+    /// Per-DoF dry joint friction (matches MuJoCo’s `frictionloss`).
+    pub(crate) frictions: DVector,
     pub(crate) accelerations: DVector,
 
     body_jacobians: Vec<Jacobian<Real>>,
@@ -86,6 +122,10 @@ pub struct Multibody {
     pub(crate) root_is_dynamic: bool,
     pub(crate) solver_id: u32,
     self_contacts_enabled: bool,
+    /// Holonomic couplings between two of this multibody's generalized
+    /// coordinates (`q2 = coeff·q1 + offset`), e.g. MuJoCo's
+    /// `<equality><joint>`. Resolved as velocity constraints each step.
+    couplings: Vec<MultibodyDofCoupling>,
 
     /*
      * Workspaces.
@@ -112,6 +152,8 @@ impl Multibody {
             links: MultibodyLinkVec(Vec::new()),
             velocities: DVector::zeros(0),
             damping: DVector::zeros(0),
+            armature: DVector::zeros(0),
+            frictions: DVector::zeros(0),
             accelerations: DVector::zeros(0),
             body_jacobians: Vec::new(),
             augmented_mass: DMatrix::zeros(0, 0),
@@ -127,6 +169,7 @@ impl Multibody {
             i_coriolis_dt: Jacobian::zeros(0),
             root_is_dynamic: false,
             self_contacts_enabled,
+            couplings: Vec::new(),
             // solver_workspace: Some(SolverWorkspace::new()),
         }
     }
@@ -188,6 +231,12 @@ impl Multibody {
                 mb.damping
                     .rows_mut(assembly_id, link_ndofs)
                     .copy_from(&self.damping.rows(link.assembly_id, link_ndofs));
+                mb.armature
+                    .rows_mut(assembly_id, link_ndofs)
+                    .copy_from(&self.armature.rows(link.assembly_id, link_ndofs));
+                mb.frictions
+                    .rows_mut(assembly_id, link_ndofs)
+                    .copy_from(&self.frictions.rows(link.assembly_id, link_ndofs));
                 mb.accelerations
                     .rows_mut(assembly_id, link_ndofs)
                     .copy_from(&self.accelerations.rows(link.assembly_id, link_ndofs));
@@ -210,34 +259,34 @@ impl Multibody {
     }
 
     pub(crate) fn append(&mut self, mut rhs: Multibody, parent: usize, joint: MultibodyJoint) {
+        let joint_ndofs = joint.ndofs();
         let rhs_root_ndofs = rhs.links[0].joint.ndofs();
+        let ndofs_before_append = self.velocities.len();
+        let base_internal_id = self.links.len();
         // Values for rhs will be copied into the buffers of `self` starting at this index.
-        let rhs_copy_shift = self.ndofs + joint.ndofs();
+        let rhs_copy_shift = ndofs_before_append + joint_ndofs;
         // Number of dofs to copy from rhs. The root’s dofs isn’t included because it will be
-        // replaced by `joint.
+        // replaced by `joint`.
         let rhs_copy_ndofs = rhs.ndofs - rhs_root_ndofs;
 
         // Adjust the ids of all the rhs links except the first one.
-        let base_assembly_id = self.velocities.len() - rhs_root_ndofs + joint.ndofs();
-        let base_internal_id = self.links.len() + 1;
-        let base_parent_id = self.links.len();
-
         for link in &mut rhs.links.0[1..] {
-            link.assembly_id += base_assembly_id;
+            link.assembly_id =
+                (link.assembly_id + ndofs_before_append + joint_ndofs) - rhs_root_ndofs;
             link.internal_id += base_internal_id;
-            link.parent_internal_id += base_parent_id;
+            link.parent_internal_id += base_internal_id;
         }
 
         // Adjust the first link.
         {
             rhs.links[0].joint = joint;
-            rhs.links[0].assembly_id = self.velocities.len();
-            rhs.links[0].internal_id = self.links.len();
+            rhs.links[0].assembly_id = ndofs_before_append;
+            rhs.links[0].internal_id = base_internal_id;
             rhs.links[0].parent_internal_id = parent;
         }
 
         // Grow buffers then append data from rhs.
-        self.grow_buffers(rhs_copy_ndofs + rhs.links[0].joint.ndofs(), rhs.links.len());
+        self.grow_buffers(rhs_copy_ndofs + joint_ndofs, rhs.links.len());
 
         if rhs_copy_ndofs > 0 {
             self.velocities
@@ -246,14 +295,21 @@ impl Multibody {
             self.damping
                 .rows_mut(rhs_copy_shift, rhs_copy_ndofs)
                 .copy_from(&rhs.damping.rows(rhs_root_ndofs, rhs_copy_ndofs));
+            self.armature
+                .rows_mut(rhs_copy_shift, rhs_copy_ndofs)
+                .copy_from(&rhs.armature.rows(rhs_root_ndofs, rhs_copy_ndofs));
+            self.frictions
+                .rows_mut(rhs_copy_shift, rhs_copy_ndofs)
+                .copy_from(&rhs.frictions.rows(rhs_root_ndofs, rhs_copy_ndofs));
             self.accelerations
                 .rows_mut(rhs_copy_shift, rhs_copy_ndofs)
                 .copy_from(&rhs.accelerations.rows(rhs_root_ndofs, rhs_copy_ndofs));
         }
 
+        // Set the default damping for the new joint.
         rhs.links[0]
             .joint
-            .default_damping(&mut self.damping.rows_mut(base_assembly_id, rhs_root_ndofs));
+            .default_damping(&mut self.damping.rows_mut(ndofs_before_append, joint_ndofs));
 
         self.links.append(&mut rhs.links);
         self.ndofs = self.velocities.len();
@@ -340,6 +396,33 @@ impl Multibody {
         &mut self.damping
     }
 
+    /// The vector of per-DoF armature (reflected rotor inertia) of this multibody: additional
+    /// inertia added directly to the mass matrix, simulating the joint's own weight distribution.
+    #[inline]
+    pub fn armature(&self) -> &DVector {
+        &self.armature
+    }
+
+    /// Mutable vector of per-DoF armature (reflected rotor inertia) of this
+    /// multibody.
+    #[inline]
+    pub fn armature_mut(&mut self) -> &mut DVector {
+        &mut self.armature
+    }
+
+    /// The vector of per-DoF dry joint friction (MuJoCo's `frictionloss`, in N
+    /// or N·m): the largest force friction may generate on that DoF.
+    #[inline]
+    pub fn frictions(&self) -> &DVector {
+        &self.frictions
+    }
+
+    /// Mutable vector of per-DoF dry joint friction of this multibody.
+    #[inline]
+    pub fn frictions_mut(&mut self) -> &mut DVector {
+        &mut self.frictions
+    }
+
     pub(crate) fn add_link(
         &mut self,
         parent: Option<usize>, // TODO: should be a RigidBodyHandle?
@@ -405,17 +488,32 @@ impl Multibody {
         let len = self.velocities.len();
         self.velocities.resize_vertically_mut(len + ndofs, 0.0);
         self.damping.resize_vertically_mut(len + ndofs, 0.0);
+        self.armature.resize_vertically_mut(len + ndofs, 0.0);
+        self.frictions.resize_vertically_mut(len + ndofs, 0.0);
         self.accelerations.resize_vertically_mut(len + ndofs, 0.0);
         self.body_jacobians
             .extend((0..num_jacobians).map(|_| Jacobian::zeros(0)));
     }
 
-    pub(crate) fn update_acceleration(&mut self, bodies: &RigidBodySet) {
+    pub(crate) fn update_acceleration(&mut self, dt: Real, bodies: &RigidBodySet) {
         if self.ndofs == 0 {
             return; // Nothing to do.
         }
 
         self.accelerations.fill(0.0);
+
+        // If there is significant movement, the semi-implicit coriolis term
+        // occasionally cause instabilities due to the matrix being near singular.
+        // To prevent that, we enable a check that verifies the result and fallbacks
+        // to the explicit term if needed
+        let check_implicit_coriolis_divergence = dt * self.velocities.amax() >= 1.0e-3;
+        // Generalized forces that derive from positions or external inputs
+        // (gravity, user forces, spring position terms).
+        let mut pos_forces = DVector::zeros(if check_implicit_coriolis_divergence {
+            self.ndofs
+        } else {
+            0
+        });
 
         // Eqn 42 to 45
         for i in 0..self.links.len() {
@@ -477,20 +575,134 @@ impl Multibody {
                 external_forces.as_vector(),
                 1.0,
             );
+
+            if check_implicit_coriolis_divergence {
+                let applied_forces = Force::new(rb.forces.force, rb.forces.torque);
+                pos_forces.gemv_tr(
+                    1.0,
+                    &self.body_jacobians[i],
+                    applied_forces.as_vector(),
+                    1.0,
+                );
+            }
         }
 
         self.accelerations
             .cmpy(-1.0, &self.damping, &self.velocities, 1.0);
 
+        // Implicit joint springs: backward-Euler at `q⁺ = q + dt·v⁺` gives `-k·(q − rest) − k·dt·v⁺`,
+        // with the `v⁺` part implicit via the `dt²·k` mass-matrix diagonal (see `update_mass_matrix`).
+        // Consistency requires BOTH `-k·(q − rest)` and `-k·dt·v` here, else the spring is only semi-implicit.
+        for li in 0..self.links.len() {
+            let mut idx = self.links[li].assembly_id;
+            let locked = self.links[li].joint.data.locked_axes.bits();
+            for a in 0..SPATIAL_DIM {
+                if (locked >> a) & 1 == 0 {
+                    let k = self.links[li].joint.spring_stiffness[a];
+                    if k != 0.0 {
+                        let q = self.links[li].joint.coords[a];
+                        let rest = self.links[li].joint.spring_ref[a];
+                        let spring_pos_force = -k * (q - rest);
+                        self.accelerations[idx] += spring_pos_force - k * dt * self.velocities[idx];
+                        if check_implicit_coriolis_divergence {
+                            pos_forces[idx] += spring_pos_force;
+                        }
+                    }
+                    idx += 1;
+                }
+            }
+        }
+
+        // Snapshot the full generalized forces: the energy guard may need them
+        // for a re-solve with the plain mass matrix.
+        let gen_forces = if check_implicit_coriolis_divergence {
+            self.accelerations.clone()
+        } else {
+            DVector::zeros(0)
+        };
+
         self.augmented_mass_indices
             .with_rearranged_rows_mut(&mut self.accelerations, |accs| {
                 self.acc_inv_augmented_mass.solve_mut(accs);
             });
+
+        if check_implicit_coriolis_divergence {
+            self.free_velocity_energy_guard(dt, &gen_forces, &pos_forces);
+        }
+    }
+
+    // If the semi-implicit coriolis solve introduces more energy than the external
+    // forces’ work, we recalculate without the coriolis term in the mass matrix.
+    //
+    // This operates by calculating the effective kinematic energy added by the
+    // external forces after the solve with the semi-implicit mass matrix, and
+    // compare it with the force’s work. If the energy delta exceeds a threshold
+    // (indicating undesired/unrealistic energy injection), we fall back to re-solving
+    // the forces effect but using only the mass matrix without the implicit coriolis
+    // terms.
+    fn free_velocity_energy_guard(&mut self, dt: Real, gen_forces: &DVector, pos_forces: &DVector) {
+        let eff_dim = self.augmented_mass_indices.dim_after_removal(self.ndofs);
+        if eff_dim == 0 {
+            return;
+        }
+
+        // Move all quantities to the kinematic-reduced ordering of the
+        // factorized matrices (no-op when there is no kinematic dof).
+        let mut v = self.velocities.clone();
+        let mut f = gen_forces.clone();
+        let mut f_pos = pos_forces.clone();
+        self.augmented_mass_indices.rearrange_rows(&mut v, true);
+        self.augmented_mass_indices.rearrange_rows(&mut f, true);
+        self.augmented_mass_indices.rearrange_rows(&mut f_pos, true);
+
+        let m = self.augmented_mass.view((0, 0), (eff_dim, eff_dim));
+        let v = v.rows(0, eff_dim);
+        let f = f.rows(0, eff_dim);
+        let f_pos = f_pos.rows(0, eff_dim);
+
+        let energy_delta_minus_work = |accelerations: &DVector| -> Option<Real> {
+            let mut a = accelerations.clone();
+            self.augmented_mass_indices.rearrange_rows(&mut a, true);
+            let a = a.rows(0, eff_dim).into_owned();
+            if !a.iter().all(|x| x.is_finite()) {
+                return None;
+            }
+            let m_a = m * &a;
+            let energy_delta = dt * v.dot(&m_a) + 0.5 * dt * dt * a.dot(&m_a);
+            let work = dt * v.dot(&f) + 0.5 * dt * dt * a.dot(&f_pos);
+            // Margin: a small fraction of the current kinetic energy to absorb
+            // discretization error on healthy steps.
+            let kinetic_energy = 0.5 * v.dot(&(m * v));
+            let energy_margin = 1.0e-2 * kinetic_energy + 1.0e-8;
+            Some(energy_delta - work - energy_margin)
+        };
+
+        match energy_delta_minus_work(&self.accelerations) {
+            Some(excess) if excess <= 0.0 => (), // Implicit update didn’t introduce too much extra energy.
+            _ => {
+                // The implicit solve injected energy (or produced non-finite
+                // values): fall back to the plain mass matrix.
+                self.accelerations.copy_from(gen_forces);
+                self.augmented_mass_indices.with_rearranged_rows_mut(
+                    &mut self.accelerations,
+                    |accs| {
+                        self.inv_augmented_mass.solve_mut(accs);
+                    },
+                );
+
+                // Last-chance check: if all else fails, just clear the accelerations vector
+                // instead of breaking the simulation. Hopefully it will get back to a
+                // sane result in a close timestep.
+                if !self.accelerations.iter().all(|x| x.is_finite()) {
+                    self.accelerations.fill(0.0);
+                }
+            }
+        }
     }
 
     /// Computes the constant terms of the dynamics.
     #[profiling::function]
-    pub(crate) fn update_dynamics(&mut self, dt: Real, bodies: &mut RigidBodySet) {
+    pub(crate) fn update_velocities(&mut self, bodies: &mut RigidBodySet) {
         /*
          * Compute velocities.
          * NOTE: this is needed for kinematic bodies too.
@@ -521,11 +733,6 @@ impl Multibody {
 
             bodies.index_mut_internal(link.rigid_body).vels = new_rb_vels;
         }
-
-        /*
-         * Update augmented mass matrix.
-         */
-        self.update_inertias(dt, bodies);
     }
 
     fn update_body_jacobians(&mut self) {
@@ -579,7 +786,7 @@ impl Multibody {
         }
     }
 
-    fn update_inertias(&mut self, dt: Real, bodies: &RigidBodySet) {
+    pub(crate) fn update_mass_matrix(&mut self, dt: Real, bodies: &RigidBodySet) {
         if self.ndofs == 0 {
             return; // Nothing to do.
         }
@@ -595,15 +802,12 @@ impl Multibody {
 
         self.augmented_mass_indices.clear();
 
-        if self.coriolis_v.len() != self.links.len() {
-            self.coriolis_v.resize(
-                self.links.len(),
-                OMatrix::<Real, Dim, Dyn>::zeros(self.ndofs),
-            );
-            self.coriolis_w.resize(
-                self.links.len(),
-                OMatrix::<Real, AngDim, Dyn>::zeros(self.ndofs),
-            );
+        // Resize coriolis workspaces if the link count or number of DOFs change.
+        let coriolis_ndofs = self.coriolis_v.first().map(|m| m.ncols());
+        if self.coriolis_v.len() != self.links.len() || coriolis_ndofs != Some(self.ndofs) {
+            self.coriolis_v = vec![OMatrix::<Real, Dim, Dyn>::zeros(self.ndofs); self.links.len()];
+            self.coriolis_w =
+                vec![OMatrix::<Real, AngDim, Dyn>::zeros(self.ndofs); self.links.len()];
             self.i_coriolis_dt = Jacobian::zeros(self.ndofs);
         }
 
@@ -788,11 +992,37 @@ impl Multibody {
         }
 
         /*
-         * Damping.
+         * Damping and armature.
+         *
+         * Damping is a velocity-proportional force made implicit, so it adds
+         * `dt · d` to the mass-matrix diagonal. Armature is a "reflected
+         * rotor inertia" (additional inertia to account for the joint’s
+         * mass and geometry itself): it adds to the diagonal directly.
          */
         for i in 0..self.ndofs {
-            self.acc_augmented_mass[(i, i)] += self.damping[i] * dt;
-            self.augmented_mass[(i, i)] += self.damping[i] * dt;
+            let diag = self.damping[i] * dt + self.armature[i];
+            self.acc_augmented_mass[(i, i)] += diag;
+            self.augmented_mass[(i, i)] += diag;
+        }
+
+        // Implicit joint springs: `dt²·k` on the mass-matrix diagonal (force term in `update_acceleration`)
+        // keeps a stiff spring on a low-inertia link stable where an explicit position motor injects energy.
+        // The spring lives on the link's `MultibodyJoint` so it travels with the link through topology changes.
+        let dt2 = dt * dt;
+        for li in 0..self.links.len() {
+            let mut idx = self.links[li].assembly_id;
+            let locked = self.links[li].joint.data.locked_axes.bits();
+            for a in 0..SPATIAL_DIM {
+                if (locked >> a) & 1 == 0 {
+                    let k = self.links[li].joint.spring_stiffness[a];
+                    if k != 0.0 {
+                        let d = k * dt2;
+                        self.acc_augmented_mass[(idx, idx)] += d;
+                        self.augmented_mass[(idx, idx)] += d;
+                    }
+                    idx += 1;
+                }
+            }
         }
 
         let effective_dim = self
@@ -822,6 +1052,136 @@ impl Multibody {
                 .view((0, 0), (effective_dim, effective_dim))
                 .into_owned(),
         );
+    }
+
+    /// Per-DoF inverse joint-space inertia `diag(M⁻¹)` at the current configuration, where `M`
+    /// includes armature but excludes joint damping and springs — MuJoCo's `dof_invweight0`: the
+    /// apparent inverse inertia at each DoF with all other DoFs free, including the articulated
+    /// coupling. Re-runs forward kinematics and reassembles the mass matrix, so intended for
+    /// occasional use (e.g. sizing `<joint springdamper>` springs at load time), not every step.
+    pub fn dof_inverse_inertia(&mut self, bodies: &RigidBodySet) -> DVector {
+        // Resolve the root joint type (a fixed base may still be a 6-DoF free root pre-collapse)
+        // so `ndofs` is final, then assemble `M`. `dt = 0` drops the `dt·damping` and
+        // `dt²·stiffness` diagonal terms, leaving exactly `M + armature`.
+        self.forward_kinematics(bodies, false);
+        self.update_mass_matrix(0.0, bodies);
+
+        let n = self.ndofs;
+        let mut out = DVector::zeros(n);
+        if n == 0 {
+            return out;
+        }
+        // `(M⁻¹)[i, i]` for each DoF: solve `M x = e_i` and read `x[i]`. The `inv_augmented_mass`
+        // factorization lives in the kinematic-reduced ordering, so route the unit vector through
+        // the same rearrangement the solver uses.
+        let mut e = DVector::zeros(n);
+        for i in 0..n {
+            e.fill(0.0);
+            e[i] = 1.0;
+            self.augmented_mass_indices
+                .with_rearranged_rows_mut(&mut e, |b| {
+                    self.inv_augmented_mass.solve_mut(b);
+                });
+            out[i] = e[i];
+        }
+        out
+    }
+
+    /// Adds a holonomic coupling between two of this multibody's generalized
+    /// coordinates (`q2 = coeff·q1 + offset`), enforced as a velocity-level
+    /// equality constraint each step. See [`MultibodyDofCoupling`].
+    pub fn add_dof_coupling(&mut self, coupling: MultibodyDofCoupling) {
+        self.couplings.push(coupling);
+    }
+
+    /// The DoF couplings declared on this multibody.
+    pub fn couplings(&self) -> &[MultibodyDofCoupling] {
+        &self.couplings
+    }
+
+    /// The number of dry-friction rows `link_id`'s joint will emit: one per
+    /// free DoF whose `frictionloss` entry is non-zero.
+    pub(crate) fn num_friction_constraints(&self, link_id: usize) -> usize {
+        let Some(link) = self.link(link_id) else {
+            return 0;
+        };
+        let ndofs = link.joint().ndofs();
+        (0..ndofs)
+            .filter(|i| self.frictions[link.assembly_id + i] > 0.0)
+            .count()
+    }
+
+    /// Number of coupling constraints "owned" by `owner_link` — couplings whose first joint
+    /// (`link1`) is that link. Each coupling is generated once, by `link1` (which always has a
+    /// free DoF and so is an active link in the solver island, unlike a possibly-fixed root).
+    pub(crate) fn num_couplings_owned_by(&self, owner_link: usize) -> usize {
+        self.couplings
+            .iter()
+            .filter(|c| c.link1 == owner_link)
+            .count()
+    }
+
+    /// Generates the velocity constraints for the DoF couplings owned by `owner_link` into
+    /// `out[..]`: each coupling `q2 = coeff·q1 + offset` is one bilateral constraint with jacobian
+    /// `J = e_{q2} − coeff·e_{q1}` and a rhs pulling the position drift back to zero.
+    pub(crate) fn coupling_velocity_constraints(
+        &self,
+        owner_link: usize,
+        params: &IntegrationParameters,
+        mut j_id: usize,
+        jacobians: &mut DVector,
+        out: &mut [GenericJointConstraint],
+    ) -> usize {
+        let ndofs = self.ndofs;
+        let erp_inv_dt = SpringCoefficients::<Real>::joint_defaults().erp_inv_dt(params.dt);
+
+        let mut i = 0;
+        for c in self.couplings.iter().filter(|c| c.link1 == owner_link) {
+            let g1 = self.links[c.link1].assembly_id + c.dof1;
+            let g2 = self.links[c.link2].assembly_id + c.dof2;
+            let q1 = self.links[c.link1].joint().coords()[c.axis1];
+            let q2 = self.links[c.link2].joint().coords()[c.axis2];
+
+            // Jacobian J = e_{g2} − coeff·e_{g1}, then WJ = M⁻¹ J.
+            jacobians.rows_mut(j_id, ndofs * 2).fill(0.0);
+            jacobians[j_id + g2] += 1.0;
+            jacobians[j_id + g1] -= c.coeff;
+            for k in 0..ndofs {
+                jacobians[j_id + ndofs + k] = jacobians[j_id + k];
+            }
+            self.inv_augmented_mass
+                .solve_mut(&mut jacobians.rows_mut(j_id + ndofs, ndofs));
+
+            // lhs = Jᵀ M⁻¹ J = Σ J[k]·WJ[k]; only g1/g2 entries of J are nonzero.
+            let lhs = jacobians[j_id + ndofs + g2] - c.coeff * jacobians[j_id + ndofs + g1];
+
+            let drift = q2 - c.coeff * q1 - c.offset;
+
+            out[i] = GenericJointConstraint {
+                is_rigid_body1: false,
+                solver_vel1: u32::MAX,
+                ndofs1: 0,
+                j_id1: 0,
+                is_rigid_body2: false,
+                solver_vel2: self.solver_id,
+                ndofs2: ndofs,
+                j_id2: j_id,
+                joint_id: usize::MAX, // internal: no impulse writeback.
+                impulse: 0.0,
+                impulse_bounds: [-Real::MAX, Real::MAX],
+                inv_lhs: crate::utils::inv(lhs),
+                rhs: drift * erp_inv_dt,
+                rhs_wo_bias: 0.0,
+                cfm_coeff: 0.0,
+                cfm_gain: 0.0,
+                writeback_id: WritebackId::Dof(0),
+            };
+
+            j_id += 2 * ndofs;
+            i += 1;
+        }
+
+        i
     }
 
     /// The generalized velocity at the multibody_joint of the given link.
@@ -894,6 +1254,8 @@ impl Multibody {
 
                     self.velocities = self.velocities.clone().insert_rows(0, SPATIAL_DIM, 0.0);
                     self.damping = self.damping.clone().insert_rows(0, SPATIAL_DIM, 0.0);
+                    self.armature = self.armature.clone().insert_rows(0, SPATIAL_DIM, 0.0);
+                    self.frictions = self.frictions.clone().insert_rows(0, SPATIAL_DIM, 0.0);
                     self.accelerations =
                         self.accelerations.clone().insert_rows(0, SPATIAL_DIM, 0.0);
 
@@ -903,6 +1265,8 @@ impl Multibody {
                 } else {
                     assert!(self.velocities.len() >= SPATIAL_DIM);
                     assert!(self.damping.len() >= SPATIAL_DIM);
+                    assert!(self.armature.len() >= SPATIAL_DIM);
+                    assert!(self.frictions.len() >= SPATIAL_DIM);
                     assert!(self.accelerations.len() >= SPATIAL_DIM);
 
                     let fixed_joint = MultibodyJoint::fixed(root_pose);
@@ -914,11 +1278,15 @@ impl Multibody {
                     if self.ndofs == 0 {
                         self.velocities = DVector::zeros(0);
                         self.damping = DVector::zeros(0);
+                        self.armature = DVector::zeros(0);
+                        self.frictions = DVector::zeros(0);
                         self.accelerations = DVector::zeros(0);
                     } else {
                         self.velocities =
                             self.velocities.index((prev_root_ndofs.., 0)).into_owned();
                         self.damping = self.damping.index((prev_root_ndofs.., 0)).into_owned();
+                        self.armature = self.armature.index((prev_root_ndofs.., 0)).into_owned();
+                        self.frictions = self.frictions.index((prev_root_ndofs.., 0)).into_owned();
                         self.accelerations = self
                             .accelerations
                             .index((prev_root_ndofs.., 0))
@@ -1028,8 +1396,7 @@ impl Multibody {
                 let parent_rb = &bodies[parent_link.rigid_body];
                 let link_rb = &bodies[link.rigid_body];
                 let c0 = parent_link.local_to_world * parent_rb.mprops.local_mprops.local_com;
-                let c2 =
-                    link.local_to_world * Vector::from(link.joint.data.local_frame2.translation);
+                let c2 = link.local_to_world * link.joint.data.local_frame2.translation;
                 let c3 = link.local_to_world * link_rb.mprops.local_mprops.local_com;
 
                 link.shift02 = c2 - c0;
@@ -1236,48 +1603,105 @@ impl Multibody {
         (j.dot(&invm_j), j.dot(&self.generalized_velocity()))
     }
 
-    // #[cfg(feature = "parallel")]
-    // #[inline]
-    // pub(crate) fn has_active_internal_constraints(&self) -> bool {
-    //     self.links()
-    //         .any(|link| link.joint().num_velocity_constraints() != 0)
-    // }
+    /// Fills `jacobians` with the relative jacobian `J = J2ᵀ·f2 − J1ᵀ·f1` of two links of `self`, then `M⁻¹·J`
+    /// (e.g. a loop closure). The difference must be explicit: per-link blocks lose the `J1ᵀ·W·J2` effective-mass
+    /// coupling since both act on the same generalized velocities. Cancellation-vanished rows are zeroed so the solver skips them.
+    pub(crate) fn fill_relative_jacobians(
+        &self,
+        link_id1: usize,
+        unit_force1: Vector,
+        unit_torque1: AngVector,
+        link_id2: usize,
+        unit_force2: Vector,
+        unit_torque2: AngVector,
+        j_id: &mut usize,
+        jacobians: &mut DVector,
+    ) {
+        if self.ndofs == 0 {
+            return;
+        }
 
-    #[cfg(feature = "parallel")]
-    #[inline]
-    #[allow(dead_code)] // That will likely be useful when we re-introduce intra-island parallelism.
-    pub(crate) fn num_active_internal_constraints_and_jacobian_lines(&self) -> (usize, usize) {
-        let num_constraints: usize = self
-            .links
-            .iter()
-            .map(|l| l.joint().num_velocity_constraints())
-            .sum();
-        (num_constraints, num_constraints)
+        let wj_id = *j_id + self.ndofs;
+        let force1 = Force {
+            linear: unit_force1,
+            angular: unit_torque1,
+        };
+        let force2 = Force {
+            linear: unit_force2,
+            angular: unit_torque2,
+        };
+
+        let link1 = &self.links[link_id1];
+        let link2 = &self.links[link_id2];
+
+        {
+            let jb1 = &self.body_jacobians[link1.internal_id];
+            let jb2 = &self.body_jacobians[link2.internal_id];
+
+            // Use the (overwritten below) W·J slot as scratch for J1ᵀ·f1.
+            let (mut out_j, mut scratch) =
+                jacobians.rows_range_pair_mut(*j_id..*j_id + self.ndofs, wj_id..wj_id + self.ndofs);
+            jb2.tr_mul_to(force2.as_vector(), &mut out_j);
+            jb1.tr_mul_to(force1.as_vector(), &mut scratch);
+            out_j.axpy(-1.0, &scratch, 1.0);
+
+            // Cancellation guard: the reference scale is the magnitude of the dot-product operands,
+            // not their results (which may be pure cancellation noise when the direction isn’t
+            // expressible by the dofs). Rows below ~1000·ε times that scale are noise, not a constraint.
+            let scale_sq = jb1.norm_squared() * force1.as_vector().norm_squared()
+                + jb2.norm_squared() * force2.as_vector().norm_squared();
+            let eps = Real::EPSILON * 1.0e3;
+            if out_j.norm_squared() <= eps * eps * scale_sq {
+                out_j.fill(0.0);
+            }
+        }
+
+        // TODO: Optimize with a copy_nonoverlapping?
+        for i in 0..self.ndofs {
+            jacobians[wj_id + i] = jacobians[*j_id + i];
+        }
+
+        {
+            let mut out_invm_j = jacobians.rows_mut(wj_id, self.ndofs);
+            self.augmented_mass_indices
+                .with_rearranged_rows_mut(&mut out_invm_j, |out_invm_j| {
+                    self.inv_augmented_mass.solve_mut(out_invm_j);
+                });
+        }
+
+        *j_id += self.ndofs * 2;
     }
 }
 
 #[cfg_attr(feature = "serde-serialize", derive(Serialize, Deserialize))]
 #[derive(Clone, Debug)]
 struct IndexSequence {
-    first_to_remove: usize,
+    first_to_remove: u32,
     index_map: Vec<usize>,
 }
 
 impl IndexSequence {
+    const NONE: u32 = u32::MAX;
+
     fn new() -> Self {
         Self {
-            first_to_remove: usize::MAX,
+            first_to_remove: Self::NONE,
             index_map: vec![],
         }
     }
 
+    /// Index of the first removed dof, assuming there is one.
+    fn start(&self) -> usize {
+        self.first_to_remove as usize
+    }
+
     fn clear(&mut self) {
-        self.first_to_remove = usize::MAX;
+        self.first_to_remove = Self::NONE;
         self.index_map.clear();
     }
 
     fn keep(&mut self, i: usize) {
-        if self.first_to_remove == usize::MAX {
+        if self.first_to_remove == Self::NONE {
             // Nothing got removed yet. No need to register any
             // special indexing.
             return;
@@ -1287,16 +1711,16 @@ impl IndexSequence {
     }
 
     fn remove(&mut self, i: usize) {
-        if self.first_to_remove == usize::MAX {
-            self.first_to_remove = i;
+        if self.first_to_remove == Self::NONE {
+            self.first_to_remove = i as u32;
         }
     }
 
     fn dim_after_removal(&self, original_dim: usize) -> usize {
-        if self.first_to_remove == usize::MAX {
+        if self.first_to_remove == Self::NONE {
             original_dim
         } else {
-            self.first_to_remove + self.index_map.len()
+            self.start() + self.index_map.len()
         }
     }
 
@@ -1305,19 +1729,19 @@ impl IndexSequence {
         mat: &mut na::Matrix<Real, R, C, S>,
         clear_removed: bool,
     ) {
-        if self.first_to_remove == usize::MAX {
+        if self.first_to_remove == Self::NONE {
             // Nothing to rearrange.
             return;
         }
 
         for (target_shift, source) in self.index_map.iter().enumerate() {
-            let target = self.first_to_remove + target_shift;
+            let target = self.start() + target_shift;
             let (mut target_col, source_col) = mat.columns_range_pair_mut(target, *source);
             target_col.copy_from(&source_col);
         }
 
         if clear_removed {
-            mat.columns_range_mut(self.first_to_remove + self.index_map.len()..)
+            mat.columns_range_mut(self.start() + self.index_map.len()..)
                 .fill(0.0);
         }
     }
@@ -1327,19 +1751,19 @@ impl IndexSequence {
         mat: &mut na::Matrix<Real, R, C, S>,
         clear_removed: bool,
     ) {
-        if self.first_to_remove == usize::MAX {
+        if self.first_to_remove == Self::NONE {
             // Nothing to rearrange.
             return;
         }
 
         for mut col in mat.column_iter_mut() {
             for (target_shift, source) in self.index_map.iter().enumerate() {
-                let target = self.first_to_remove + target_shift;
+                let target = self.start() + target_shift;
                 col[target] = col[*source];
             }
 
             if clear_removed {
-                col.rows_range_mut(self.first_to_remove + self.index_map.len()..)
+                col.rows_range_mut(self.start() + self.index_map.len()..)
                     .fill(0.0);
             }
         }
@@ -1349,14 +1773,14 @@ impl IndexSequence {
         &self,
         mat: &mut na::Matrix<Real, R, C, S>,
     ) {
-        if self.first_to_remove == usize::MAX {
+        if self.first_to_remove == Self::NONE {
             // Nothing to rearrange.
             return;
         }
 
         for mut col in mat.column_iter_mut() {
             for (target_shift, source) in self.index_map.iter().enumerate().rev() {
-                let target = self.first_to_remove + target_shift;
+                let target = self.start() + target_shift;
                 col[*source] = col[target];
                 col[target] = 0.0;
             }

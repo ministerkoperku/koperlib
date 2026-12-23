@@ -98,13 +98,13 @@ final class BrPytania {
         int os = switch (pole.charAt(pole.length() - 1)) { case 'y' -> 1; case 'z' -> 2; default -> 0; };
         return switch (n) {
             case "bone_origin", "bone_pivot" -> f(s -> {
-                float[] o = BrAktorzy.boneOrigin(s.e, sarg(a, 0));
+                float[] o = BrAktorzy.boneOrigin(s, sarg(a, 0));
                 return o == null ? 0 : o[os];
             });
             case "bone_orientation_trs" -> {
                 int grupa = pole.startsWith("r") ? 3 : pole.startsWith("s") ? 6 : 0;
                 yield f(s -> {
-                    float[] trs = BrAktorzy.boneTrs(s.e, sarg(a, 0));
+                    float[] trs = BrAktorzy.boneTrs(s, sarg(a, 0));
                     return trs == null ? (grupa == 6 ? 1 : 0) : trs[grupa + os];
                 });
             }
@@ -216,7 +216,7 @@ final class BrPytania {
 
     private static EquipmentSlot slot(String s) {
         return switch (s.toLowerCase(Locale.ROOT)) {
-            case "slot.weapon.offhand", "off_hand", "offhand", "1" -> EquipmentSlot.OFFHAND;
+            case "slot.weapon.offhand", "off_hand", "offhand", "1", "1.0" -> EquipmentSlot.OFFHAND;
             case "slot.armor.head", "head" -> EquipmentSlot.HEAD;
             case "slot.armor.chest", "chest" -> EquipmentSlot.CHEST;
             case "slot.armor.legs", "legs" -> EquipmentSlot.LEGS;
@@ -287,8 +287,7 @@ final class BrPytania {
     }
 
     private static boolean isFirstPerson(Stan s) {
-        Minecraft mc = Minecraft.getInstance();
-        return mc.getCameraEntity() == s.e && mc.options.getCameraType().isFirstPerson();
+        return s.fp && !s.ui;
     }
 
     private static P make(String n, List<Object> a) {

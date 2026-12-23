@@ -8,5 +8,6 @@ public final class KoperstuffClient implements ClientModInitializer {
     public void onInitializeClient() {
         KoperDebugHud.register();
         KfxPodglad.wlacz();
+        RagdollPodglad.wlacz();
     }
 }

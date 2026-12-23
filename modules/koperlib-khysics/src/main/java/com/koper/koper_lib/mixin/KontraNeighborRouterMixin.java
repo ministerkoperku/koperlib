@@ -1,5 +1,6 @@
 package com.koper.koper_lib.mixin;
 
+import com.koper.koper_lib.physics.scope.KhysScope;
 import com.koper.koper_lib.physics.KontraGrid;
 import com.koper.koper_lib.physics.KontraGridContext;
 import com.koper.koper_lib.physics.KoperPhys;
@@ -9,6 +10,8 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.redstone.Orientation;
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -27,7 +30,7 @@ public abstract class KontraNeighborRouterMixin {
     @Inject(method = "updateNeighborsAt(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/redstone/Orientation;)V",
             at = @At("HEAD"), cancellable = true)
     private void koperlib$gridFanout(BlockPos pos, Block block, Orientation orientation, CallbackInfo ci) {
-        if (KoperPhys.REAL_WORLD_LOOKUP.get()) return;
+        if (KhysScope.REAL_WORLD_LOOKUP.active()) return;
         ServerLevel level = (ServerLevel)(Object)this;
         KontraGrid grid = KoperPhys.gridAtLogical(level, pos);
         if (grid == null) return;
@@ -38,7 +41,7 @@ public abstract class KontraNeighborRouterMixin {
     @Inject(method = "updateNeighborsAtExceptFromFacing", at = @At("HEAD"), cancellable = true)
     private void koperlib$gridFanoutExcept(BlockPos pos, Block block, Direction skip, Orientation orientation,
                                            CallbackInfo ci) {
-        if (KoperPhys.REAL_WORLD_LOOKUP.get()) return;
+        if (KhysScope.REAL_WORLD_LOOKUP.active()) return;
         ServerLevel level = (ServerLevel)(Object)this;
         KontraGrid grid = KoperPhys.gridAtLogical(level, pos);
         if (grid == null) return;
@@ -49,7 +52,7 @@ public abstract class KontraNeighborRouterMixin {
     @Inject(method = "neighborChanged(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/level/redstone/Orientation;)V",
             at = @At("HEAD"), cancellable = true)
     private void koperlib$gridPoke(BlockPos pos, Block block, Orientation orientation, CallbackInfo ci) {
-        if (KoperPhys.REAL_WORLD_LOOKUP.get()) return;
+        if (KhysScope.REAL_WORLD_LOOKUP.active()) return;
         ServerLevel level = (ServerLevel)(Object)this;
         KontraGrid grid = KoperPhys.gridAtLogical(level, pos);
         if (grid != null) {
@@ -64,7 +67,7 @@ public abstract class KontraNeighborRouterMixin {
             at = @At("HEAD"), cancellable = true)
     private void koperlib$gridPokeFull(BlockState state, BlockPos pos, Block block, Orientation orientation,
                                        boolean movedByPiston, CallbackInfo ci) {
-        if (KoperPhys.REAL_WORLD_LOOKUP.get()) return;
+        if (KhysScope.REAL_WORLD_LOOKUP.active()) return;
         ServerLevel level = (ServerLevel)(Object)this;
         KontraGrid grid = KoperPhys.gridAtLogical(level, pos);
         if (grid != null) {
@@ -77,16 +80,10 @@ public abstract class KontraNeighborRouterMixin {
 
     // vanilla terrain sim must never see kontra projections — grass under a parked kontra was dying
     // to dirt en masse (SpreadingSnowyBlock.randomTick read the overlay as "covered by solid")
-    @Inject(method = "tickChunk", at = @At("HEAD"))
-    private void koperlib$realTickChunkIn(net.minecraft.world.level.chunk.LevelChunk chunk, int randomTickSpeed,
-                                          CallbackInfo ci) {
-        KoperPhys.WORLD_RANDOM_TICK.set(true);
-    }
-
-    @Inject(method = "tickChunk", at = @At("RETURN"))
-    private void koperlib$realTickChunkOut(net.minecraft.world.level.chunk.LevelChunk chunk, int randomTickSpeed,
-                                           CallbackInfo ci) {
-        KoperPhys.WORLD_RANDOM_TICK.set(false);
+    @WrapMethod(method = "tickChunk")
+    private void koperlib$realTickChunk(net.minecraft.world.level.chunk.LevelChunk chunk, int randomTickSpeed,
+                                        Operation<Void> original) {
+        KhysScope.WORLD_RANDOM_TICK.run(() -> original.call(chunk, randomTickSpeed));
     }
 
     // world-context poke landing on a kontra's projection cell: survival logic would run against the

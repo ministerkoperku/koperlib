@@ -28,8 +28,9 @@ import java.util.List;
 public final class KenderRenderer {
 
     private static volatile boolean capsInit = false;
-    private static final java.util.Map<net.minecraft.world.level.block.entity.BlockEntity, BlockEntityRenderState> BE_STATES =
-        new java.util.WeakHashMap<>();
+    private static final KenderBlockEntityFrames BLOCK_ENTITY_FRAMES = new KenderBlockEntityFrames();
+
+    public static KenderBlockEntityFrames blockEntityFrames() { return BLOCK_ENTITY_FRAMES; }
     private static final java.util.Set<String> BE_RENDER_ERRORS = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private static final Quaternionf ROT_TMP = new Quaternionf();
     private static final Quaternionf INV_ROT_TMP = new Quaternionf();
@@ -83,6 +84,8 @@ public final class KenderRenderer {
             }
         });
         registerOutlineHook();
+        KhysicsSettingsScreen.register();
+        KhysicsConfigScreen.register();
     }
 
     // which path actually drew each block, once per block. no string building per frame — that log
@@ -105,9 +108,38 @@ public final class KenderRenderer {
         com.koper.koper_lib.coremod.KoperCore.LOGGER.info("[GridDbg-C] render {} -> {} maska={}", bs.getBlock(), path, Integer.toBinaryString(mask & 63));
     }
 
+    // idle chests of each body, kept on the GPU in body space (see KenderEntityBatch.StaticGroup)
+    private static final java.util.IdentityHashMap<KenderClientState.KontraRenderData, KenderEntityBatch.StaticGroup> STATIC_GROUPS = new java.util.IdentityHashMap<>();
+    private static final java.util.Set<KenderClientState.KontraRenderData> drawnGroups = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    private static final org.joml.Matrix4f BODY_POSE = new org.joml.Matrix4f();
+    private static int groupFrame;
+    private static net.minecraft.client.multiplayer.ClientLevel groupLevel;
+
+    private static KenderEntityBatch.StaticGroup staticGroup(KenderClientState.KontraRenderData k) {
+        if (k.blockEntities.isEmpty() || !KenderEntityBatch.available()
+                || !com.koper.koper_lib.kender.KenderConfig.get().kenderBlockEntities) return null;
+        return STATIC_GROUPS.computeIfAbsent(k, ignored -> KenderEntityBatch.staticGroup());
+    }
+
+    // bodies culled this frame hide their chests, bodies gone (or a new level) free them
+    private static void settleGroups() {
+        var level = Minecraft.getInstance().level;
+        var it = STATIC_GROUPS.entrySet().iterator();
+        while (it.hasNext()) {
+            var e = it.next();
+            if (level != groupLevel || KenderClientState.getById(e.getKey().id) != e.getKey()) { e.getValue().release(); it.remove(); }
+            else if (!drawnGroups.contains(e.getKey())) e.getValue().hide();
+        }
+        groupLevel = level;
+    }
+
     private static void collectSubmits(net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderContext ctx) {
         {
-            if (!KenderBridge.isOk() || KenderClientState.isEmpty()) return;
+            if (!KenderBridge.isOk()) return;
+            if (KenderClientState.isEmpty()) {
+                if (!STATIC_GROUPS.isEmpty()) { drawnGroups.clear(); settleGroups(); }
+                return;
+            }
 
             // block changes only flagged themselves — ship them now, before anything reads the
             // Rust mesh this frame. same frame, so nothing is ever drawn from stale geometry.
@@ -115,7 +147,9 @@ public final class KenderRenderer {
 
             if (!capsInit) {
                 capsInit = true;
-                KenderBridge.detectAndUploadCaps();
+                // asking SDL about Vulkan while OpenGL holds the frame cost the context: MC's very next
+                // buffer map failed and took the game down on the first frame with a body in it
+                if (KenderFrame.vulkanActive()) KenderBridge.detectAndUploadCaps();
                 com.koper.koper_lib.coremod.KoperCore.LOGGER.info("[Kender] ready (mesh shaders: {})", KenderBridge.hasMeshShaders());
             }
 
@@ -130,6 +164,8 @@ public final class KenderRenderer {
             KontraLagSniffer.frame();
             KontraLightBook.nextFrame();
             statePoolAt = 0;
+            drawnGroups.clear();
+            groupFrame++;
 
             for (var k : KenderClientState.all()) {
                 float[] rp = KenderClientState.renderPos(k, nowNs);
@@ -137,6 +173,11 @@ public final class KenderRenderer {
                 if (rp == null || rr == null) continue;
                 KontraLagSniffer.kontra();
                 float px = rp[0], py = rp[1], pz = rp[2];
+
+                // a giant draws from baked chunks, what this loop still sees is what cannot be baked. its
+                // pose goes down even off screen: native culls with it, and a stale one is a ghost
+                KontraHull hull = KontraHull.forBody(k);
+                if (hull != null) hull.draw(k, px, py, pz, ROT_TMP.set(rr[0], rr[1], rr[2], rr[3]), cam, lightEngine);
 
                 // whole-kontra reject before we touch a single block. the bound is a sphere so it
                 // survives any rotation — no need to rebuild an OBB every frame just to cull.
@@ -150,12 +191,15 @@ public final class KenderRenderer {
                 }
 
                 var rot = ROT_TMP.set(rr[0], rr[1], rr[2], rr[3]);
+                int[] onlyThese = hull != null ? hull.specials() : null;
                 var cameraLocal = CAMERA_LOCAL_TMP.set((float)(cam.x - px), (float)(cam.y - py), (float)(cam.z - pz));
                 INV_ROT_TMP.set(rot).conjugate().transform(cameraLocal);
 
                 byte[] masks = k.renderMasks;
                 var biome = mc.level.getBiome(new BlockPos(Math.round(px), Math.round(py), Math.round(pz)));
                 double rx = px - cam.x, ry = py - cam.y, rz = pz - cam.z;
+                if (hull != null) hull.submitCpu(collector, poseStack, rx, ry, rz, rot, cam);
+                KhysDryHullClient.submitMask(collector, poseStack, k, px, py, pz, rx, ry, rz, rot);
 
                 var cfg = com.koper.koper_lib.physics.KhysicsConfig.get();
                 float cullDistSq = cfg.kenderBlockCullDistance > 0
@@ -166,17 +210,26 @@ public final class KenderRenderer {
                 long profLoop = KontraLagSniffer.mark();
                 KontraLagSniffer.seen(k.states.length);
 
-                for (int i = 0; i < k.states.length; i++) {
+                // under a cut view buried blocks show, their culled faces with them
+                boolean cutting = com.koper.koper_lib.api.render.KenderCutAway.active();
+                int loopCount = onlyThese != null ? onlyThese.length : k.states.length;
+                for (int walk = 0; walk < loopCount; walk++) {
+                    int i = onlyThese != null ? onlyThese[walk] : walk;
                     BlockState bs = k.states[i];
                     if (bs == null || bs.isAir()) continue;
-                    if (masks != null && i < masks.length && masks[i] == 0 && bs.canOcclude()) {
+                    if (!cutting && masks != null && i < masks.length && masks[i] == 0 && bs.isSolidRender()) {
                         KontraLagSniffer.maskCull();
                         continue;
                     }
                     if (maxBlocks > 0 && renderedCount >= maxBlocks) break;
 
                     float ox = k.offsets[i*3], oy = k.offsets[i*3+1], oz = k.offsets[i*3+2];
-                    var localPos = LOCAL_POS_TMP.set(Math.round(ox), Math.round(oy), Math.round(oz));
+                    float[] moved = KontraCellShift.shift(k.id, LOCAL_POS_TMP.set(k.locals[i*3], k.locals[i*3+1], k.locals[i*3+2]), bs);
+                    if (moved != null) { ox += moved[0]; oy += moved[1]; oz += moved[2]; }
+                    // the block's own key, never a rounded offset: a body split off another one, or re-centred, keeps
+                    // its keys while its offsets move, and the rounded one names a neighbour. cracks, local data,
+                    // block entities and neighbour lookups all went to the wrong block on such bodies
+                    var localPos = LOCAL_POS_TMP.set(k.locals[i*3], k.locals[i*3+1], k.locals[i*3+2]);
                     int breakStage = KenderMiningClient.stage(k.id, localPos);
 
                     rotOff.set(ox, oy, oz);
@@ -190,6 +243,9 @@ public final class KenderRenderer {
                         KontraLagSniffer.distCull();
                         continue;
                     }
+
+                    // an editor's cut view looks into the build, the block is not there for this frame
+                    if (com.koper.koper_lib.api.render.KenderCutAway.hides(px + rotOff.x, py + rotOff.y, pz + rotOff.z)) continue;
 
                     var worldBlockPos = WORLD_POS_TMP.set(
                         (int)Math.floor(px + rotOff.x),
@@ -214,15 +270,18 @@ public final class KenderRenderer {
                         poseStack.translate(rx, ry, rz);
                         poseStack.rotate(rot);
                         poseStack.translate(ox - 0.5f, oy - 0.5f, oz - 0.5f);
-                        if (KontraWodaKender.submit(collector, poseStack, wet, bs)) pathOnce(bs, "woda", (byte)0);
+if (KontraWodaKender.submit(collector, poseStack, wet, bs)) pathOnce(bs, "woda", (byte)0);
                         poseStack.popPose();
                     }
+
+                    // the fluid above was all this cell wanted, its solid part is in a baked chunk
+                    if (hull != null && hull.bakedCell(i)) continue;
 
                     // static geo blocks on the kontra go through the instanced Vulkan path — one batched
                     // draw per model instead of a per-block submit. false = CPU keeps it (loads textures too)
                     if (breakStage < 0
                             && com.koper.koper_lib.api.core.KenderGeoBridge.submit(
-                                mc.level, bind, bs, px, py, pz, rot, ox, oy, oz, worldBlockPos, packedLight)) {
+                                mc.level, bind, bs, px, py, pz, rot, ox, oy, oz, worldBlockPos, packedLight, k.id, localPos)) {
                         pathOnce(bs, "geo", (byte)0);
                         renderedCount++;
                         KontraLagSniffer.gpu();
@@ -234,7 +293,8 @@ public final class KenderRenderer {
                     // including the ones buried against its own neighbours. shouldRenderFace already
                     // knows better: it asks the block via skipRendering, which is how two tanks hide
                     // their shared wall in the world. let it decide for everyone.
-                    byte faceMask = masks != null && i < masks.length ? masks[i] : 0x3F;
+                    // a moved cell shows faces its neighbours hide where they stand: draw all six or it has holes
+                    byte faceMask = moved != null || cutting ? 0x3F : masks != null && i < masks.length ? masks[i] : 0x3F;
                     net.minecraft.nbt.CompoundTag localData = k.localData.get(localPos);
                     // a block that draws itself from local data can't share the gpu mesh cache below,
                     // that cache keys on neighbours only, so two different micro grids would get one mesh
@@ -284,9 +344,11 @@ public final class KenderRenderer {
                             BREAK_RANDOM.setSeed(bs.getSeed(localPos));
                             var breakModel = mc.getModelManager().getBlockStateModelSet().get(bs);
                             breakModel.collectParts(BREAK_RANDOM, BREAK_PARTS);
-                            // flag 1 = translucent, the same check LevelRenderer makes for world blocks
+                            // always the overlay phase, the one vanilla keeps for translucent blocks. a world block
+                            // is terrain and is on screen before the solid phase draws its cracks; this block is a
+                            // moving block, drawn after that phase, so cracks sent there ended up under it
                             collector.submitBreakingBlockModel(
-                                poseStack, java.util.List.copyOf(BREAK_PARTS), breakStage, breakModel.hasMaterialFlag(1));
+                                poseStack, java.util.List.copyOf(BREAK_PARTS), breakStage, true);
                         }
                     }
                     poseStack.popPose();
@@ -294,14 +356,42 @@ public final class KenderRenderer {
                     KontraLagSniffer.cpu();
                 }
                 KontraLagSniffer.loopDone(profLoop);
+                if (hull != null) hullBreakOverlay(mc, k, hull, collector, poseStack, rx, ry, rz, rot);
 
                 long profBe = KontraLagSniffer.mark();
                 var beDispatcher = mc.getBlockEntityRenderDispatcher();
                 float partialTick = mc.getDeltaTracker().getGameTimeDeltaPartialTick(false);
+                var group = staticGroup(k);
+                poseStack.pushPose();
+                poseStack.translate(rx, ry, rz);
+                poseStack.rotate(rot);
+                // the group keeps its chests in body space and Kender draws them from the render origin, the
+                // same space every batch's matrices are in. a camera-relative pose put the kept chests off by
+                // however far the camera had moved since they were recorded
+                var bodyPose = KenderEntityBatch.originRelative(poseStack.last().pose(),
+                    mc.levelRenderer.levelRenderState.cameraRenderState, BODY_POSE);
+                poseStack.popPose();
+                if (group != null) group.beginFrame();
                 for (var beEntry : k.blockEntities.entrySet()) {
                     var be = beEntry.getValue();
+                    if (be == null) continue;
+                    // a shut chest never changes on its own: it lives on the GPU in body space, nothing to redo
+                    boolean idle = group != null && be instanceof net.minecraft.world.level.block.entity.LidBlockEntity lid
+                        && lid.getOpenNess(partialTick) <= 0f && !group.refused(beEntry.getKey());
                     float[] off = k.offsetsByLocal.get(beEntry.getKey());
-                    if (be == null || off == null) continue;
+                    Integer index = k.indicesByLocal.get(beEntry.getKey());
+                    if (idle && group.keep(beEntry.getKey())) {
+                        // light is baked into the kept instance: a slice of them is rechecked each frame, a
+                        // changed one is recorded again
+                        if (off != null && index != null && ((index + groupFrame) & 31) == 0) {
+                            var at = rot.transform(rotOff.set(off[0], off[1], off[2]));
+                            int light = KontraLightBook.sample(k, index, lightEngine,
+                                BlockPos.containing(px + at.x, py + at.y, pz + at.z));
+                            if (light != group.light(beEntry.getKey())) group.forget(beEntry.getKey());
+                            else { KontraLagSniffer.be(true); continue; }
+                        } else { KontraLagSniffer.be(true); continue; }
+                    } else if (!idle && group != null) group.forget(beEntry.getKey());
+                    if (off == null || index == null) continue;
                     @SuppressWarnings("rawtypes")
                     BlockEntityRenderer renderer = beDispatcher.getRenderer(be);
                     if (renderer == null) continue;
@@ -319,39 +409,46 @@ public final class KenderRenderer {
 
                     try {
                         BlockEntityRenderState renderState = KenderClientState.inGrid(k, () -> {
-                            BlockEntityRenderState state = BE_STATES.get(be);
-                            if (state == null) {
-                                state = (BlockEntityRenderState)renderer.createRenderState();
-                                BE_STATES.put(be, state);
-                            }
                             BlockPos gridPos = be.getBlockPos();
                             Vec3 gridCamera = new Vec3(
                                 gridPos.getX() + 0.5 + cameraLocal.x - off[0],
                                 gridPos.getY() + 0.5 + cameraLocal.y - off[1],
                                 gridPos.getZ() + 0.5 + cameraLocal.z - off[2]);
-                            renderer.extractRenderState(be, state, partialTick, gridCamera, null);
-                            return state;
+                            // vanilla asks this before every extract; a steam engine answers false while it
+                            // has no shaft, and its extract dies on that missing shaft
+                            if (!renderer.shouldRender(be, gridCamera)) return null;
+                            return (BlockEntityRenderState) BLOCK_ENTITY_FRAMES.extract(renderer, be,
+                                partialTick, gridCamera, null, k.id, beEntry.getKey());
                         });
+                        if (renderState == null) continue;
                         BlockPos beWorldPos = BlockPos.containing(px + beWorldOff.x, py + beWorldOff.y, pz + beWorldOff.z);
-                        int blockLight = lightEngine.getLayerListener(net.minecraft.world.level.LightLayer.BLOCK).getLightValue(beWorldPos);
-                        int skyLight = lightEngine.getLayerListener(net.minecraft.world.level.LightLayer.SKY).getLightValue(beWorldPos);
-                        renderState.lightCoords = (blockLight << 4) | (skyLight << 20);
+                        renderState.lightCoords = KontraLightBook.sample(k, index, lightEngine, beWorldPos);
 
                         poseStack.pushPose();
                         poseStack.translate(rx, ry, rz);
                         poseStack.rotate(rot);
                         poseStack.translate(off[0] - 0.5f, off[1] - 0.5f, off[2] - 0.5f);
+                        if (idle) group.beginRecord(beEntry.getKey(), bodyPose, renderState.lightCoords);
                         try {
                             KenderClientState.inGrid(k, () -> {
                                 renderer.submit(renderState, poseStack, collector, mc.levelRenderer.levelRenderState.cameraRenderState);
                                 return null;
                             });
-                        } finally { poseStack.popPose(); }
+                        } finally {
+                            poseStack.popPose();
+                            if (idle) group.endRecord(beEntry.getKey());
+                        }
                     } catch (Throwable ex) {
                         // one puking BE renderer (looking at you ArmRenderer) must not kill the render thread
                         if (BE_RENDER_ERRORS.add(be.getType().toString()))
-                            com.koper.koper_lib.coremod.KoperCore.LOGGER.error("[Kender] kontra BE renderer failed for {} — frame skipped (logged once)", be.getType(), ex);
+                            com.koper.koper_lib.coremod.KoperCore.LOGGER.error("[Kender] kontra BE renderer failed for {} at {} on kontra {} — frame skipped (logged once)",
+                                net.minecraft.core.registries.BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(be.getType()), beEntry.getKey(), k.id, ex);
                     }
+                }
+                if (group != null) {
+                    group.endFrame();
+                    group.draw(bodyPose, collector, poseStack);
+                    drawnGroups.add(k);
                 }
                 KontraLagSniffer.beDone(profBe);
 
@@ -369,17 +466,31 @@ public final class KenderRenderer {
                         List<AABB> outlineShapes = tbs != null
                             ? KhysShapeCache.get(tbs, k.localData.get(hit.localPos()))
                             : KhysShapeCache.FULL_CUBE;
+                        // a block of local data may outline something else than its shape (a turned piece
+                        // made of many micro cells outlines the piece, not the cubes under the cursor)
+                        var outlineHook = tbs == null ? null : com.koper.koper_lib.api.render.KenderLocalBlockRenderer.outline(tbs.getBlock());
+                        List<float[]> boxes = null;
+                        if (outlineHook != null) {
+                            var data = k.localData.get(hit.localPos());
+                            if (data != null) boxes = outlineHook.boxes(tbs, data, hit.localPos(),
+                                hit.hitX() + 0.5f, hit.hitY() + 0.5f, hit.hitZ() + 0.5f, k.localData::get);
+                        }
+                        List<float[]> drawn = boxes;
 
                         poseStack.pushPose();
                         poseStack.translate(px + outlineOff.x - cam.x, py + outlineOff.y - cam.y, pz + outlineOff.z - cam.z);
                         poseStack.rotate(rot);
                         // raw VertexConsumer — draw the shape's box edges in local space, rotated per-vertex by the pose
-                        collector.submitCustomGeometry(poseStack, RenderTypes.lines(),
+                        if (drawn != null && !drawn.isEmpty())
+                            collector.submitCustomGeometry(poseStack, RenderTypes.lines(),
+                                (pose, consumer) -> drawAffineLines(pose, consumer, drawn));
+                        else collector.submitCustomGeometry(poseStack, RenderTypes.lines(),
                             (pose, consumer) -> drawShapeLines(pose, consumer, outlineShapes));
                         poseStack.popPose();
                     }
                 }
             }
+            settleGroups();
 
             LocalPlayer player = mc.player;
             if (player != null && shouldDrawPlayerObb(mc)) {
@@ -408,9 +519,59 @@ public final class KenderRenderer {
         }
     }
 
+    // the block being mined sits in a baked chunk, the loop above never reaches it. only the cracks are
+    // missing, the block itself is on screen already
+    private static void hullBreakOverlay(Minecraft mc, KenderClientState.KontraRenderData k, KontraHull hull,
+                                         net.minecraft.client.renderer.SubmitNodeCollector collector, PoseStack poseStack,
+                                         double rx, double ry, double rz, Quaternionf rot) {
+        BlockPos mined = KenderMiningClient.target(k.id);
+        if (mined == null) return;
+        int stage = KenderMiningClient.stage(k.id, mined);
+        Integer index = k.indicesByLocal.get(mined);
+        if (stage < 0 || index == null || !hull.bakedCell(index)) return;
+        BlockState state = k.states[index];
+        BREAK_PARTS.clear();
+        BREAK_RANDOM.setSeed(state.getSeed(mined));
+        var model = mc.getModelManager().getBlockStateModelSet().get(state);
+        model.collectParts(BREAK_RANDOM, BREAK_PARTS);
+        poseStack.pushPose();
+        poseStack.translate(rx, ry, rz);
+        poseStack.rotate(rot);
+        poseStack.translate(k.offsets[index * 3] - 0.5f, k.offsets[index * 3 + 1] - 0.5f, k.offsets[index * 3 + 2] - 0.5f);
+        // always the overlay phase, same as the unbaked path above — passing hasMaterialFlag(1)
+        // sent opaque blocks to the solid phase where the baked hull drew over the cracks
+        collector.submitBreakingBlockModel(poseStack, java.util.List.copyOf(BREAK_PARTS), stage, true);
+        poseStack.popPose();
+    }
+
     private static void registerOutlineHook() {
         // cancel vanilla axis-aligned selection box while we're drawing our own rotated one
         LevelRenderEvents.BEFORE_BLOCK_OUTLINE.register((ctx, state) -> !KenderTargeting.isTargeting());
+    }
+
+    // box edges of unit cubes through affine maps into the cell's space (cell corner at 0), the pose sitting
+    // at the cell's middle
+    private static void drawAffineLines(PoseStack.Pose pose, VertexConsumer consumer, List<float[]> maps) {
+        int color = 0x66000000;
+        int[][] edges = {{0,1},{2,3},{4,5},{6,7},{0,2},{1,3},{4,6},{5,7},{0,4},{1,5},{2,6},{3,7}};
+        for (float[] m : maps) {
+            float[][] c = new float[8][3];
+            for (int i = 0; i < 8; i++) {
+                float x = i & 1, y = (i >> 1) & 1, z = (i >> 2) & 1;
+                c[i][0] = m[9] + m[0] * x + m[3] * y + m[6] * z - 0.5f;
+                c[i][1] = m[10] + m[1] * x + m[4] * y + m[7] * z - 0.5f;
+                c[i][2] = m[11] + m[2] * x + m[5] * y + m[8] * z - 0.5f;
+            }
+            for (int[] e : edges) {
+                float[] a = c[e[0]], b = c[e[1]];
+                float nx = b[0] - a[0], ny = b[1] - a[1], nz = b[2] - a[2];
+                float len = (float) Math.sqrt(nx * nx + ny * ny + nz * nz);
+                if (len < 1e-6f) continue;
+                nx /= len; ny /= len; nz /= len;
+                consumer.addVertex(pose, a[0], a[1], a[2]).setColor(color).setNormal(pose, nx, ny, nz).setLineWidth(2f);
+                consumer.addVertex(pose, b[0], b[1], b[2]).setColor(color).setNormal(pose, nx, ny, nz).setLineWidth(2f);
+            }
+        }
     }
 
     // draw the target outline in block-local shape space; pose already carries kontra rotation.

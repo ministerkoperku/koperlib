@@ -16,6 +16,24 @@ public interface KfxFx {
     /** Draws the current state. Called for the solid pass and again for the additive glow pass. */
     void draw(KfxFxFrame frame, KfxPaint paint);
 
+    /**
+     * True when {@link #draw} paints {@link KfxPaint#sprite}s: the effect then also gets a draw call in
+     * the sprite pass, where {@link KfxPaint#spritePass()} is true.
+     */
+    default boolean usesSprites() {
+        return false;
+    }
+
+    // Hands over the raymarched volumes this effect shows now, once per rendered frame after
+    // #update. Coordinates are in the same simulation space as #draw.
+    default void volumes(KfxFxFrame frame, com.koper.koper_lib.kfx.deep.KfxVolumeSink out) {
+    }
+
+    // Hands over this frame's textured quads and screen effects, after #volumes. They are drawn with the
+    // volumes, over a shader pack's finished picture.
+    default void stage(KfxFxFrame frame, com.koper.koper_lib.kfx.deep.KfxStage stage) {
+    }
+
     /** Builds one effect instance from the values its graph node resolved for this cast. */
     @FunctionalInterface
     interface Factory {

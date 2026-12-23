@@ -1,5 +1,6 @@
 package com.koper.koper_lib.kfx;
 
+import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
@@ -189,9 +190,33 @@ public final class KfxRenderer {
                     (pose, consumer) -> drawFx(pose, consumer, fx, cx, cy, cz, false));
                 if (glow != null) ctx.submitNodeCollector().submitCustomGeometry(poseStack, glow,
                     (pose, consumer) -> drawFx(pose, consumer, fx, cx, cy, cz, true));
+                if (KfxFxHost.usesSprites(fx.id) && KfxSprites.upload()) {
+                    // pixel sprites are their own texture, cutout like vanilla's opaque particles, lit where the effect is
+                    int spriteLight = net.minecraft.util.LightCoordsUtil.getLightCoords(mc.level,
+                        net.minecraft.core.BlockPos.containing(fx.sx, fx.sy + 0.5, fx.sz));
+                    ctx.submitNodeCollector().submitCustomGeometry(poseStack, RenderTypes.entityCutout(KfxSprites.TEXTURE),
+                        (pose, consumer) -> KfxFxHost.drawSprites(pose, consumer, fx, spriteLight));
+                }
                 poseStack.popPose();
             }
         });
+    }
+
+    // The projection the level was drawn with this frame, view bobbing included.
+    public static com.mojang.renderpearl.api.buffers.GpuBufferSlice worldProjection;
+
+    // with the whole level drawn, so the volumes can read its finished colour and depth
+    public static void drawVolumes(net.minecraft.client.renderer.GameRenderer game) {
+        com.koper.koper_lib.kfx.deep.KfxDeepRenderer.begin(game.gameRenderState().levelRenderState);
+        for (KfxInstance fx : KfxClient.live()) KfxFxHost.collectVolumes(fx, game.gameRenderState().levelRenderState);
+        if (worldProjection == null) return;
+        RenderSystem.backupProjectionMatrix();
+        RenderSystem.setProjectionMatrix(worldProjection, com.mojang.blaze3d.ProjectionType.PERSPECTIVE);
+        try {
+            com.koper.koper_lib.kfx.deep.KfxDeepRenderer.render(game.gameRenderState().levelRenderState);
+        } finally {
+            RenderSystem.restoreProjectionMatrix();
+        }
     }
 
     private static boolean uploadWhiteTexture() {
@@ -768,11 +793,12 @@ public final class KfxRenderer {
         float size = op.size > 0.0f ? op.size : Math.max(0.018f, fx.thickness * 0.30f);
         for (int i = 0; i < visible; i++) {
             float t = i / (float)Math.max(1, count - 1);
-            float a = t * (float)Math.PI * 2.0f * Math.max(1.0f, op.speed) + spin * op.spin;
-            float r = radius * ("center_out".equals(op.build) ? t : 1.0f);
+            float a = t * (float)Math.PI * 2.0f * Math.max(1.0f, op.speed) + spin * op.spin + (float)Math.toRadians(op.x);
+            float wide = op.radiusTo > 0.0f ? radius + (op.radiusTo - radius) * t : radius;
+            float r = wide * ("center_out".equals(op.build) ? t : 1.0f);
             particleAt(pose, c, style, basis,
                 (float)Math.cos(a) * r,
-                (t - 0.5f) * height,
+                (t - 0.5f) * height + op.y,
                 (float)Math.sin(a) * r,
                 size, alpha(color, 0.4f + 0.6f * progress), seedBase(fx) + i * 29.0f + op.seed);
         }

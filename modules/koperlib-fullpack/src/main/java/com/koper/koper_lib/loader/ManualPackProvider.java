@@ -25,7 +25,7 @@ public class ManualPackProvider implements RepositorySource {
 
     @Override
     public void loadPacks(Consumer<Pack> profileAdder) {
-        KoperLib.LOGGER.info("[ManualPackProvider] Scanning packs in {}", packsDir.getAbsolutePath());
+        com.koper.koper_lib.core.KoperLog.detail(KoperLib.LOGGER, "[ManualPackProvider] Scanning packs in {}", packsDir.getAbsolutePath());
         if (!packsDir.exists() || !packsDir.isDirectory()) {
             KoperLib.LOGGER.warn("[ManualPackProvider] Packs directory not found!");
             return;
@@ -33,19 +33,24 @@ public class ManualPackProvider implements RepositorySource {
 
         File[] files = packsDir.listFiles();
         if (files == null) return;
+        Map<String, File> packs = new LinkedHashMap<>();
+        for (File file : files) packs.put(file.getName(), file);
+        // a server's packs this session downloaded (koperlib/server-packs), over a local one of the same name
+        packs.putAll(FullPackLoader.sessionPacks());
 
-        for (File file : files) {
-            String name = file.getName();
+        for (var packEntry : packs.entrySet()) {
+            String name = packEntry.getKey();
+            File file = packEntry.getValue();
             if (name.startsWith(".")) continue;
             if (!file.isDirectory()) continue;
 
             // Single source of truth: FullPackLoader decides enabled/disabled
             if (!FullPackLoader.isEnabled(name)) {
-                KoperLib.LOGGER.info("[ManualPackProvider] Skipping disabled pack: {}", name);
+                com.koper.koper_lib.core.KoperLog.detail(KoperLib.LOGGER, "[ManualPackProvider] Skipping disabled pack: {}", name);
                 continue;
             }
 
-            KoperLib.LOGGER.info("[ManualPackProvider] Registering pack: {}", name);
+            com.koper.koper_lib.core.KoperLog.detail(KoperLib.LOGGER, "[ManualPackProvider] Registering pack: {}", name);
 
             KoperMeta meta = FullPackLoader.getMeta(name);
             String effectiveNamespace = meta != null
@@ -73,7 +78,8 @@ public class ManualPackProvider implements RepositorySource {
             };
 
             // required=true, alwaysEnabled=true keeps the pack active after every reload
-            PackSelectionConfig clientPos = new PackSelectionConfig(true, Pack.Position.TOP, true);
+            // always on, but not nailed to the top: a resource pack of the player's goes over it
+            PackSelectionConfig clientPos = new PackSelectionConfig(true, Pack.Position.TOP, false);
             PackSelectionConfig serverPos = new PackSelectionConfig(true, Pack.Position.TOP, true);
 
             Pack clientProfile = Pack.readMetaAndCreate(clientInfo, packFactory, PackType.CLIENT_RESOURCES, clientPos);
@@ -101,7 +107,7 @@ public class ManualPackProvider implements RepositorySource {
                             new PackSelectionConfig(true, Pack.Position.TOP, true));
                         if (epPack != null) {
                             profileAdder.accept(epPack);
-                            KoperLib.LOGGER.info("[ManualPackProvider] Registered embedded datapack: {}/{}", name, ep.getName());
+                            com.koper.koper_lib.core.KoperLog.detail(KoperLib.LOGGER, "[ManualPackProvider] Registered embedded datapack: {}/{}", name, ep.getName());
                         }
                     }
                 }

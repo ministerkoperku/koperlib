@@ -25,6 +25,7 @@ public abstract class KoperAttackMixer {
     @Inject(method = "startAttack", at = @At("HEAD"), cancellable = true)
     private void koperlib$physicsAttack(CallbackInfoReturnable<Boolean> cir) {
         if (player == null) return;
+        com.koper.koper_lib.kender.KhysRecClientProbes.click((Minecraft)(Object)this, "attack");
         // a connector-style tool owns the attack button for its drag gesture. break here and the
         // engine you were reaching around is destroyed instead of wired. plain return, not cancel:
         // the attachment mixin still needs its turn at this same injection point.
@@ -40,13 +41,6 @@ public abstract class KoperAttackMixer {
             return;
         }
 
-        if (player.isCreative()) {
-            // creative: instant break, no animation needed
-            player.swing(InteractionHand.MAIN_HAND, player.getMainHandItem().getAttackAnimation(), false);
-            ClientPlayNetworking.send(new KenderBreakPayload(hit.networkRef()));
-            cir.setReturnValue(true);
-            return;
-        }
         KenderMiningClient.begin((Minecraft)(Object)this, hit);
         cir.setReturnValue(true);
     }

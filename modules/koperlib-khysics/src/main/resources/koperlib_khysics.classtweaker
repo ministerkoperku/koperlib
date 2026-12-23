@@ -2,3 +2,7 @@ classTweaker v1 official
 
 # Moving-grid fallback rendering reads the same live camera state as Kender.
 accessible field net/minecraft/client/renderer/LevelRenderer levelRenderState Lnet/minecraft/client/renderer/state/level/LevelRenderState;
+
+# Ragdoll limbs are found from any model's own part tree, so modded models work unchanged.
+accessible field net/minecraft/client/model/geom/ModelPart cubes Ljava/util/List;
+accessible field net/minecraft/client/model/geom/ModelPart children Ljava/util/Map;

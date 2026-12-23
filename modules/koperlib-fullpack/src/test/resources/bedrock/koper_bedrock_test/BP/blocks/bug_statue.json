@@ -1,0 +1,20 @@
+{
+  "format_version": "1.21.130",
+  "minecraft:block": {
+    "description": {
+      "identifier": "kbt:bug_statue"
+    },
+    "components": {
+      "minecraft:geometry": "minecraft:geometry.full_block",
+      "minecraft:material_instances": {
+        "*": { "texture": "glow_crate", "render_method": "alpha_test" }
+      },
+      "minecraft:item_visual": {
+        "geometry": { "identifier": "geometry.koper_bug" },
+        "material_instances": {
+          "*": { "texture": "glow_crate", "render_method": "alpha_test" }
+        }
+      }
+    }
+  }
+}

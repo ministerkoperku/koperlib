@@ -1,0 +1,7 @@
+{
+  "type": "creative_tab",
+  "id": "physics_testing:main",
+  "name": "Physics Testing",
+  "icon": "physics_testing:gravity_gun",
+  "order": 60
+}

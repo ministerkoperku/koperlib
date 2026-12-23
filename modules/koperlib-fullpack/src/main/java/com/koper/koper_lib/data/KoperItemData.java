@@ -60,11 +60,14 @@ public class KoperItemData implements KoperData {
     public java.util.Map<String, String> armorBones; // bone -> body part (head/body/right_arm/left_arm/right_leg/left_leg)
     public java.util.Map<String, float[]> bonePlacement; // per-bone fine offset [x,y,z] on top of the base placement
     public String itemDisplay;                // "texture" (default 2D icon) or "model" (3D geo model as the item icon)
+    public String itemBase;                   // model id whose display transforms a 3D-model item is held with; null = a block's
     public int tint = com.koper.koper_lib.api.FullpackColors.NONE; // procedural color tint (color/colors)
     public boolean dyeable;                    // accept dyes in-game; render follows the dyed color
     public java.util.List<String> renderBones; // per-slot: only these bones draw (helmet -> ["Head"]); null = whole model
     public Float itemScale;                    // 3D-model item icon size (GUI/ground/hand)
     public float[] itemOffset;                 // 3D-model item icon x,y,z placement
+    public JsonObject display;                 // vanilla model "display" block: where a .kodel item sits in hand, gui, ground...
+    public JsonObject playerAnimation;         // what the holder plays: {"model", "hold", "use", "follow_look", "first_person"}
 
     // Bow/Crossbow
     public Float projectileSpeed;
@@ -79,6 +82,8 @@ public class KoperItemData implements KoperData {
     public List<EffectEntry> onHitEffects = new ArrayList<>();
     public String onHitCommand; // eg say player hit target
     public Integer cooldownTicks; // applied after use
+    // Ctrl or Alt + mouse wheel while held goes to the item's Lua ("item:scroll"), not the hotbar
+    public boolean scroll;
     public Boolean consumeOnUse; // decrement stack on right-click
     public Integer rightClickDropXp; // spawn XP orbs on right-click
     public Double attackAoeRadius; // AoE damage radius on hit (0.5× base damage)
@@ -432,6 +437,7 @@ public class KoperItemData implements KoperData {
                 this.armorBones.put(ent.getKey(), ent.getValue().getAsString());
         }
         if (json.has("item_display")) this.itemDisplay = json.get("item_display").getAsString();
+        if (json.has("item_base")) this.itemBase = json.get("item_base").getAsString();
         this.tint = com.koper.koper_lib.api.FullpackColors.fromJson(json);
         if (json.has("dyeable")) this.dyeable = json.get("dyeable").getAsBoolean();
         if (json.has("render_bones") && json.get("render_bones").isJsonArray()) {
@@ -440,6 +446,10 @@ public class KoperItemData implements KoperData {
         }
         if (json.has("item_scale")) this.itemScale = json.get("item_scale").getAsFloat();
         if (json.has("item_offset")) this.itemOffset = readVec3(json.getAsJsonArray("item_offset"));
+        if (json.has("display") && json.get("display").isJsonObject())
+            this.display = json.getAsJsonObject("display");
+        if (json.has("player_animation") && json.get("player_animation").isJsonObject())
+            this.playerAnimation = json.getAsJsonObject("player_animation");
         if (json.has("bone_placement") && json.get("bone_placement").isJsonObject()) {
             this.bonePlacement = new java.util.HashMap<>();
             for (var ent : json.getAsJsonObject("bone_placement").entrySet())
@@ -537,6 +547,8 @@ public class KoperItemData implements KoperData {
         }
         if (json.has("on_hit_command"))
             this.onHitCommand = json.get("on_hit_command").getAsString();
+        if (json.has("scroll"))
+            this.scroll = json.get("scroll").getAsBoolean();
         if (json.has("cooldown_ticks"))
             this.cooldownTicks = json.get("cooldown_ticks").getAsInt();
         if (json.has("consume_on_use"))

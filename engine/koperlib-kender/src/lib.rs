@@ -130,6 +130,12 @@ pub extern "C" fn kender_shutdown() {
 // ash is NOT statically linked — vulkan-1.dll loads lazily at kender_vk_init call time
 // pipeline compilation (naga GLSL→SPIR-V) also happens at init time, not DLL load
 
+// MC's VkPhysicalDevice, set before kender_vk_init. on two-GPU laptops the first one may not be MC's
+#[no_mangle]
+pub extern "C" fn kender_vk_set_physical_device(phys: i64) {
+    vk::PREFERRED_PHYS.store(phys, Ordering::Relaxed);
+}
+
 #[no_mangle]
 pub extern "C" fn kender_vk_init(
     vk_instance:  i64,
@@ -294,6 +300,18 @@ pub extern "C" fn kender_geo_set_material(id: i64, material: i32) -> i32 {
 }
 
 #[no_mangle]
+pub extern "C" fn kender_geo_set_cull_back(id: i64) -> i32 {
+    #[cfg(feature = "vk")]
+    {
+        let ctx = match vk::ctx() { Some(c) => c, None => return -1 };
+        unsafe { vk::geo::set_cull_back(ctx, id); }
+        return 0;
+    }
+    #[cfg(not(feature = "vk"))]
+    { let _ = id; -1 }
+}
+
+#[no_mangle]
 pub extern "C" fn kender_geo_set_pass(id: i64, pass: i32) -> i32 {
     #[cfg(feature = "vk")]
     {
@@ -408,6 +426,25 @@ pub extern "C" fn kender_geo_set_shadow(id: i64) -> i32 {
     { let _ = id; -1 }
 }
 
+/// This frame's vanilla fog for kender's shaders: 16 floats, see `FOG_DATA` in vk/geo.rs.
+#[no_mangle]
+pub extern "C" fn kender_geo_set_fog(data: *const f32, len: i32) -> i32 {
+    if data.is_null() || len < 16 { return -1; }
+    let fog = unsafe { std::slice::from_raw_parts(data, len as usize) };
+    vk::geo::set_fog(fog);
+    0
+}
+
+/// A shader mod's sun shadow maps for this frame (Sulkan: 4 terrain + 2 entity cascade depth views, its
+/// shadow data UBO). buf 0 = none, the shader skips sun shadows.
+#[no_mangle]
+pub extern "C" fn kender_geo_set_sun_shadows(views: *const i64, count: i32, buf: i64, offset: i64, range: i64) -> i32 {
+    if views.is_null() || count < 6 { vk::geo::set_sun_shadows(&[], 0, 0, 0); return -1; }
+    let v = unsafe { std::slice::from_raw_parts(views, count as usize) };
+    vk::geo::set_sun_shadows(v, buf, offset, range);
+    0
+}
+
 /// MC's level lightmap image view. re-fed every frame — MC can recreate it on resource reload.
 #[no_mangle]
 pub extern "C" fn kender_geo_set_lightmap(image_view: i64) -> i32 {
@@ -431,6 +468,33 @@ pub extern "C" fn kender_geo_set_texture(id: i64, image_view: i64) -> i32 {
     }
     #[cfg(not(feature = "vk"))]
     { let _ = (id, image_view); -1 }
+}
+
+/// Old view, new view pairs after MC replaced its textures; count is the number of longs.
+#[no_mangle]
+pub extern "C" fn kender_geo_swap_textures(pairs: *const i64, count: i32) -> i32 {
+    #[cfg(feature = "vk")]
+    {
+        if pairs.is_null() || count < 2 { return -1; }
+        let ctx = match vk::ctx() { Some(c) => c, None => return -1 };
+        unsafe { vk::geo::swap_textures(ctx, std::slice::from_raw_parts(pairs, count as usize)); }
+        return 0;
+    }
+    #[cfg(not(feature = "vk"))]
+    { let _ = (pairs, count); -1 }
+}
+
+/// Associate borrowed GreenMarine addon material data with an albedo view; zero detaches.
+#[no_mangle]
+pub extern "C" fn kender_geo_set_texture_material(albedo_view: i64, material_view: i64) -> i32 {
+    #[cfg(feature = "vk")]
+    {
+        let ctx = match vk::ctx() { Some(c) => c, None => return -1 };
+        unsafe { vk::geo::set_texture_material(ctx, albedo_view, material_view); }
+        return 0;
+    }
+    #[cfg(not(feature = "vk"))]
+    { let _ = (albedo_view, material_view); -1 }
 }
 
 /// skinned mesh upload (stride 9: pos3+uv2+normal3+boneId). -1 = skin pipeline unavailable -> Java stays on CPU anim
@@ -501,6 +565,113 @@ pub extern "C" fn kender_geo_record_cull(cmd: i64, view_proj: *const f32) -> i32
     { let _ = (cmd, view_proj); -1 }
 }
 
+// ── baked hull chunks (vk/hull.rs) ─────────────────────────────────────────────
+
+#[no_mangle]
+pub extern "C" fn kender_hull_set_chunk(id: i64, slot: i32, origin: *const f32, centre: *const f32, radius: f32) -> i32 {
+    #[cfg(feature = "vk")]
+    {
+        let ctx = match vk::ctx() { Some(c) => c, None => return -1 };
+        if origin.is_null() || centre.is_null() || slot < 0 { return -2; }
+        unsafe {
+            let (o, c) = (std::slice::from_raw_parts(origin, 3), std::slice::from_raw_parts(centre, 3));
+            return vk::hull::set_chunk(ctx, id, slot as u32, [o[0], o[1], o[2]], [c[0], c[1], c[2]], radius);
+        }
+    }
+    #[cfg(not(feature = "vk"))]
+    { let _ = (id, slot, origin, centre, radius); -1 }
+}
+
+#[no_mangle]
+pub extern "C" fn kender_hull_set_mesh(id: i64, slot: i32, lod: i32, layer: i32, atlas: i64, bytes: *const u8, length: i64) -> i32 {
+    #[cfg(feature = "vk")]
+    {
+        let ctx = match vk::ctx() { Some(c) => c, None => return -1 };
+        if slot < 0 || lod < 0 || layer < 0 || length < 0 || (bytes.is_null() && length != 0) { return -2; }
+        unsafe {
+            let data: &[u8] = if length == 0 { &[] } else { std::slice::from_raw_parts(bytes, length as usize) };
+            return vk::hull::set_chunk_mesh(ctx, id, slot as u32, lod as u32, layer as u32, atlas, data);
+        }
+    }
+    #[cfg(not(feature = "vk"))]
+    { let _ = (id, slot, lod, layer, atlas, bytes, length); -1 }
+}
+
+#[no_mangle]
+pub extern "C" fn kender_hull_set_light(id: i64, slot: i32, block: f32, sky: f32) {
+    #[cfg(feature = "vk")]
+    unsafe { if slot >= 0 { vk::hull::set_chunk_light(id, slot as u32, block, sky); } }
+    #[cfg(not(feature = "vk"))]
+    { let _ = (id, slot, block, sky); }
+}
+
+#[no_mangle]
+pub extern "C" fn kender_hull_set_light_probes(id: i64, slot: i32, block: f32, sky: f32, block_corners: u32, sky_corners: u32) {
+    #[cfg(feature = "vk")]
+    unsafe { if slot >= 0 { vk::hull::set_chunk_light_probes(id, slot as u32, block, sky, block_corners, sky_corners); } }
+    #[cfg(not(feature = "vk"))]
+    { let _ = (id, slot, block, sky, block_corners, sky_corners); }
+}
+
+#[no_mangle]
+pub extern "C" fn kender_hull_set_lod(id: i64, slot: i32, lod: i32) {
+    #[cfg(feature = "vk")]
+    unsafe { if slot >= 0 && lod >= 0 { vk::hull::set_chunk_lod(id, slot as u32, lod as u32); } }
+    #[cfg(not(feature = "vk"))]
+    { let _ = (id, slot, lod); }
+}
+
+#[no_mangle]
+pub extern "C" fn kender_hull_remove_chunk(id: i64, slot: i32) {
+    #[cfg(feature = "vk")]
+    unsafe { if slot >= 0 { vk::hull::remove_chunk(id, slot as u32); } }
+    #[cfg(not(feature = "vk"))]
+    { let _ = (id, slot); }
+}
+
+/// `parent`: body to origin-relative world, 16 floats. `pose`: rotation xyzw, then the world centre and
+/// radius of the sphere around every chunk.
+#[no_mangle]
+pub extern "C" fn kender_hull_set_pose(id: i64, parent: *const f32, pose: *const f32) {
+    #[cfg(feature = "vk")]
+    unsafe {
+        if parent.is_null() || pose.is_null() { return; }
+        let m = std::slice::from_raw_parts(parent, 16);
+        let p = std::slice::from_raw_parts(pose, 8);
+        vk::hull::set_pose(id, m, [p[0], p[1], p[2], p[3]], [p[4], p[5], p[6]], p[7]);
+    }
+    #[cfg(not(feature = "vk"))]
+    { let _ = (id, parent, pose); }
+}
+
+#[no_mangle]
+pub extern "C" fn kender_hull_remove(id: i64) {
+    #[cfg(feature = "vk")]
+    unsafe { vk::hull::remove_body(id); }
+    #[cfg(not(feature = "vk"))]
+    { let _ = id; }
+}
+
+#[no_mangle]
+pub extern "C" fn kender_hull_remove_all() {
+    #[cfg(feature = "vk")]
+    unsafe { vk::hull::remove_all(); }
+}
+
+/// Fills 5 longs: bodies, chunks drawn, chunks considered, quads drawn, vertex megabytes.
+#[no_mangle]
+pub extern "C" fn kender_hull_stats(out: *mut i64) {
+    #[cfg(feature = "vk")]
+    unsafe {
+        if out.is_null() { return; }
+        let mut values = [0i64; 5];
+        vk::hull::stats(&mut values);
+        std::ptr::copy_nonoverlapping(values.as_ptr(), out, 5);
+    }
+    #[cfg(not(feature = "vk"))]
+    { let _ = out; }
+}
+
 #[no_mangle]
 pub extern "C" fn kender_geo_draw(cmd: i64, color: i64, depth: i64, width: u32, height: u32, view_proj: *const f32) -> i32 {
     #[cfg(feature = "vk")]
@@ -547,6 +718,58 @@ pub extern "C" fn kender_geo_draw_shadow_map(
     }
     #[cfg(not(feature = "vk"))]
     { let _ = (cmd, width, height, view_proj, color_fmt, depth_fmt, want_dynamic); -1 }
+}
+
+/// Draw kender geometry into GreenMarine's open material capture pass (two colour targets:
+/// world normal + depth, linear albedo + surface class/roughness). Returns models drawn or <0.
+#[no_mangle]
+pub extern "C" fn kender_geo_draw_material(
+    cmd: i64, width: u32, height: u32, view_proj: *const f32, color0_fmt: u32, color1_fmt: u32, depth_fmt: u32
+) -> i32 {
+    #[cfg(feature = "vk")]
+    {
+        let ctx = match vk::ctx() { Some(c) => c, None => return -1 };
+        if view_proj.is_null() { return -2; }
+        unsafe {
+            return vk::geo::draw_material(ctx, cmd, width, height,
+                std::slice::from_raw_parts(view_proj, 16), color0_fmt, color1_fmt, depth_fmt);
+        }
+    }
+    #[cfg(not(feature = "vk"))]
+    { let _ = (cmd, width, height, view_proj, color0_fmt, color1_fmt, depth_fmt); -1 }
+}
+
+/// GreenMarine surface RT on kender's own pixels: a depth-equal pass right after the world-pass draw.
+/// cam_* = camera minus render origin; views = GM lighting, reflection, captured normal+depth.
+#[no_mangle]
+pub extern "C" fn kender_geo_draw_rt_overlay(
+    cmd: i64, view_proj: *const f32, cam_x: f32, cam_y: f32, cam_z: f32,
+    lighting_view: i64, reflection_view: i64, capture_view: i64
+) -> i32 {
+    #[cfg(feature = "vk")]
+    {
+        let ctx = match vk::ctx() { Some(c) => c, None => return -1 };
+        if view_proj.is_null() || lighting_view == 0 || reflection_view == 0 || capture_view == 0 { return -2; }
+        unsafe {
+            return vk::geo::draw_rt_overlay(ctx, cmd, std::slice::from_raw_parts(view_proj, 16),
+                [cam_x, cam_y, cam_z], [lighting_view, reflection_view, capture_view]);
+        }
+    }
+    #[cfg(not(feature = "vk"))]
+    { let _ = (cmd, view_proj, cam_x, cam_y, cam_z, lighting_view, reflection_view, capture_view); -1 }
+}
+
+/// GreenMarine surface class (1 opaque, 2 metal, 5 glass, 7 porous, 8 gem, 9 coated) and roughness
+#[no_mangle]
+pub extern "C" fn kender_geo_set_surface(id: i64, surface_class: f32, roughness: f32) -> i32 {
+    #[cfg(feature = "vk")]
+    {
+        let ctx = match vk::ctx() { Some(c) => c, None => return -1 };
+        unsafe { vk::geo::set_surface(ctx, id, surface_class, roughness); }
+        return 0;
+    }
+    #[cfg(not(feature = "vk"))]
+    { let _ = (id, surface_class, roughness); -1 }
 }
 
 #[no_mangle]

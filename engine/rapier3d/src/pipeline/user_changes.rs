@@ -1,4 +1,4 @@
-use crate::alloc_prelude::Vec;
+use crate::alloc_prelude::*;
 use crate::dynamics::{
     ImpulseJointSet, IslandManager, JointEnabled, MultibodyJointSet, RigidBodyChanges,
     RigidBodyHandle, RigidBodySet,
@@ -48,7 +48,7 @@ pub(crate) fn handle_user_changes_to_rigid_bodies(
     bodies: &mut RigidBodySet,
     colliders: &mut ColliderSet,
     impulse_joints: &mut ImpulseJointSet,
-    _multibody_joints: &mut MultibodyJointSet, // FIXME: propagate disabled state to multibodies
+    multibody_joints: &mut MultibodyJointSet, // FIXME: propagate disabled state to multibodies
     modified_bodies: &[RigidBodyHandle],
     modified_colliders: &mut ModifiedColliders,
 ) {
@@ -56,20 +56,22 @@ pub(crate) fn handle_user_changes_to_rigid_bodies(
         RemoveFromIsland,
     }
 
+    let mut any_jointed_body_modified = false;
+
     for handle in modified_bodies {
         let mut final_action = None;
-        // A body that just left the fixed state was never merged into the islands of the bodies it
-        // is jointed to: island merging skips fixed bodies, and the `to_join` entry a joint pushed
-        // while both ends were fixed is drained and dropped. The joint then spans two islands, and
-        // the solver indexes per-island arrays (body_masks, solver velocities) with an
-        // `active_set_id` from the *other* island -> out of bounds panic in `group_joints`.
-        // Re-queue every joint of a body whose type changed so the merge happens this step.
-        let mut rejoin_joints = false;
+        let type_changed;
 
         if !bodies.contains(*handle) {
             // The body no longer exists.
             continue;
         }
+
+        // A modified body invalidates the solver's persistent joint assembly if
+        // any impulse joint is attached to it (its type, pose, mass properties
+        // or solver settings may be baked into the cached joint builders).
+        any_jointed_body_modified =
+            any_jointed_body_modified || impulse_joints.body_may_have_joints(*handle);
 
         {
             let rb = bodies.index_mut_internal(*handle);
@@ -79,9 +81,6 @@ pub(crate) fn handle_user_changes_to_rigid_bodies(
             if rb.is_enabled() {
                 // The body's status changed. We need to make sure
                 // it is on the correct active set.
-                if changes.contains(RigidBodyChanges::TYPE) && rb.is_dynamic_or_kinematic() {
-                    rejoin_joints = true;
-                }
                 if let Some(islands) = islands.as_deref_mut() {
                     islands.rigid_body_updated(*handle, bodies);
                 }
@@ -95,7 +94,16 @@ pub(crate) fn handle_user_changes_to_rigid_bodies(
             {
                 rb.colliders
                     .update_positions(colliders, modified_colliders, &rb.pos.position);
+
+                // Refresh the world-space mass-properties. This is the only pre-solver
+                // refresh for user-moved (or newly inserted) bodies: the regular
+                // per-step refresh happens at the end of the step, right after pose
+                // integration.
+                rb.mprops
+                    .update_world_mass_properties(rb.body_type, &rb.pos.position);
             }
+
+            type_changed = changes.contains(RigidBodyChanges::TYPE);
 
             if changes.contains(RigidBodyChanges::DOMINANCE)
                 || changes.contains(RigidBodyChanges::TYPE)
@@ -129,13 +137,31 @@ pub(crate) fn handle_user_changes_to_rigid_bodies(
                 }
 
                 // Propagate the rigid-body’s enabled/disable status to its attached impulse joints.
-                impulse_joints.map_attached_joints_mut(*handle, |_, _, _, joint| {
+                let mut joint_island_events = Vec::new();
+                impulse_joints.map_attached_joints_mut(*handle, |rb1, rb2, joint_handle, joint| {
                     if rb.enabled && joint.data.enabled == JointEnabled::DisabledByAttachedBody {
                         joint.data.enabled = JointEnabled::Enabled;
+                        joint_island_events.push(crate::dynamics::ImpulseJointIslandEvent::Link {
+                            handle: joint_handle,
+                            body1: rb1,
+                            body2: rb2,
+                        });
                     } else if !rb.enabled && joint.data.enabled == JointEnabled::Enabled {
                         joint.data.enabled = JointEnabled::DisabledByAttachedBody;
+                        joint_island_events.push(
+                            crate::dynamics::ImpulseJointIslandEvent::Unlink {
+                                handle: joint_handle,
+                            },
+                        );
                     }
                 });
+                impulse_joints.island_events.extend(joint_island_events);
+
+                // Persistent islands: a body toggling enabled/disabled changes
+                // which bodies its multibody's connectivity chain spans.
+                if let Some(link) = multibody_joints.rigid_body_link(*handle).copied() {
+                    multibody_joints.island_chain_events.push(link.multibody);
+                }
 
                 // FIXME: Propagate the rigid-body’s enabled/disable status to its attached multibody joints.
 
@@ -162,22 +188,6 @@ pub(crate) fn handle_user_changes_to_rigid_bodies(
             rb.activation = activation;
         }
 
-        if rejoin_joints {
-            // Only pairs the island manager can actually merge: it asserts that a non-fixed end
-            // already sits in an island, and a disabled body never gets one.
-            let joinable = |h: RigidBodyHandle| {
-                bodies.get(h).map(|rb| {
-                    rb.is_enabled() && (rb.is_fixed() || rb.ids.active_island_id != usize::MAX)
-                }) == Some(true)
-            };
-            let pairs: Vec<_> = impulse_joints
-                .attached_joints(*handle)
-                .map(|(b1, b2, _, _)| (b1, b2))
-                .filter(|(b1, b2)| joinable(*b1) && joinable(*b2))
-                .collect();
-            impulse_joints.to_join.extend(pairs);
-        }
-
         // Adjust some ids, if needed.
         if let Some(islands) = islands.as_deref_mut() {
             if let Some(action) = final_action {
@@ -189,6 +199,54 @@ pub(crate) fn handle_user_changes_to_rigid_bodies(
                     }
                 };
             }
+
+            if type_changed {
+                // Persistent islands: a link recorded while an endpoint was
+                // fixed doesn't connect (and vice versa), so a type change
+                // must refresh every joint link of this body. (Contact links
+                // are refreshed by the narrow-phase's modified-colliders pass;
+                // the body's own island membership by `rigid_body_updated`.)
+                let mut joint_island_events = Vec::new();
+                impulse_joints.map_attached_joints_mut(*handle, |rb1, rb2, joint_handle, joint| {
+                    joint_island_events.push(crate::dynamics::ImpulseJointIslandEvent::Unlink {
+                        handle: joint_handle,
+                    });
+                    if joint.data.is_enabled() {
+                        joint_island_events.push(crate::dynamics::ImpulseJointIslandEvent::Link {
+                            handle: joint_handle,
+                            body1: rb1,
+                            body2: rb2,
+                        });
+                    }
+                });
+                impulse_joints.island_events.extend(joint_island_events);
+                if let Some(link) = multibody_joints.rigid_body_link(*handle).copied() {
+                    multibody_joints.island_chain_events.push(link.multibody);
+                }
+            }
+
+            // A moved *fixed* body must wake its joint partners: fixed bodies
+            // are not island members, so their own wake is a no-op, and only
+            // *contact* partners get woken through the modified-colliders
+            // path. (A moved dynamic/kinematic body wakes its whole island,
+            // joint partners included.)
+            let rb = &bodies[*handle];
+            if rb.is_fixed() && rb.changes.contains(RigidBodyChanges::POSITION) {
+                let mut to_wake = Vec::new();
+                impulse_joints.map_attached_joints_mut(*handle, |rb1, rb2, _, _| {
+                    to_wake.push(if rb1 == *handle { rb2 } else { rb1 });
+                });
+                for other in multibody_joints.bodies_attached_with_enabled_joint(*handle) {
+                    to_wake.push(other);
+                }
+                for partner in to_wake {
+                    islands.wake_up(bodies, partner, true);
+                }
+            }
         }
+    }
+
+    if any_jointed_body_modified {
+        impulse_joints.bump_assembly_epoch();
     }
 }

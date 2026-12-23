@@ -62,6 +62,9 @@ public final class KodelEntityRender {
 
         public float bodyYaw;
         public float scale = 1f;
+        /// blocks the model is raised by before scale, for a model whose bottom hangs below its
+        /// origin (a flyer modelled round its middle) and should sit on the hitbox floor
+        public float lift;
         public int light = 0x00F000F0;
         public int tint = 0xFFFFFFFF;
 
@@ -71,6 +74,15 @@ public final class KodelEntityRender {
         public double x, y, z;
         /// bones whose world position combat needs every frame, null for none
         public java.util.Set<String> trackedBones;
+        /// spring bones swung on top of the sampled pose, null for none
+        public KodelJiggle.Rig jiggle;
+        /// seconds on a steady clock for the springs, partial ticks included
+        public double jiggleTime;
+        /// bones turned on top of the sampled pose, about their own pivot and with what hangs on
+        /// them: a turret following its gunner, null for none
+        public java.util.Map<String, org.joml.Quaternionfc> turns;
+        /// draws blended, for a see-through model: the alpha of {@link #tint} counts. Skips the GPU path
+        public boolean translucent;
     }
 
     /// false when this model has no kodel, so a caller can fall through to whatever
@@ -93,25 +105,66 @@ public final class KodelEntityRender {
         // none, it only has a walk -- poseLayered hands back the cached bind pose and
         // never touches the buffer, so using the buffer drew every bone as a zero
         // matrix and the whole model collapsed into a point. that was the flicker
-        float[] pose = KodelBook.poseLayered(poza.model, base, tBase, fadeTo, tFade,
+        float[] sampled = KodelBook.poseLayered(poza.model, base, tBase, fadeTo, tFade,
             fading ? poza.clipMix : 0f,
             poza.overlay, (float) poza.overlayTime, poza.overlayWeight, null);
-        if (pose == null) return false;
+        if (sampled == null) return false;
+        float[] pose = poza.jiggle == null || poza.jiggle.isEmpty() ? sampled : jiggled(poza, sampled);
+        if (poza.turns != null && !poza.turns.isEmpty()) pose = turned(model, pose, poza.turns);
         if (poza.entityId >= 0) publishBones(poza, model, pose);
 
         poseStack.pushPose();
         poseStack.rotate(Axis.YP.rotationDegrees(180.0f - poza.bodyYaw));
         poseStack.scale(poza.scale, poza.scale, poza.scale);
-        poseStack.translate(0, 0.01f, 0);
-        RenderType renderType = RenderTypes.entityCutout(poza.texture);
+        poseStack.translate(0, 0.01f + poza.lift, 0);
+        Identifier texture = KodelTextures.of(poza.model, poza.texture);
+        RenderType renderType = poza.translucent ? RenderTypes.entityTranslucent(texture) : RenderTypes.entityCutout(texture);
+        final float[] drawn = pose;
 
-        if (!kender(entry, model, pose, poseStack, tasks, renderType, poza, camera)) {
+        if (poza.translucent || !kender(entry, model, pose, poseStack, tasks, renderType, texture, poza, camera)) {
             tasks.submitCustomGeometry(poseStack, renderType, (snapshot, consumer) ->
-                KodelModelRender.render(model, pose, snapshot.pose(), consumer,
+                KodelModelRender.render(model, drawn, snapshot.pose(), consumer,
                     poza.light, OverlayTexture.NO_OVERLAY, poza.tint));
         }
         poseStack.popPose();
         return true;
+    }
+
+    /// on a copy, poseLayered can hand back the shared bind pose. a child is turned with its parent:
+    /// bones come parents first (KodelModel.validate), so one pass finds every descendant
+    private static float[] turned(KodelModel model, float[] sampled, java.util.Map<String, org.joml.Quaternionfc> turns) {
+        float[] pose = sampled.clone();
+        int n = model.bones.size();
+        Matrix4f[] turn = new Matrix4f[n];
+        Matrix4f m = new Matrix4f();
+        for (int i = 0; i < n; i++) {
+            KodelModel.KodelBone b = model.bones.get(i);
+            org.joml.Quaternionfc q = turns.get(b.name);
+            turn[i] = b.parent >= 0 ? turn[b.parent] : null;
+            if (q != null) {
+                Matrix4f own = new Matrix4f().translation(b.pivot[0], b.pivot[1], b.pivot[2]).rotate(q)
+                    .translate(-b.pivot[0], -b.pivot[1], -b.pivot[2]);
+                turn[i] = turn[i] == null ? own : new Matrix4f(turn[i]).mul(own);
+            }
+            if (turn[i] == null) continue;
+            m.set(pose, i * KodelSampler.MAT4_FLOATS).mul(turn[i]).get(pose, i * KodelSampler.MAT4_FLOATS);
+        }
+        return pose;
+    }
+
+    /// the springs work on a copy: poseLayered can hand back the shared bind pose, swinging that
+    /// in place would bend every mob drawn from the same model
+    private static float[] jiggled(Poza poza, float[] sampled) {
+        float[] pose = sampled.clone();
+        // the same chain the draw applies, from the world origin, so walking drags the tails
+        Matrix4f toWorld = new Matrix4f()
+            .translation((float) poza.x, (float) poza.y, (float) poza.z)
+            .rotateY((float) Math.toRadians(180.0f - poza.bodyYaw))
+            .scale(poza.scale)
+            .translate(0, 0.01f + poza.lift, 0)
+            .scale(1f / 16f);
+        poza.jiggle.apply(pose, toWorld, poza.jiggleTime);
+        return pose;
     }
 
     /// the drawn pose, in the world, for whoever asked: bone anchors and combat's damage bones
@@ -123,7 +176,7 @@ public final class KodelEntityRender {
         Matrix4f toWorld = new Matrix4f()
             .rotateY((float) Math.toRadians(180.0f - poza.bodyYaw))
             .scale(poza.scale)
-            .translate(0, 0.01f, 0)
+            .translate(0, 0.01f + poza.lift, 0)
             .scale(1f / 16f);
         if (anchors) KodelBoneAnchors.capture(poza.entityId, poza.x, poza.y, poza.z, toWorld, model, pose);
         if (!tracked) return;
@@ -162,7 +215,8 @@ public final class KodelEntityRender {
 
     private static boolean kender(KodelBook.Entry entry, KodelModel model, float[] pose,
                                   PoseStack poseStack, SubmitNodeCollector tasks,
-                                  RenderType renderType, Poza poza, CameraRenderState camera) {
+                                  RenderType renderType, Identifier texture, Poza poza,
+                                  CameraRenderState camera) {
         var collector = tasks.order(0);
         if (!KodelKenderBridge.available(collector)) return false;
         Matrix4f matrix = KodelKenderBridge.originRelative(poseStack.last().pose(), camera, new Matrix4f());
@@ -171,9 +225,9 @@ public final class KodelEntityRender {
         // hashes every field of it on every submit; the model is a plain class and its
         // identity is exactly what "same mesh" means here
         boolean ok = KodelKenderBridge.submit(model, "kodel:" + poza.model,
-            () -> KodelModelRender.bakeSkinned(model), poza.texture, renderType, matrix,
+            () -> KodelModelRender.bakeSkinned(model), texture, renderType, matrix,
             poza.light, poza.tint, KodelModelRender.boneCount(model), mats);
-        if (ok) KodelKenderBridge.ensurePass(collector, poseStack, renderType, poza.texture);
+        if (ok) KodelKenderBridge.ensurePass(collector, poseStack, renderType, texture);
         return ok;
     }
 

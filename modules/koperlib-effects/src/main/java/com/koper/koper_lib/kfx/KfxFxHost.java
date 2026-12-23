@@ -98,8 +98,55 @@ final class KfxFxHost {
         f.quality = switch (KfxQuality.configured()) { case LOW -> 0; case MEDIUM -> 1; case HIGH -> 2; };
     }
 
+    /** True when some fx of this effect paints sprites and so needs the sprite pass. */
+    static boolean usesSprites(long id) {
+        Map<String, State> nodes = LIVE.get(id);
+        if (nodes == null) return false;
+        for (State state : nodes.values()) if (state.fx.usesSprites()) return true;
+        return false;
+    }
+
+    // the sprite pass draws what the main pass last simulated, it never advances the sim itself
+    static void drawSprites(com.mojang.blaze3d.vertex.PoseStack.Pose pose, com.mojang.blaze3d.vertex.VertexConsumer consumer,
+                            KfxInstance inst, int light) {
+        Map<String, State> nodes = LIVE.get(inst.id);
+        if (nodes == null) return;
+        for (var entry : nodes.entrySet()) {
+            State state = entry.getValue();
+            if (!state.fx.usesSprites() || Float.isNaN(state.lastAge)) continue;
+            try {
+                state.fx.draw(state.frame, new KfxPaint(pose, consumer, state.frame, false, KfxRenderer.glowActive, true, light));
+            } catch (RuntimeException e) {
+                if (WARNED.add(entry.getKey() + "!sprites")) com.koper.koper_lib.coremod.KoperCore.LOGGER.error(
+                    "[KFX] fx '{}' threw while drawing its sprites", entry.getKey(), e);
+            }
+        }
+    }
+
+    static void collectVolumes(KfxInstance inst, net.minecraft.client.renderer.state.level.LevelRenderState level) {
+        Map<String, State> nodes = LIVE.get(inst.id);
+        if (nodes == null) return;
+        for (var entry : nodes.entrySet()) {
+            State state = entry.getValue();
+            if (Float.isNaN(state.lastAge)) continue;
+            try {
+                state.fx.volumes(state.frame, v -> com.koper.koper_lib.kfx.deep.KfxDeepRenderer.add(v, state.ox, state.oy, state.oz));
+                state.fx.stage(state.frame, com.koper.koper_lib.kfx.deep.KfxDeepRenderer.stage(level, state.ox, state.oy, state.oz));
+            } catch (RuntimeException e) {
+                if (WARNED.add(entry.getKey() + "!volumes")) com.koper.koper_lib.coremod.KoperCore.LOGGER.error(
+                    "[KFX] fx '{}' threw while listing its volumes", entry.getKey(), e);
+            }
+        }
+    }
+
     static void drop(long id) {
         LIVE.remove(id);
+    }
+
+    // running effects start over from their new definition
+    static void reload() {
+        LIVE.clear();
+        WARNED.clear();
     }
 
     static void clear() {

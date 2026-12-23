@@ -4,7 +4,7 @@ import net.minecraft.world.phys.Vec3;
 
 import java.util.Objects;
 
-public sealed interface KfxAnchor permits KfxAnchor.World, KfxAnchor.Entity, KfxAnchor.Bone, KfxAnchor.Between {
+public sealed interface KfxAnchor permits KfxAnchor.World, KfxAnchor.Entity, KfxAnchor.Bone, KfxAnchor.Between, KfxAnchor.Body {
     KfxMissingPolicy missing();
 
     record World(Vec3 position, Vec3 normal, KfxMissingPolicy missing) implements KfxAnchor {
@@ -37,6 +37,17 @@ public sealed interface KfxAnchor permits KfxAnchor.World, KfxAnchor.Entity, Kfx
             Objects.requireNonNull(end, "end");
             mix = Math.clamp(mix, 0.0f, 1.0f);
             missing = missing == null ? KfxMissingPolicy.FREEZE : missing;
+        }
+    }
+
+    // a point on a physics body in the body's own axes, with a normal in those axes too. it is drawn
+    // where the body is drawn this frame, so fire on a flying ship stays on its nozzle instead of
+    // running ahead of it the way a world anchor moved from the server does
+    record Body(long body, Vec3 local, Vec3 normal, KfxMissingPolicy missing) implements KfxAnchor {
+        public Body {
+            Objects.requireNonNull(local, "local");
+            normal = normal == null || normal.lengthSqr() < 1.0e-8 ? new Vec3(0, 1, 0) : normal.normalize();
+            missing = missing == null ? KfxMissingPolicy.FADE : missing;
         }
     }
 

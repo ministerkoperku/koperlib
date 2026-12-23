@@ -548,7 +548,11 @@ public final class KoperActions {
             Identifier iid = Identifier.tryParse(id);
             if (iid == null) return InteractionResult.PASS;
             var item = BuiltInRegistries.ITEM.getValue(iid);
-            if (item != null) player.getInventory().add(new ItemStack(item, give.has("count") ? give.get("count").getAsInt() : 1));
+            if (item != null) {
+                var stack = new ItemStack(item, give.has("count") ? give.get("count").getAsInt() : 1);
+                // a full inventory swallowed the reward
+                if (!player.getInventory().add(stack)) com.koper.koper_lib.core.KoperWyrzucacz.drop(player, stack, false);
+            }
             return InteractionResult.PASS;
         });
         KoperCalls.register("item.drop", ctx -> {
@@ -716,7 +720,7 @@ public final class KoperActions {
             return InteractionResult.PASS;
         });
         KoperCalls.register("message", ctx -> {
-            if (ctx.player() != null) ctx.player().sendSystemMessage(Component.literal(expand(ctx.string("message", ""), ctx)));
+            if (ctx.player() != null) ctx.player().sendSystemMessage(com.koper.koper_lib.text.KoperKeyText.component(expand(ctx.string("message", ""), ctx)));
             return InteractionResult.PASS;
         });
         KoperCalls.register("world.explosion", ctx -> {

@@ -4,6 +4,7 @@ package com.koper.koper_lib.physics;
 public final class KhysicsFullpackAddon implements Runnable {
     @Override public void run() {
         KhysicsFullpackCompat.registerContentTypes();
+        com.koper.koper_lib.physics.grab.KhysGrabLua.register();
         com.koper.koper_lib.api.FullpackAddons.physics("khysics",
             new com.koper.koper_lib.api.FullpackAddons.Physics() {
                 @Override public void force(long id, float x, float y, float z) {

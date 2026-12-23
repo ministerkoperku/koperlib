@@ -7,6 +7,7 @@ import java.lang.annotation.*;
 // method params: any combo of (KoperContext, ServerPlayer, LivingEntity, Level, ItemStack, BlockPos) — order doesn't matter
 @Retention(RetentionPolicy.RUNTIME)
 @Target(ElementType.METHOD)
+@KoperApi.Level(KoperApi.Tier.STABLE)
 public @interface KoperHook {
     String value();
 }

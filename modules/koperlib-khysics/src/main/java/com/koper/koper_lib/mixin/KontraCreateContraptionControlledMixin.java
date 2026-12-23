@@ -18,11 +18,26 @@ import org.spongepowered.asm.mixin.injection.ModifyVariable;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(ControlledContraptionEntity.class)
-public abstract class KontraCreateContraptionControlledMixin {
+public abstract class KontraCreateContraptionControlledMixin implements com.koper.koper_lib.compat.create.KoperCreateContraptionAccess {
     @Shadow protected BlockPos controllerPos;
 
-    @Inject(method = "tickContraption", at = @At("HEAD"))
+    @Override
+    public BlockPos koperlib$controllerPos() { return controllerPos; }
+
+    @Override
+    public void koperlib$remapController(BlockPos oldGrid, BlockPos newGrid) {
+        if (controllerPos != null && Math.abs(controllerPos.getX() - oldGrid.getX()) < 500
+                && Math.abs(controllerPos.getZ() - oldGrid.getZ()) < 500)
+            controllerPos = controllerPos.offset(newGrid.subtract(oldGrid));
+    }
+
+    @Inject(method = "tickContraption", at = @At("HEAD"), cancellable = true)
     private void koperlib$bindControllerFrame(CallbackInfo ci) {
+        if (KoperCreateContraptions.orphaned((Entity)(Object)this)) {
+            ((Entity)(Object)this).discard();
+            ci.cancel();
+            return;
+        }
         if (controllerPos != null)
             KoperCreateContraptions.bindController((Entity)(Object)this, controllerPos);
     }
@@ -30,6 +45,8 @@ public abstract class KontraCreateContraptionControlledMixin {
     @WrapMethod(method = "tickContraption")
     private void koperlib$tickInsideParentGrid(Operation<Void> original) {
         Entity self = (Entity)(Object)this;
+        // Create treats a missing controller as a broken machine; pickup still owns this live load.
+        if (KoperCreateContraptions.attachmentPending(self)) return;
         if (controllerPos != null) KoperCreateContraptions.bindController(self, controllerPos);
         KoperCreateContraptions.inParentGrid(self, () -> original.call());
     }

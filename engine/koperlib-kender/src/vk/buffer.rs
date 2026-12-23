@@ -67,6 +67,8 @@ impl GpuBuf {
         Ok(Self { buf, mem, size, mapped })
     }
 
+    pub fn mapped_ptr(&self) -> *mut u8 { self.mapped as *mut u8 }
+
     pub unsafe fn upload(&self, _dev: &Device, data: &[u8]) {
         std::ptr::copy_nonoverlapping(data.as_ptr(), self.mapped as *mut u8, data.len().min(self.size as usize));
     }

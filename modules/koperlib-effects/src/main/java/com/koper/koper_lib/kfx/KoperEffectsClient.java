@@ -11,6 +11,7 @@ public final class KoperEffectsClient implements ClientModInitializer {
         KfxClient.initClock();
         KfxRenderer.init();
         com.koper.koper_lib.kfx.fx.builtin.KfxBuiltinFx.register();
+        KfxDeepReload.init();
         KfxNetworking.initClient();
         com.koper.koper_lib.api.core.KenderEffectsBridge.install(
             new com.koper.koper_lib.api.core.KenderEffectsBridge.Provider() {

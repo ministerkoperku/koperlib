@@ -22,6 +22,13 @@ public final class KoperPackSources {
         SOURCES.add(new Source(owner, root, enabled));
     }
 
+    /** Like register, but searched before every other source: a dev checkout over the installed copy. */
+    public static void registerFirst(String owner, Path root, Predicate<String> enabled) {
+        if (owner == null || root == null) throw new IllegalArgumentException("pack source owner/root missing");
+        SOURCES.removeIf(source -> source.owner().equals(owner));
+        SOURCES.add(0, new Source(owner, root, enabled));
+    }
+
     public static List<Source> all() { return List.copyOf(SOURCES); }
 
     // pack priority, 0 = top (owns what packs both define). the fullpack module plugs its pack_order in

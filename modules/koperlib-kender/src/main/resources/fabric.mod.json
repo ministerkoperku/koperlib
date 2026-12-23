@@ -3,7 +3,7 @@
 	"id": "koperlib_kender",
 	"version": "${version}",
 	"name": "KoperLib Kender",
-	"description": "Kender geometry and render backend. Owns the native geometry engine and the Vulkan path; Kodel, KFX and Khysics all render through it.",
+	"description": "Kender geometry and render backend. Owns the native geometry engine and the Vulkan path; Kodel, KFX, Khysics and Create (as a Flywheel backend) all render through it.",
 	"authors": [
 		"koper"
 	],
@@ -28,5 +28,8 @@
 	"mixins": [
 		"koperlib_kender.mixins.json"
 	],
+	"suggests": {
+		"create": "*"
+	},
 	"accessWidener": "koperlib_kender.classtweaker"
 }

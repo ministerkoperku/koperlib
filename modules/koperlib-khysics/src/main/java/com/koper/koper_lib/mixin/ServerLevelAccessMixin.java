@@ -82,7 +82,11 @@ public abstract class ServerLevelAccessMixin {
     private void koperlib$gridGameEvent(Holder<GameEvent> event, Vec3 position, GameEvent.Context context,
                                         CallbackInfo ci) {
         KontraGrid grid = KontraGridContext.active();
-        if (grid == null) return;
+        if (grid == null) {
+            // listeners on bodies are in no chunk, so the world's dispatcher never reaches them
+            com.koper.koper_lib.physics.KontraVibes.hear((ServerLevel)(Object)this, event, position, context);
+            return;
+        }
         float[] point = KoperPhys.gridPointToWorld(grid, position.x, position.y, position.z);
         if (point == null) return;
         ServerLevel level = (ServerLevel)(Object)this;
@@ -103,8 +107,12 @@ public abstract class ServerLevelAccessMixin {
         float[] point = KoperPhys.gridPointToWorld(grid, x, y, z);
         if (point == null) return;
         ServerLevel level = (ServerLevel)(Object)this;
+        // vanilla leaves out the player who did it, whose client already played it. a click on a body is not
+        // predicted on the client (it only sends the hit), so that player heard nothing: no place sound, no
+        // door, no lever (KL-162)
+        Entity heard = except instanceof net.minecraft.world.entity.player.Player ? null : except;
         KontraGridContext.outside(() -> {
-            level.playSeededSound(except, point[0], point[1], point[2], sound, source, volume, pitch, seed);
+            level.playSeededSound(heard, point[0], point[1], point[2], sound, source, volume, pitch, seed);
             return null;
         });
         ci.cancel();

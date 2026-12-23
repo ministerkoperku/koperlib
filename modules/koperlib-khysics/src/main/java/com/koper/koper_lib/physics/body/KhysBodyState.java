@@ -19,7 +19,7 @@ import org.joml.Vector3dc;
 // if you move one number there, move it here, or the numbers mean something else and nothing crashes
 public final class KhysBodyState {
 
-    public static final int LEN = 40;
+    public static final int LEN = 41;
 
     private static final int FLAG_SLEEPING = 1, FLAG_ALIGNED = 2, FLAG_PARKED = 4;
 
@@ -34,7 +34,7 @@ public final class KhysBodyState {
 
     public long id() { return id; }
 
-    // the body origin — what getAllTransforms/CACHED_POS report and what block offsets hang off
+    // the body origin — what getAllTransforms and the server pose (KhysBodyLedger) report and what block offsets hang off
     public Vector3d position() { return new Vector3d(s[0], s[1], s[2]); }
 
     public Quaterniond rotation() { return new Quaterniond(s[3], s[4], s[5], s[6]).normalize(); }
@@ -83,6 +83,9 @@ public final class KhysBodyState {
     public double gravityScale() { return s[38]; }
 
     public double buoyancyScale() { return s[39]; }
+
+    // how much of the open hull air has taken on water, 0 dry .. 1 sunk. sealed air never floods
+    public double hullFlood() { return s[40]; }
 
     // ── frame helpers ────────────────────────────────────────────────────────
 

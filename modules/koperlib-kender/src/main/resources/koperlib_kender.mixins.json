@@ -1,11 +1,12 @@
 {
   "required": true,
   "package": "com.koper.koper_lib.mixin",
-  "plugin": "com.koper.koper_lib.coremod.KoperMixinKrzykacz",
+  "plugin": "com.koper.koper_lib.kender.KenderMixinPlugin",
   "compatibilityLevel": "JAVA_21",
   "mixins": [],
   "client": [
     "KenderGeoDrawMixin",
+    "KenderFogMixin",
     "KenderLivingEntityMixin",
     "KenderModelLayerMixin",
     "KenderPassInjectMixin",
@@ -15,7 +16,15 @@
     "RenderTextureBindingAccessor",
     "RenderTypeAccessor",
     "VulkanRenderPassAccessor",
-    "ModelPartAccessor"
+    "ModelPartAccessor",
+    "FrontendRenderPassAccessor",
+    "KenderBeforeTranslucentMixin",
+    "AbstractTextureViewAccessor",
+    "TextureManagerAccessor",
+    "CreateFlyKenderMixin",
+    "KenderFlywheelStorageMixin",
+    "KontraFlywheelExecutorAccess",
+    "KontraFlywheelWorkerWaitMixin"
   ],
   "injectors": {
     "defaultRequire": 1

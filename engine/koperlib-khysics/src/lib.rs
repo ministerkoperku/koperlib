@@ -1,11 +1,12 @@
 // koperlib-khysics — Rapier physics, 60Hz dedicated thread per MC dimension
 // Java never touches KhysWorld directly — commands in, snapshots out
+pub mod hull;
 pub mod obb;
 pub mod sections;
 pub mod terrain;
 pub mod world;
 
-use world::{KhysWorld, NEXT_KONTRA_ID, PhysicsCmd, WorldSnapshot, BreakMode, Fragment};
+use world::{KhysWorld, NEXT_KONTRA_ID, PhysicsCmd, WorldSnapshot, BreakMode, Fragment, ImpactEvent, IMPACT_STRIDE};
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock, OnceLock};
@@ -19,16 +20,35 @@ struct WorldEntry {
     snapshot:  Arc<RwLock<WorldSnapshot>>,
     // per-phase step cost in ms, published by the physics thread once a second
     profile:   Arc<RwLock<[f32; 6]>>,
+    // the last stretch where physics ran slower than real time, see LAG_LEN
+    lag:       Arc<RwLock<[f32; LAG_LEN]>>,
     fragments: Arc<Mutex<Vec<(i64, Vec<Fragment>)>>>,
     // split events: parent_id → list of disconnected component block lists
     splits:    Arc<Mutex<Vec<(i64, Vec<Vec<[i32; 3]>>)>>>,
+    // real collision impacts above threshold — drained by Java each tick
+    impacts:   Arc<Mutex<Vec<ImpactEvent>>>,
     running:   Arc<AtomicBool>,
     // wall-clock millis of the last heartbeat from Java. Java pings every server tick; when the game
     // pauses the server stops ticking → no pings → the physics thread freezes so ships don't drift while
     // you're in the pause menu (you'd unpause to find yourself standing under your own ship).
+    granted: Arc<AtomicI64>,
     heartbeat: Arc<AtomicI64>,
     handle:    Option<thread::JoinHandle<()>>,
 }
+
+// The slow-motion report. The thread steps 60 times a second and gives up catching up past four
+// steps, so whenever a step (plus its commands and snapshot) costs more than the time it simulates,
+// everything physical moves in slow motion while the rest of the game runs on. This says how slow and
+// which part of the worst step ate the time:
+// [0] report number, goes up by one per report   [1] speed, % of real time   [2] seconds measured
+// [3] worst step in ms, everything included       [4] its commands from java   [5] terrain sections
+// [6] water + aero + pushes   [7] solver (rapier)  [8] joint projection        [9] post passes
+// [10] snapshot for java      [11] commands in it  [12] bodies   [13] awake bodies
+// [14] joints                 [15] pairs in contact
+pub const LAG_LEN: usize = 16;
+const LAG_WINDOW: Duration = Duration::from_secs(2);
+// under this share of the window lost, nobody can see it
+const LAG_WORTH_REPORTING: f64 = 0.05;
 
 fn now_millis() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -46,7 +66,21 @@ static NEXT_JOINT: AtomicI64 = AtomicI64::new(1);
 // freed kontraktion ids waiting to be reused — on destroy an id goes back here, the next spawn pops it
 // instead of always bumping the counter. dedup on free so a double-destroy can't hand one id to two bodies
 fn alloc_kontra_id() -> i64 {
+    let reserved = RESERVED_KONTRA_ID.swap(0, Ordering::Relaxed);
+    if reserved > 0 {
+        NEXT_KONTRA_ID.fetch_max(reserved + 1, Ordering::Relaxed);
+        return reserved;
+    }
     NEXT_KONTRA_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+static RESERVED_KONTRA_ID: AtomicI64 = AtomicI64::new(0);
+
+// the next spawn takes this id. a body loading from a save keeps the id it was saved with, and with
+// it the grid address everything else on disk points at
+#[no_mangle]
+pub extern "C" fn koper_khysics_reserve_kontra_id(id: i64) {
+    RESERVED_KONTRA_ID.store(id, Ordering::Relaxed);
 }
 
 fn push_cmd(world_id: i64, cmd: PhysicsCmd) {
@@ -76,12 +110,28 @@ pub extern "C" fn koper_khysics_profile(world_id: i64, out: *mut f32, cap: i32) 
     6
 }
 
+// the last slow-motion report, see LAG_LEN. out[0] stays 0 until there is one. -1 = no such world
+#[no_mangle]
+pub extern "C" fn koper_khysics_lag(world_id: i64, out: *mut f32, cap: i32) -> i32 {
+    if out.is_null() || cap < LAG_LEN as i32 { return -1; }
+    let arc = match worlds().lock().ok().and_then(|m| m.get(&world_id).map(|e| e.lag.clone())) {
+        Some(a) => a, None => return -1,
+    };
+    let values = match arc.read() { Ok(v) => *v, Err(_) => return -1 };
+    unsafe { std::ptr::copy_nonoverlapping(values.as_ptr(), out, LAG_LEN); }
+    LAG_LEN as i32
+}
+
 fn get_fragments(world_id: i64) -> Option<Arc<Mutex<Vec<(i64, Vec<Fragment>)>>>> {
     worlds().lock().ok()?.get(&world_id).map(|e| e.fragments.clone())
 }
 
 fn get_splits(world_id: i64) -> Option<Arc<Mutex<Vec<(i64, Vec<Vec<[i32; 3]>>)>>> > {
     worlds().lock().ok()?.get(&world_id).map(|e| e.splits.clone())
+}
+
+fn get_impacts(world_id: i64) -> Option<Arc<Mutex<Vec<ImpactEvent>>>> {
+    worlds().lock().ok()?.get(&world_id).map(|e| e.impacts.clone())
 }
 
 // ── world lifecycle ──────────────────────────────────────────────────────────
@@ -92,18 +142,27 @@ pub extern "C" fn koper_khysics_create_world() -> i64 {
     let cmd_queue = Arc::new(Mutex::new(Vec::<PhysicsCmd>::new()));
     let snapshot  = Arc::new(RwLock::new(WorldSnapshot::default()));
     let profile   = Arc::new(RwLock::new([0f32; 6]));
+    let lag       = Arc::new(RwLock::new([0f32; LAG_LEN]));
     let fragments = Arc::new(Mutex::new(Vec::<(i64, Vec<Fragment>)>::new()));
     let splits    = Arc::new(Mutex::new(Vec::<(i64, Vec<Vec<[i32; 3]>>)>::new()));
+    let impacts   = Arc::new(Mutex::new(Vec::<ImpactEvent>::new()));
     let running   = Arc::new(AtomicBool::new(true));
-    let heartbeat = Arc::new(AtomicI64::new(now_millis()));
+    // born frozen: no step before the server's first tick. a fresh beat here gave the thread 300 ms of
+    // its own while the world was still loading: restored bodies stood over chunks nobody had loaded,
+    // fell about a block into the void, then the real ground showed up inside them and threw them around
+    let heartbeat = Arc::new(AtomicI64::new(0));
+    let granted = Arc::new(AtomicI64::new(0));
 
     let cq2 = cmd_queue.clone();
     let sn2 = snapshot.clone();
     let pr2 = profile.clone();
+    let lag2 = lag.clone();
     let fr2 = fragments.clone();
     let sp2 = splits.clone();
+    let im2 = impacts.clone();
     let r2  = running.clone();
     let hb2 = heartbeat.clone();
+    let gr2 = granted.clone();
 
     // physics thread owns KhysWorld — Java never locks it
     let handle = thread::spawn(move || {
@@ -112,15 +171,65 @@ pub extern "C" fn koper_khysics_create_world() -> i64 {
         let mut world = KhysWorld::new();
         let mut last_time = Instant::now();
         let mut accumulator = Duration::ZERO;
+        // slow-motion watch: time thrown away because the thread could not keep up, and the worst step
+        let mut window_start = Instant::now();
+        let mut window_lost = Duration::ZERO;
+        let mut worst = [0f32; LAG_LEN];
+        let mut reports = 0u32;
 
         loop {
             if !r2.load(Ordering::Relaxed) { break; }
+
+            if lockstep() {
+                // a test server: so many steps a server tick, however long either of them takes. idle, it
+                // still answers a fence, the server thread waits for those
+                let granted = gr2.load(Ordering::Acquire) > 0;
+                let fenced = !granted && cq2.lock().map(|q| q.iter().any(|c| matches!(c, PhysicsCmd::Fence(_)))).unwrap_or(false);
+                if granted || fenced {
+                    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+                        let cmds = match cq2.lock() { Ok(mut q) => std::mem::take(&mut *q), Err(_) => return };
+                        for cmd in cmds {
+                            if let PhysicsCmd::Fence(reply) = cmd {
+                                if let Ok(mut snapshot) = sn2.write() {
+                                    *snapshot = world.build_snapshot();
+                                    let _ = reply.send(WorldSnapshot::default());
+                                }
+                            } else { world.process_cmd(cmd); }
+                        }
+                        if !granted { return; }
+                        let frags = world.step(1.0 / 60.0);
+                        if !frags.is_empty() { if let Ok(mut f) = fr2.lock() { f.extend(frags); } }
+                        let splits = world.take_pending_splits();
+                        if !splits.is_empty() { if let Ok(mut s) = sp2.lock() { s.extend(splits); } }
+                        let new_impacts = world.take_pending_impacts();
+                        if !new_impacts.is_empty() {
+                            if let Ok(mut m) = im2.lock() {
+                                m.extend(new_impacts);
+                                if m.len() > 64 {
+                                    m.sort_by(|a, b| b.speed.total_cmp(&a.speed));
+                                    m.truncate(64);
+                                }
+                            }
+                        }
+                        if let Ok(mut snap) = sn2.write() { *snap = world.build_snapshot(); }
+                    }));
+                    if result.is_err() { eprintln!("[Khysics] tick panicked — thread lives, state may be dirty"); }
+                    if granted { gr2.fetch_sub(1, Ordering::AcqRel); }
+                } else {
+                    thread::sleep(Duration::from_micros(200));
+                }
+                last_time = Instant::now();
+                continue;
+            }
 
             // game paused (server stopped pinging) → freeze. reset the clock so we don't catch up a huge
             // backlog on resume, and don't step at all while paused.
             if now_millis() - hb2.load(Ordering::Relaxed) > 300 {
                 last_time = Instant::now();
                 accumulator = Duration::ZERO;
+                window_start = last_time;
+                window_lost = Duration::ZERO;
+                worst = [0f32; LAG_LEN];
                 thread::sleep(Duration::from_millis(20));
                 continue;
             }
@@ -129,16 +238,20 @@ pub extern "C" fn koper_khysics_create_world() -> i64 {
             let delta = now.duration_since(last_time);
             last_time = now;
             // cap accumulator so we don't run 100 steps to catch up after a hitch
-            accumulator = (accumulator + delta).min(DT * MAX_STEPS);
+            let owed = accumulator + delta;
+            accumulator = owed.min(DT * MAX_STEPS);
+            window_lost += owed - accumulator;
 
             while accumulator >= DT {
                 accumulator -= DT;
 
                 let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+                    let began = Instant::now();
                     let cmds = {
                         let mut q = match cq2.lock() { Ok(q) => q, Err(_) => return };
                         std::mem::take(&mut *q)
                     };
+                    let cmd_count = cmds.len();
                     for cmd in cmds {
                         if let PhysicsCmd::Fence(reply)=cmd {
                             if let Ok(mut snapshot)=sn2.write() {
@@ -148,7 +261,11 @@ pub extern "C" fn koper_khysics_create_world() -> i64 {
                         } else {world.process_cmd(cmd);}
                     }
 
+                    let cmds_done = began.elapsed();
+                    #[cfg(test)]
+                    if lag_tests::STALLED_WORLD.load(Ordering::Relaxed) == id { thread::sleep(Duration::from_millis(30)); }
                     let new_frags = world.step(1.0 / 60.0);
+                    let step_done = began.elapsed();
                     if !new_frags.is_empty() {
                         if let Ok(mut f) = fr2.lock() { f.extend(new_frags); }
                     }
@@ -158,12 +275,48 @@ pub extern "C" fn koper_khysics_create_world() -> i64 {
                         if let Ok(mut s) = sp2.lock() { s.extend(new_splits); }
                     }
 
+                    let new_impacts = world.take_pending_impacts();
+                    if !new_impacts.is_empty() {
+                        if let Ok(mut m) = im2.lock() {
+                            m.extend(new_impacts);
+                            if m.len() > 64 {
+                                m.sort_by(|a, b| b.speed.total_cmp(&a.speed));
+                                m.truncate(64);
+                            }
+                        }
+                    }
+
                     if let Ok(mut snap) = sn2.write() {
                         *snap = world.build_snapshot();
                     }
 
                     if world.step_count() % 60 == 0 {
                         if let Ok(mut p) = pr2.write() { *p = world.profile(); }
+                    }
+
+                    let ms = |d: Duration| d.as_secs_f32() * 1000.0;
+                    let total = began.elapsed();
+                    if ms(total) > worst[3] {
+                        let phases = world.profile_last();
+                        worst[3] = ms(total);
+                        worst[4] = ms(cmds_done);
+                        worst[5..10].copy_from_slice(&phases[1..6]);
+                        worst[10] = ms(total - step_done);
+                        worst[11] = cmd_count as f32;
+                    }
+                    let measured = window_start.elapsed();
+                    if measured >= LAG_WINDOW {
+                        if window_lost.as_secs_f64() > measured.as_secs_f64() * LAG_WORTH_REPORTING {
+                            reports += 1;
+                            worst[0] = reports as f32;
+                            worst[1] = (100.0 * (1.0 - window_lost.as_secs_f64() / measured.as_secs_f64())).max(0.0) as f32;
+                            worst[2] = measured.as_secs_f32();
+                            worst[12..16].copy_from_slice(&world.load_counts());
+                            if let Ok(mut l) = lag2.write() { *l = worst; }
+                        }
+                        window_start = Instant::now();
+                        window_lost = Duration::ZERO;
+                        worst = [0f32; LAG_LEN];
                     }
                 }));
 
@@ -181,7 +334,7 @@ pub extern "C" fn koper_khysics_create_world() -> i64 {
     });
 
     if let Ok(mut map) = worlds().lock() {
-        map.insert(id, WorldEntry { cmd_queue, snapshot, profile, fragments, splits, running, heartbeat, handle: Some(handle) });
+        map.insert(id, WorldEntry { cmd_queue, snapshot, profile, lag, fragments, splits, impacts, running, heartbeat, granted, handle: Some(handle) });
     }
     id
 }
@@ -189,9 +342,33 @@ pub extern "C" fn koper_khysics_create_world() -> i64 {
 // Java pings this every server tick — keeps the physics thread running. no ping (game paused) → it freezes.
 #[no_mangle]
 pub extern "C" fn koper_khysics_heartbeat(world_id: i64) {
-    if let Ok(map) = worlds().lock() {
-        if let Some(e) = map.get(&world_id) { e.heartbeat.store(now_millis(), Ordering::Relaxed); }
+    let granted = match worlds().lock() {
+        Ok(map) => match map.get(&world_id) {
+            Some(e) => { e.heartbeat.store(now_millis(), Ordering::Relaxed); e.granted.clone() }
+            None => return,
+        },
+        Err(_) => return,
+    };
+    if !lockstep() { return; }
+    // the steps of the tick before are done before the next tick goes on
+    let waited = Instant::now();
+    while granted.load(Ordering::Acquire) > 0 {
+        if waited.elapsed() > Duration::from_secs(20) {
+            eprintln!("[Khysics] lockstep: world {world_id} did not finish its steps in 20 s");
+            break;
+        }
+        thread::sleep(Duration::from_micros(100));
     }
+    granted.store(LOCKSTEP_STEPS, Ordering::Release);
+}
+
+// test servers only, KOPERLIB_KHYSICS_LOCKSTEP=1: physics and game ticks go hand in hand. a stall of the
+// server or of a step used to show up as bodies that moved too far or not at all by tick N
+const LOCKSTEP_STEPS: i64 = 3;
+
+fn lockstep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("KOPERLIB_KHYSICS_LOCKSTEP").is_ok_and(|v| v == "1"))
 }
 
 #[no_mangle]
@@ -270,7 +447,7 @@ pub extern "C" fn koper_khysics_spawn_kontraktion_offsets(
 }
 
 // per-entry layout: [id_lo_i32, id_hi_i32, cx, cy, cz, qx, qy, qz, qw, flags] — 10 floats
-// flags bit 0 = aligned (resting on the world grid). returns count of entries written
+// Flags: bit 0 aligned, bit 1 sleeping. Returns the number of entries written.
 #[no_mangle]
 pub extern "C" fn koper_khysics_get_all_transforms(
     world_id: i64, out_buf: *mut f32, buf_capacity: i32,
@@ -288,7 +465,8 @@ pub extern "C" fn koper_khysics_get_all_transforms(
             *base.add(2) = k.pos[0]; *base.add(3) = k.pos[1]; *base.add(4) = k.pos[2];
             *base.add(5) = k.rot[0]; *base.add(6) = k.rot[1];
             *base.add(7) = k.rot[2]; *base.add(8) = k.rot[3];
-            *base.add(9) = if k.aligned { 1.0 } else { 0.0 };
+            let flags = (k.aligned as u32) | ((k.state[34] as u32 & 1) << 1);
+            *base.add(9) = flags as f32;
         }
     }
     count
@@ -322,7 +500,41 @@ pub extern "C" fn koper_khysics_upload_section(
     if bits.is_null() { return; }
     let mut boxed: Box<[u64; 64]> = Box::new([0u64; 64]);
     unsafe { std::ptr::copy_nonoverlapping(bits, boxed.as_mut_ptr(), 64); }
-    push_cmd(world_id, PhysicsCmd::UploadSection { pos: [sx, sy, sz], bits: boxed });
+    push_cmd(world_id, PhysicsCmd::UploadSection { pos: [sx, sy, sz], bits: boxed, shapes: HashMap::new() });
+}
+
+// 7 floats per box: bit index of the cell, then min and max inside the block (0..1, a fence reaches 1.5)
+fn read_boxes(boxes: *const f32, count: i32) -> Vec<[f32; 7]> {
+    if boxes.is_null() || count <= 0 { return Vec::new(); }
+    let raw = unsafe { std::slice::from_raw_parts(boxes, count as usize * 7) };
+    raw.chunks_exact(7).filter(|b| b.iter().all(|v| v.is_finite()))
+        .map(|b| [b[0], b[1], b[2], b[3], b[4], b[5], b[6]]).collect()
+}
+
+// a section with its partial blocks: bits for whole cubes, boxes for slabs and friends
+#[no_mangle]
+pub extern "C" fn koper_khysics_upload_section_shaped(
+    world_id: i64, sx: i32, sy: i32, sz: i32, bits: *const u64, boxes: *const f32, box_count: i32,
+) {
+    if bits.is_null() { return; }
+    let mut boxed: Box<[u64; 64]> = Box::new([0u64; 64]);
+    unsafe { std::ptr::copy_nonoverlapping(bits, boxed.as_mut_ptr(), 64); }
+    let mut shapes: HashMap<u16, Vec<[f32; 6]>> = HashMap::new();
+    for b in read_boxes(boxes, box_count) {
+        let idx = b[0].round() as i64;
+        if !(0..4096).contains(&idx) { continue; }
+        shapes.entry(idx as u16).or_default().push([b[1], b[2], b[3], b[4], b[5], b[6]]);
+    }
+    push_cmd(world_id, PhysicsCmd::UploadSection { pos: [sx, sy, sz], bits: boxed, shapes });
+}
+
+// one cell changed to a partial block, box_count 0 = a whole cube when solid
+#[no_mangle]
+pub extern "C" fn koper_khysics_set_terrain_block_shaped(
+    world_id: i64, x: i32, y: i32, z: i32, solid: i32, boxes: *const f32, box_count: i32,
+) {
+    let boxes = read_boxes(boxes, box_count).into_iter().map(|b| [b[1], b[2], b[3], b[4], b[5], b[6]]).collect();
+    push_cmd(world_id, PhysicsCmd::SetTerrainBlock { pos: [x, y, z], solid: solid != 0, boxes });
 }
 
 // one world cell changed (block placed/broken) — physics flips the bit if it caches that section
@@ -330,7 +542,7 @@ pub extern "C" fn koper_khysics_upload_section(
 pub extern "C" fn koper_khysics_set_terrain_block(
     world_id: i64, x: i32, y: i32, z: i32, solid: i32,
 ) {
-    push_cmd(world_id, PhysicsCmd::SetTerrainBlock { pos: [x, y, z], solid: solid != 0 });
+    push_cmd(world_id, PhysicsCmd::SetTerrainBlock { pos: [x, y, z], solid: solid != 0, boxes: Vec::new() });
 }
 
 // fluid occupancy for one section — Java sends this right AFTER the solids upload of the same
@@ -343,6 +555,34 @@ pub extern "C" fn koper_khysics_upload_section_fluids(
     let mut boxed: Box<[u64; 64]> = Box::new([0u64; 64]);
     unsafe { std::ptr::copy_nonoverlapping(bits, boxed.as_mut_ptr(), 64); }
     push_cmd(world_id, PhysicsCmd::UploadSectionFluids { pos: [sx, sy, sz], bits: boxed });
+}
+
+// surfaces of one section that are not plain ground, 3 floats each: [bit index, friction, restitution].
+// sent right AFTER the solids upload like the fluids; count 0 clears the section's list
+#[no_mangle]
+pub extern "C" fn koper_khysics_upload_section_materials(
+    world_id: i64, sx: i32, sy: i32, sz: i32, entries: *const f32, count: i32,
+) {
+    let mut materials = HashMap::new();
+    if !entries.is_null() && count > 0 {
+        let flat = unsafe { std::slice::from_raw_parts(entries, count as usize * 3) };
+        for e in flat.chunks_exact(3) {
+            let idx = e[0].round() as i64;
+            if !(0..4096).contains(&idx) || !e[1].is_finite() || !e[2].is_finite() { continue; }
+            materials.insert(idx as u16, [e[1].max(0.0), e[2].clamp(0.0, 1.0)]);
+        }
+    }
+    push_cmd(world_id, PhysicsCmd::UploadSectionMaterials { pos: [sx, sy, sz], materials });
+}
+
+// one world block's surface changed. a non-finite friction = plain ground again
+#[no_mangle]
+pub extern "C" fn koper_khysics_set_terrain_material(
+    world_id: i64, x: i32, y: i32, z: i32, friction: f32, restitution: f32,
+) {
+    let material = (friction.is_finite() && restitution.is_finite())
+        .then(|| [friction.max(0.0), restitution.clamp(0.0, 1.0)]);
+    push_cmd(world_id, PhysicsCmd::SetTerrainMaterial { pos: [x, y, z], material });
 }
 
 // one world cell got/lost water (bucket, flow) — same relay as set_terrain_block
@@ -370,6 +610,50 @@ pub extern "C" fn koper_khysics_set_buoyancy(
         }
     };
     push_cmd(world_id, PhysicsCmd::SetBuoyancy { id: kontra_id, entries });
+}
+
+// the air a hull holds and the open cells above it, 3 floats per cell in body offsets. see SetHullAir
+#[no_mangle]
+pub extern "C" fn koper_khysics_set_hull_air(
+    world_id: i64, kontra_id: i64, volume: f32, cells: *const f32, cell_count: i32, mouths: *const f32, mouth_count: i32,
+) {
+    let read = |data: *const f32, count: i32| -> Vec<[f32; 3]> {
+        if data.is_null() || count <= 0 { return Vec::new(); }
+        unsafe { std::slice::from_raw_parts(data, count as usize * 3) }
+            .chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect()
+    };
+    push_cmd(world_id, PhysicsCmd::SetHullAir { id: kontra_id, volume, cells: read(cells, cell_count), mouths: read(mouths, mouth_count) });
+}
+
+// body size where chunk colliders take over from per-block ones, see hull.rs. only new bodies and bodies
+// that grow past it change over, nothing already on chunks goes back
+#[no_mangle]
+pub extern "C" fn koper_khysics_set_hull_min_blocks(world_id: i64, blocks: i32) {
+    push_cmd(world_id, PhysicsCmd::SetHullMinBlocks(blocks));
+}
+
+// past the simulation distance: stands still and costs nothing, picks up its motion when someone comes back
+#[no_mangle]
+pub extern "C" fn koper_khysics_set_frozen(world_id: i64, kontra_id: i64, frozen: i32) {
+    push_cmd(world_id, PhysicsCmd::SetFrozen { id: kontra_id, frozen: frozen != 0 });
+}
+
+// one block's 15 material floats and its n shape boxes of 11 floats. the box index field is ignored
+#[no_mangle]
+pub extern "C" fn koper_khysics_set_cell_material(world_id: i64, kontra_id: i64, material: *const f32, shapes: *const f32, count: i32) {
+    if material.is_null() || count < 0 || (shapes.is_null() && count > 0) { return; }
+    let mut one = [0f32; 15];
+    unsafe { std::ptr::copy_nonoverlapping(material, one.as_mut_ptr(), 15); }
+    let boxes: Vec<[f32; 11]> = if count == 0 { Vec::new() } else {
+        unsafe { std::slice::from_raw_parts(shapes, count as usize * 11) }
+            .chunks_exact(11).map(|c| { let mut b = [0f32; 11]; b.copy_from_slice(c); b }).collect()
+    };
+    push_cmd(world_id, PhysicsCmd::SetCellMaterial { id: kontra_id, material: one, shapes: boxes });
+}
+
+#[no_mangle]
+pub extern "C" fn koper_khysics_set_cell_buoyancy(world_id: i64, kontra_id: i64, x: f32, y: f32, z: f32, volume: f32) {
+    push_cmd(world_id, PhysicsCmd::SetCellBuoyancy { id: kontra_id, offset: [x, y, z], volume });
 }
 
 // displaced mass per full block of water — the one knob for how hard water pushes up
@@ -416,6 +700,19 @@ pub extern "C" fn koper_khysics_apply_impulse_at_point(
     px: f32, py: f32, pz: f32,
 ) {
     push_cmd(world_id, PhysicsCmd::ApplyImpulseAtPoint {
+        id: kontra_id,
+        imp: [ix, iy, iz],
+        point: [px, py, pz],
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn koper_khysics_apply_local_impulse_at_point(
+    world_id: i64, kontra_id: i64,
+    ix: f32, iy: f32, iz: f32,
+    px: f32, py: f32, pz: f32,
+) {
+    push_cmd(world_id, PhysicsCmd::ApplyLocalImpulseAtPoint {
         id: kontra_id,
         imp: [ix, iy, iz],
         point: [px, py, pz],
@@ -557,6 +854,24 @@ pub extern "C" fn koper_khysics_set_block_mass(
     push_cmd(world_id, PhysicsCmd::SetBlockMass { id: kontra_id, offset: [ox, oy, oz], mass });
 }
 
+// two kontras that never touch each other, as if a joint held them: the wagons of one train on its rails
+#[no_mangle]
+pub extern "C" fn koper_khysics_set_no_contact(world_id: i64, a: i64, b: i64, on: i32) {
+    push_cmd(world_id, PhysicsCmd::SetNoContact { a, b, on: on != 0 });
+}
+
+// world points of the rail base under a wagon, see RailBed. no points takes it off the rails
+#[no_mangle]
+pub extern "C" fn koper_khysics_set_rail_bed(
+    world_id: i64, kontra_id: i64, deck: i64, up: f32, points: *const f32, count: i32,
+) {
+    let points = if points.is_null() || count <= 0 { Vec::new() } else {
+        unsafe { std::slice::from_raw_parts(points, count as usize * 3) }
+            .chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect()
+    };
+    push_cmd(world_id, PhysicsCmd::SetRailBed { id: kontra_id, deck, up, points });
+}
+
 // one global pusher for every world — kontra ids are unique across worlds. null clears it.
 // it runs on the PHYSICS thread; Java must never let an exception out of it
 #[no_mangle]
@@ -617,10 +932,31 @@ pub extern "C" fn koper_khysics_create_prismatic_joint(
     id
 }
 
+#[no_mangle]
+pub extern "C" fn koper_khysics_create_rope_joint(
+    world_id: i64, kontra_a: i64, kontra_b: i64,
+    ax: f32, ay: f32, az: f32,
+    bx: f32, by: f32, bz: f32,
+    length: f32,
+) -> i64 {
+    let id = NEXT_JOINT.fetch_add(1, Ordering::Relaxed);
+    push_cmd(world_id, PhysicsCmd::CreateRopeJoint {
+        joint_id: id, a: kontra_a, b: kontra_b,
+        anchor_a: [ax, ay, az], anchor_b: [bx, by, bz], length,
+    });
+    id
+}
+
 /// Select a fixed blade hand independently of the motor's direction. Only +1 and -1 are accepted.
 #[no_mangle]
 pub extern "C" fn koper_khysics_joint_set_blade_handedness(world_id: i64, joint_id: i64, hand: f32) {
     push_cmd(world_id, PhysicsCmd::JointSetBladeHandedness { joint_id, hand });
+}
+
+/// Body b's frame against body a's at this joint (v_b = turn * v_a); send right after the joint is made.
+#[no_mangle]
+pub extern "C" fn koper_khysics_joint_set_turn(world_id: i64, joint_id: i64, qx: f32, qy: f32, qz: f32, qw: f32) {
+    push_cmd(world_id, PhysicsCmd::JointSetTurn { joint_id, turn: [qx, qy, qz, qw] });
 }
 
 // revolute: target_vel rad/s, max torque. prismatic: blocks/s, max force. vel 0 + big force = brake
@@ -925,7 +1261,10 @@ pub extern "C" fn koper_khysics_obb_raycast(
 // returns the number of split events pending for this world
 // buf layout per split: [parent_id_lo(i32), parent_id_hi(i32), comp_count(i32),
 //   then per component: [block_count(i32), lx0,ly0,lz0, lx1,ly1,lz1, ...]]
-// returns -1 on error, 0 if no splits, else bytes written to buf
+// returns -1 on error, 0 if no splits, else i32s written to buf. when not even the first pending event
+// fits, returns -(i32s it needs) (always < -1) so the caller can grow the buffer and ask again; before
+// this a split bigger than the buffer sat in the queue forever and the body never split on the Java side.
+// events leave strictly in order: a later split of the same parent must not overtake an earlier one
 #[no_mangle]
 pub extern "C" fn koper_khysics_drain_splits(
     world_id: i64, out_buf: *mut i32, buf_capacity: i32,
@@ -936,16 +1275,18 @@ pub extern "C" fn koper_khysics_drain_splits(
     if splits.is_empty() { return 0; }
 
     let mut written = 0i32;
-    let mut keep = Vec::new();
+    let mut taken = 0usize;
 
-    for (parent_id, components) in splits.drain(..) {
+    for (parent_id, components) in splits.iter() {
+        let parent_id = *parent_id;
         // calculate how many i32s this event needs
         let blocks_total: usize = components.iter().map(|c| c.len()).sum();
         let needed = 3 + components.len() + blocks_total * 3; // header + per-comp counts + all positions
         if written as usize + needed > buf_capacity as usize {
-            keep.push((parent_id, components));
-            continue;
+            if taken == 0 { return -(needed.min(i32::MAX as usize) as i32); }
+            break;
         }
+        taken += 1;
 
         unsafe {
             let base = out_buf.add(written as usize);
@@ -955,7 +1296,7 @@ pub extern "C" fn koper_khysics_drain_splits(
             *base.add(1) = i32::from_le_bytes([id_bits[4],id_bits[5],id_bits[6],id_bits[7]]);
             *base.add(2) = components.len() as i32;
             let mut off = 3usize;
-            for comp in &components {
+            for comp in components {
                 *base.add(off) = comp.len() as i32;
                 off += 1;
                 for blk in comp {
@@ -969,7 +1310,7 @@ pub extern "C" fn koper_khysics_drain_splits(
         }
     }
 
-    *splits = keep;
+    splits.drain(..taken);
     written
 }
 
@@ -1010,6 +1351,81 @@ pub extern "C" fn koper_khysics_set_flight_policy(world_id:i64,enabled:i32,max_s
 }
 
 #[cfg(test)]
+mod lag_tests {
+    use super::*;
+    // the world whose steps take 30 ms each, twice the time they simulate
+    pub static STALLED_WORLD: AtomicI64 = AtomicI64::new(0);
+
+    fn run(world: i64, seconds: f32) -> [f32; LAG_LEN] {
+        let until = Instant::now() + Duration::from_secs_f32(seconds);
+        while Instant::now() < until {
+            koper_khysics_heartbeat(world);
+            thread::sleep(Duration::from_millis(20));
+        }
+        let mut out = [0f32; LAG_LEN];
+        assert_eq!(koper_khysics_lag(world, out.as_mut_ptr(), LAG_LEN as i32), LAG_LEN as i32);
+        out
+    }
+
+    #[test] fn physics_that_keeps_up_reports_no_slow_motion() {
+        let world = koper_khysics_create_world();
+        let report = run(world, 2.6);
+        koper_khysics_destroy_world(world);
+        assert_eq!(report[0], 0.0, "an idle world reported slow motion: {report:?}");
+    }
+
+    #[test] fn slow_steps_are_reported_with_their_speed_and_worst_step() {
+        let world = koper_khysics_create_world();
+        STALLED_WORLD.store(world, Ordering::Relaxed);
+        let report = run(world, 2.6);
+        koper_khysics_destroy_world(world);
+        assert!(report[0] >= 1.0, "30 ms steps went unreported: {report:?}");
+        // 16.7 ms simulated per 30 ms spent is 55 % of real time
+        assert!(report[1] > 35.0 && report[1] < 75.0, "speed should be near 55 %: {report:?}");
+        assert!(report[3] >= 30.0, "the worst step must include the stall: {report:?}");
+    }
+}
+
+#[cfg(test)]
+mod split_drain_tests {
+    use super::*;
+
+    fn queue(world: i64, events: Vec<(i64, Vec<Vec<[i32; 3]>>)>) {
+        get_splits(world).unwrap().lock().unwrap().extend(events);
+    }
+
+    #[test] fn a_split_bigger_than_the_buffer_asks_for_room_instead_of_sitting_forever() {
+        let world = koper_khysics_create_world();
+        let big: Vec<[i32; 3]> = (0..100).map(|i| [i, 0, 0]).collect();
+        queue(world, vec![(7, vec![big.clone(), vec![[0, 1, 0]]])]);
+        let needed = 3 + 2 + 101 * 3;
+        let mut small = vec![0i32; 16];
+        assert_eq!(koper_khysics_drain_splits(world, small.as_mut_ptr(), 16), -(needed as i32));
+        let mut room = vec![0i32; needed];
+        assert_eq!(koper_khysics_drain_splits(world, room.as_mut_ptr(), needed as i32), needed as i32);
+        assert_eq!(&room[..4], &[7, 0, 2, 100]);
+        assert_eq!(koper_khysics_drain_splits(world, room.as_mut_ptr(), needed as i32), 0);
+        koper_khysics_destroy_world(world);
+    }
+
+    #[test] fn splits_leave_in_the_order_they_happened() {
+        let world = koper_khysics_create_world();
+        let big: Vec<[i32; 3]> = (0..10).map(|i| [i, 0, 0]).collect();
+        // the second event would fit next to nothing, the third would fit after the first: neither may jump
+        queue(world, vec![(1, vec![vec![[0, 0, 0]]]), (2, vec![big]), (3, vec![vec![[1, 1, 1]]])]);
+        let mut buf = vec![0i32; 20];
+        let first = koper_khysics_drain_splits(world, buf.as_mut_ptr(), 20);
+        assert_eq!(first, 7);
+        assert_eq!(buf[0], 1);
+        let mut buf = vec![0i32; 64];
+        let rest = koper_khysics_drain_splits(world, buf.as_mut_ptr(), 64);
+        assert_eq!(rest, 3 + 1 + 30 + 7);
+        assert_eq!((buf[0], buf[34]), (2, 3));
+        koper_khysics_destroy_world(world);
+    }
+}
+
+#[cfg(test)]
 mod transfer_fence_tests {
     use super::*;
     #[test] fn command_fence_publishes_exact_velocity_before_transfer() {
@@ -1040,4 +1456,105 @@ pub extern "C" fn koper_khysics_sync_commands(world_id:i64,timeout_ms:i32) -> i3
     }
     if receiver.recv_timeout(Duration::from_millis(timeout_ms.clamp(1,1000) as u64)).is_ok() {return 1;}
     0
+}
+
+// ── ragdolls ─────────────────────────────────────────────────────────────────
+
+static NEXT_RAGDOLL: AtomicI64 = AtomicI64::new(1);
+
+/// bones: 11 floats each (half xyz, pos xyz, rot xyzw, mass kg). joints: 9 floats each (parent
+/// index, child index, parent anchor xyz, child anchor xyz, swing limit rad). Velocity in m/s,
+/// spin in rad/s about `center`. Id is handed out now, the ragdoll spawns on the physics thread.
+#[no_mangle]
+pub extern "C" fn koper_khysics_spawn_ragdoll(
+    world_id: i64,
+    bone_data: *const f32, bone_count: i32,
+    joint_data: *const f32, joint_count: i32,
+    vx: f32, vy: f32, vz: f32, sx: f32, sy: f32, sz: f32, cx: f32, cy: f32, cz: f32,
+) -> i64 {
+    if bone_data.is_null() || bone_count <= 0 || (joint_count > 0 && joint_data.is_null()) { return -1; }
+    let b = unsafe { std::slice::from_raw_parts(bone_data, bone_count as usize * 11) };
+    let bones = b.chunks_exact(11).map(|c| world::RagdollBone {
+        half: [c[0], c[1], c[2]], pos: [c[3], c[4], c[5]], rot: [c[6], c[7], c[8], c[9]], mass: c[10],
+    }).collect::<Vec<_>>();
+    let joints = if joint_count > 0 {
+        let j = unsafe { std::slice::from_raw_parts(joint_data, joint_count as usize * 9) };
+        j.chunks_exact(9).map(|c| world::RagdollJoint {
+            parent: c[0] as usize, child: c[1] as usize,
+            anchor_parent: [c[2], c[3], c[4]], anchor_child: [c[5], c[6], c[7]], swing: c[8],
+        }).collect()
+    } else { Vec::new() };
+    if bones.iter().any(|b| !(b.half.iter().chain(&b.pos).chain(&b.rot).all(|v| v.is_finite()) && b.mass.is_finite())) { return -1; }
+    let id = NEXT_RAGDOLL.fetch_add(1, Ordering::Relaxed);
+    push_cmd(world_id, PhysicsCmd::SpawnRagdoll {
+        id, bones, joints, vel: [vx, vy, vz], spin: [sx, sy, sz], center: [cx, cy, cz],
+    });
+    id
+}
+
+#[no_mangle]
+pub extern "C" fn koper_khysics_ragdoll_impulse(
+    world_id: i64, id: i64, vx: f32, vy: f32, vz: f32, sx: f32, sy: f32, sz: f32, cx: f32, cy: f32, cz: f32,
+) {
+    push_cmd(world_id, PhysicsCmd::RagdollImpulse { id, vel: [vx, vy, vz], spin: [sx, sy, sz], center: [cx, cy, cz] });
+}
+
+#[no_mangle]
+pub extern "C" fn koper_khysics_destroy_ragdoll(world_id: i64, id: i64) {
+    push_cmd(world_id, PhysicsCmd::DestroyRagdoll { id });
+}
+
+/// Latest published bones, world::RAGDOLL_BONE_LEN floats each, then the snapshot's physics step
+/// count as the raw bits of one float. Returns floats written, 0 when the ragdoll is not in the
+/// last snapshot yet, -1 when `cap` is too small.
+#[no_mangle]
+pub extern "C" fn koper_khysics_ragdoll_state(world_id: i64, id: i64, out_buf: *mut f32, cap: i32) -> i32 {
+    if out_buf.is_null() { return 0; }
+    let arc = match get_snapshot(world_id) { Some(a) => a, None => return 0 };
+    let snap = match arc.read() { Ok(s) => s, Err(_) => return 0 };
+    match snap.ragdolls.get(&id) {
+        Some(v) if v.len() < cap as usize => {
+            unsafe {
+                std::ptr::copy_nonoverlapping(v.as_ptr(), out_buf, v.len());
+                *out_buf.add(v.len()) = f32::from_bits(snap.step as u32);
+            }
+            v.len() as i32 + 1
+        }
+        Some(_) => -1,
+        None => 0,
+    }
+}
+
+/// Drains pending collision impacts into `out_buf` (12 floats per impact):
+/// [bodyA_lo, bodyA_hi, bodyB_lo, bodyB_hi, x, y, z, nx, ny, nz, impulse, speed].
+/// Returns floats written (multiple of 12), or 0 when empty.
+#[no_mangle]
+pub extern "C" fn koper_khysics_drain_impacts(world_id: i64, out_buf: *mut f32, cap: i32) -> i32 {
+    if out_buf.is_null() || cap < IMPACT_STRIDE as i32 { return 0; }
+    let arc = match get_impacts(world_id) { Some(a) => a, None => return 0 };
+    let mut queue = match arc.lock() { Ok(q) => q, Err(_) => return 0 };
+    if queue.is_empty() { return 0; }
+    let drained = std::mem::take(&mut *queue);
+    drop(queue);
+    let max_events = (cap as usize) / IMPACT_STRIDE;
+    let count = drained.len().min(max_events);
+    let out = unsafe { std::slice::from_raw_parts_mut(out_buf, count * IMPACT_STRIDE) };
+    for (i, ev) in drained.iter().take(count).enumerate() {
+        let base = i * IMPACT_STRIDE;
+        let a = ev.body_a as u64;
+        let b = ev.body_b as u64;
+        out[base]      = f32::from_bits((a & 0xFFFF_FFFF) as u32);
+        out[base + 1]  = f32::from_bits((a >> 32) as u32);
+        out[base + 2]  = f32::from_bits((b & 0xFFFF_FFFF) as u32);
+        out[base + 3]  = f32::from_bits((b >> 32) as u32);
+        out[base + 4]  = ev.x;
+        out[base + 5]  = ev.y;
+        out[base + 6]  = ev.z;
+        out[base + 7]  = ev.nx;
+        out[base + 8]  = ev.ny;
+        out[base + 9]  = ev.nz;
+        out[base + 10] = ev.impulse;
+        out[base + 11] = ev.speed;
+    }
+    (count * IMPACT_STRIDE) as i32
 }

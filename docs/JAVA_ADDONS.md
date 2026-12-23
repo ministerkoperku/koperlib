@@ -128,8 +128,8 @@ Then in the addon build:
 ```groovy
 repositories { mavenLocal(); mavenCentral() }
 dependencies {
-    implementation "com.koper.koper_lib:koperlib-core:0.1.2-alpha"
-    implementation "com.koper.koper_lib:koperlib-fullpack:0.1.2-alpha"
+    implementation "com.koper.koper_lib:koperlib-core:0.2.0-beta"
+    implementation "com.koper.koper_lib:koperlib-fullpack:0.2.0-beta"
 }
 ```
 
@@ -200,7 +200,9 @@ A physics provider (Khysics) is reached through `FullpackAddons.physicsAssemblie
 
 **`KoperEventBus.subscribe(eventId, handle)`** and its `unsubscribe`, `clearNamespace` and `handlerCount` companions.
 
-**`KoperLocalData.register(block, id, provider)`** attaches compact per block data that travels with the block through kontraptions, lifts and dimension changes.
+**`KoperLocalData.register(block, id, provider)`** attaches compact per block data that travels with the block through kontraptions, lifts and dimension changes. Its `physics` method may return a `Physics` with the cell's collision cells, mass and displaced water volume, for a container that is only partly filled.
+
+**`KoperPhysicsEvents.ON_GRID_PICK`** answers pick block (middle click) on a body cell with the exact hit point. A hook returns the stack to hand out, or `null` to let the block's own `getCloneItemStack` decide. Use it for a cell that holds several things.
 
 **`KfxApi.graph(id)`** creates a typed graph v2 builder. Use `include(alias, graphId)` to compose JSON
 or Lua declarations, add built-in nodes with `node`, then call `KfxApi.declareGraph(graph)`. Resolve with
@@ -247,9 +249,13 @@ light and group; built-in materials are additive, translucent and decal. Lower i
 rather than issuing a draw directly, so nodes with the same primitive/material key remain batched. See
 [KFX_PARTICLE_ENGINE.md](KFX_PARTICLE_ENGINE.md#materials-and-render-primitives).
 
-**`KoperAttachments`** declares physical attachment points on blocks, for mounting things. Registering an item as a *tool* there also makes it hog the attack button: `KoperToolHogger` reports it and every mining path (vanilla blocks and kontraption blocks) leaves it alone, so a press-drag-release gesture never breaks the aimed-at block.
+**`KoperAttachments`** declares physical attachment points on blocks, for mounting things. Registering an item as a *tool* there also makes it hog the attack button: `KoperToolHogger` reports it and every mining path (vanilla blocks and kontraption blocks) leaves it alone, so a press-drag-release gesture never breaks the aimed-at block. A *placement item* gets a green or red ghost of where it will stand; `KoperAttachments.vetoPlacementPreview(stack -> ...)` hides that ghost while the check answers true, for a mod that places the same item its own way and draws its own preview.
 
-**`KoperMountSpots`** says where a part is allowed to sit on a face. Without it free aim put every wheel a pixel off from the last one. The default for any block is five spots taken from its own shape: the four corners of the face and its middle, closest one to the click wins. A block that wants something else (a ring of bolt holes, a rail) registers `KoperMountSpots.register(block, (state, face) -> spots)` and returns block local, centre relative points; the component along the face normal is ignored.
+**`KoperAttachmentOverlayClient`** (client) draws a mod's wires and extra points while a tool is held. `setLinks(owner, links)` takes the wires; a `Link` built with a `width` draws a thinner or thicker wire than the normal 0.025. `setPoints(owner, points)` takes connection points that no block registers, for points whose position depends on block entity data (a piece standing on a block's surface): each `Point` carries its world position, facing normal, colour and disc radius (0.105 is a normal point). Both lists replace the previous ones for that owner, so a mod hands them over every tick.
+
+**`KoperMountSpots`** says where a part is allowed to sit on a face. Without it free aim put every wheel a pixel off from the last one. The default for any block is nine spots taken from its own shape: the four corners of the face, the middle of each edge and the middle of the face. The spot closest to the click wins (`snap`). A part being put on a block face uses `snapOnFace` instead, which on a face as big as a whole block also offers the middles of its four quarters (`pieceMiddles`), so a part can sit on each half block piece of it. Parts mounted on other parts, such as a wheel on a bearing plate, keep using `snap`. A block that wants something else (a ring of bolt holes, a rail) registers `KoperMountSpots.register(block, (state, face) -> spots)` and returns block local, centre relative points; the component along the face normal is ignored.
+
+**`KoperPlaceRedirect`** lets a block whose placed state reaches past its own cell use the next cell when the aimed one is taken. An example is a part mounted on the edge between two cells. `KoperPlaceRedirect.register(block, (context, wanted) -> candidates)` returns other cells, each with the state the block would have there, in order. The first free cell wins. Server placement, in the world and on bodies, and the placement preview all follow it.
 
 ## Limits and how to get around them
 

@@ -192,8 +192,7 @@ public final class KuiContainers {
         });
         try {
             Path f = file(server);
-            Files.createDirectories(f.getParent());
-            NbtIo.writeCompressed(root, f);
+            com.koper.koper_lib.state.KoperSafeNbt.writeCompressed(root, f); // items: never half-written
         } catch (Exception e) {
             KoperLib.LOGGER.warn("[Kui] couldn't save containers: {}", e.getMessage());
         }

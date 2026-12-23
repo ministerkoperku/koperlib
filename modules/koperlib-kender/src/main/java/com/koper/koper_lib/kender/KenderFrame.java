@@ -75,6 +75,60 @@ public final class KenderFrame {
     private static final java.util.Set<String> LOG_PASS = ConcurrentHashMap.newKeySet();
     private static final java.util.Set<Integer> LOG_ENTITY_PASS = ConcurrentHashMap.newKeySet();
 
+    // vanilla fog for kender's shaders, laid out as KFog in geo.rs: colour, (env start/end, render
+    // distance start/end), (1/P00, 1/P11, 1/P23, 0), (world up in view space, 0). The first two rows come
+    // from FogRenderer (KenderFogMixin), the camera rows from KenderGeoDrawMixin, same frame.
+    private static final float[] FOG = new float[28];
+
+    public static void captureFog(float r, float g, float b, float a,
+                                  float envStart, float envEnd, float renderStart, float renderEnd) {
+        FOG[0] = r; FOG[1] = g; FOG[2] = b; FOG[3] = a;
+        FOG[4] = envStart; FOG[5] = envEnd; FOG[6] = renderStart; FOG[7] = renderEnd;
+    }
+
+    public static void setFogCamera(float invP00, float invP11, float invP23, float upX, float upY, float upZ) {
+        FOG[8] = invP00; FOG[9] = invP11; FOG[10] = invP23; FOG[11] = 0f;
+        FOG[12] = upX; FOG[13] = upY; FOG[14] = upZ; FOG[15] = 0f;
+    }
+
+    /** Rows of the view-space -> world-axes rotation (camera-relative), for sun shadows in the shader. */
+    public static void setViewToWorld(org.joml.Matrix4f viewToWorld) {
+        for (int r = 0; r < 3; r++) {
+            FOG[16 + r * 4] = viewToWorld.get(0, r);
+            FOG[17 + r * 4] = viewToWorld.get(1, r);
+            FOG[18 + r * 4] = viewToWorld.get(2, r);
+            FOG[19 + r * 4] = 0f;
+        }
+    }
+
+    private static final long[] SUN_VIEWS = new long[6];
+
+    // Sulkan's sun shadow maps for this frame, handed to kender right before its world draw so bodies
+    // darken in the terrain's shadow. Anything missing -> none, the shader skips sun shadows
+    private static void feedSunShadows() {
+        long buf = 0, off = 0, len = 0;
+        boolean ok = KenderConfig.get().kenderShadowCast
+            && com.koper.koper_lib.compat.sulkan.SulkanHandshake.shadowsOn();
+        Object[] targets = ok ? com.koper.koper_lib.compat.sulkan.SulkanHandshake.sunTargets() : null;
+        Object slice = targets != null ? com.koper.koper_lib.compat.sulkan.SulkanHandshake.sunDataSlice() : null;
+        if (slice instanceof com.mojang.renderpearl.api.buffers.GpuBufferSlice s
+                && s.buffer() instanceof com.mojang.renderpearl.backend.vulkan.VulkanGpuBuffer vb) {
+            buf = vb.vkBuffer(); off = s.offset(); len = s.length();
+            long first = 0;
+            for (int i = 0; i < 6; i++) {
+                SUN_VIEWS[i] = 0;
+                if (targets[i] instanceof com.mojang.blaze3d.pipeline.RenderTarget rt
+                        && rt.getDepthTextureView() instanceof com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView v)
+                    SUN_VIEWS[i] = v.vkImageView();
+                if (first == 0) first = SUN_VIEWS[i];
+            }
+            // a cascade that is off has no target; its params say inactive, any live view fills the slot
+            for (int i = 0; i < 6; i++) if (SUN_VIEWS[i] == 0) SUN_VIEWS[i] = first;
+            if (first == 0) buf = 0;
+        }
+        KenderBridge.geoSetSunShadows(buf == 0 ? null : SUN_VIEWS, buf, off, len);
+    }
+
     // armed at LevelRenderer.render HEAD. every CPU-side job for this frame happens here; the cull is
     // recorded later (prepassCull) and the draw itself happens inside the world pass
     public static void armFrame(float[] viewProj, float sky) {
@@ -106,8 +160,10 @@ public final class KenderFrame {
         FRAME_NO++;
         // MC can swap the lightmap texture on resource reload, so re-feed the view instead of caching it
         if (vulkanActive()) {
+            KenderVk.refreshTextureViews();
             long lm = KenderVk.levelLightmapImageView();
             if (lm != 0L) KenderBridge.geoSetLightmap(lm);
+            KenderBridge.geoSetFog(FOG);
             KenderBridge.geoSetTime(com.koper.koper_lib.api.core.KenderEffectsBridge.nowTicks() / 20f);
         }
         KenderEntityBench.frame();
@@ -175,8 +231,26 @@ public final class KenderFrame {
         // moving blocks and Flywheel fill the public API after render HEAD; flush here or they trail a frame
         try { com.koper.koper_lib.api.render.KenderRenderAPI.flush(ORIG_X, ORIG_Y, ORIG_Z); }
         catch (Throwable t) { com.koper.koper_lib.coremod.KoperCore.LOGGER.debug("[kender-api] frame flush failed", t); }
+        try { feedSunShadows(); }
+        catch (Throwable t) { KenderBridge.geoSetSunShadows(null, 0, 0, 0); }
         KenderBridge.geoDrawInPass(cmd, w, h, viewProj, FRAME_SKY);
+        WorldPassHook hook = worldPassHook;
+        if (hook != null) {
+            try { hook.afterWorldDraw(cmd, w, h, viewProj); }
+            catch (Throwable t) {
+                worldPassHook = null;   // a broken overlay must not cost the world draw every frame
+                com.koper.koper_lib.coremod.KoperCore.LOGGER.warn("[kender] world pass hook failed and was removed", t);
+            }
+        }
     }
+
+    /** Runs right after kender's world-pass draw, in the same open pass (shader mod overlays). */
+    @FunctionalInterface
+    public interface WorldPassHook { void afterWorldDraw(long cmd, int width, int height, float[] viewProj); }
+
+    private static volatile WorldPassHook worldPassHook;
+
+    public static void worldPassHook(WorldPassHook hook) { worldPassHook = hook; }
 
     public static void drawEntitiesInPass(long cmd, int w, int h, int pass) {
         float[] viewProj = FRAME_VP;
@@ -213,6 +287,7 @@ public final class KenderFrame {
         VanillaBlockKender.clear();
         KenderEntityBatch.clear();
         for (Contributor c : CONTRIBUTORS) c.reset();
+        KenderMaterialMaps.reset();
     }
 
     private static String safeLabel(java.util.function.Supplier<String> s) {

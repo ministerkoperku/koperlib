@@ -238,13 +238,15 @@ public final class BedrockFormy {
         JsonElement j = NbtOps.INSTANCE.convertTo(JsonOps.INSTANCE, payload.get());
         if (!j.isJsonObject() || !j.getAsJsonObject().has("fid")) return;
         JsonObject o = j.getAsJsonObject();
-        int fid = o.get("fid").getAsInt();
-        Czeka c = CZEKA.remove(fid);
+        int fid = liczba(o.get("fid"), 0);
+        Czeka c = CZEKA.get(fid);
+        // looked at before it is taken: another player's click used to eat the form
         if (c == null || !c.player().equals(p.getUUID())) return;
+        CZEKA.remove(fid);
         JsonObject msg = new JsonObject();
         msg.addProperty("t", "form");
         msg.addProperty("fid", fid);
-        int b = o.has("b") ? o.get("b").getAsInt() : 0;
+        int b = o.has("b") ? liczba(o.get("b"), -1) : 0;
         // -1 is the x in the corner, -2 a custom form's "done" that clicks no button
         if (b == -1) {
             msg.addProperty("canceled", true);
@@ -256,10 +258,10 @@ public final class BedrockFormy {
                 if (v == null || !v.isJsonPrimitive()) { vals.add(com.google.gson.JsonNull.INSTANCE); continue; }
                 switch (c.inputs().get(i)) {
                     // dropdown ids are the option index as a string, bedrock wants the number
-                    case "dropdown" -> vals.add(Integer.parseInt(v.getAsString()));
+                    case "dropdown" -> vals.add(liczba(v, 0));
                     // nbt booleans come in as bytes
-                    case "toggle" -> vals.add(v.getAsJsonPrimitive().isBoolean() ? v.getAsBoolean() : v.getAsInt() != 0);
-                    case "slider" -> vals.add(v.getAsDouble());
+                    case "toggle" -> vals.add(v.getAsJsonPrimitive().isBoolean() ? v.getAsBoolean() : liczba(v, 0) != 0);
+                    case "slider" -> vals.add(ulamek(v));
                     default -> vals.add(v.getAsString());
                 }
             }
@@ -269,6 +271,23 @@ public final class BedrockFormy {
             msg.addProperty("sel", b);
         }
         BedrockSkrypciarz.fireTo(c.addon(), msg.toString());
+    }
+
+    // the client writes these: text where a number belongs is a wrong answer, not a crash
+    private static int liczba(JsonElement e, int zamiast) {
+        double d = ulamek(e, zamiast);
+        return d == (int) d ? (int) d : zamiast;
+    }
+
+    private static double ulamek(JsonElement e) { return ulamek(e, 0); }
+
+    private static double ulamek(JsonElement e, double zamiast) {
+        try {
+            double d = Double.parseDouble(e.getAsString());
+            return Double.isFinite(d) ? d : zamiast;
+        } catch (RuntimeException bad) {
+            return zamiast;
+        }
     }
 
     static void close(ServerPlayer p) {

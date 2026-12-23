@@ -16,6 +16,20 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 @Mixin(BlockItem.class)
 public abstract class KoperSnitchPlaceMixin {
 
+    @Inject(method = "place", at = @At("HEAD"), cancellable = true)
+    private void koperlib$askPlace(BlockPlaceContext context, CallbackInfoReturnable<InteractionResult> cir) {
+        if (!(context.getPlayer() instanceof ServerPlayer player)) return;
+        var key = BuiltInRegistries.BLOCK.getKey(((BlockItem) (Object) this).getBlock());
+        if (key == null) return;
+        var pos = context.getClickedPos();
+        if (KoperSnitch.ask(player, KoperSnitch.BEFORE_PLACE, "id", key.toString(),
+                "x", String.valueOf(pos.getX()), "y", String.valueOf(pos.getY()), "z", String.valueOf(pos.getZ()))) {
+            // the client already predicted the stack shrinking; vanilla resends the block, not the slot
+            player.containerMenu.sendAllDataToRemote();
+            cir.setReturnValue(InteractionResult.FAIL);
+        }
+    }
+
     @Inject(method = "place", at = @At("RETURN"))
     private void koperlib$snitchPlace(BlockPlaceContext context, CallbackInfoReturnable<InteractionResult> cir) {
         if (!cir.getReturnValue().consumesAction()) return;

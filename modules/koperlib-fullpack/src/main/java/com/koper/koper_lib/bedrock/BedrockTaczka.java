@@ -125,7 +125,7 @@ public final class BedrockTaczka {
             var it = z.entries();
             while (it.hasMoreElements()) {
                 ZipEntry e = it.nextElement();
-                Path p = real.resolve(e.getName().replace('\\', '/')).normalize();
+                Path p = wpis(real, e.getName().replace('\\', '/'));
                 if (!p.startsWith(real)) { KoperLib.LOGGER.warn("[Bedrock] {} tried to escape with {}", zip.getFileName(), e.getName()); continue; }
                 if (e.isDirectory() || e.getName().endsWith("/")) { Files.createDirectories(p); continue; }
                 pliki.put(p, e);
@@ -139,6 +139,16 @@ public final class BedrockTaczka {
                     in.transferTo(out);
                 }
             });
+        }
+    }
+
+    // a jvm whose file name encoding is not utf-8 (C/POSIX locale) cannot even build a Path with "ñ" in it.
+    // one odd name used to drop the whole addon, now only that name loses its non-ascii letters
+    static Path wpis(Path root, String name) {
+        try {
+            return root.resolve(name).normalize();
+        } catch (java.nio.file.InvalidPathException unmappable) {
+            return root.resolve(name.replaceAll("[^\\x20-\\x7e]", "_")).normalize();
         }
     }
 

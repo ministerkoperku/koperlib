@@ -11,6 +11,20 @@ import net.minecraft.resources.Identifier;
 // creates and registers custom sounds from JSON; writes sounds.json into the virtual resource pack
 public class SoundFactory {
 
+    // sound files a JSON already claims as one of its variants. the .ogg auto-detect skips these, or
+    // every variant of "impact.metal" also turned up as an event of its own
+    private static final java.util.Set<String> CLAIMED = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    /** Forgets the claimed variants; the content scan calls this before it reads packs again. */
+    public static void beginScan() {
+        CLAIMED.clear();
+    }
+
+    /** Whether a sound JSON lists {@code namespace:path} as one of its files. */
+    public static boolean claimed(String soundName) {
+        return CLAIMED.contains(soundName);
+    }
+
     public static void createAndRegister(JsonObject json) {
         if (!json.has("id")) return;
         String idStr = json.get("id").getAsString();
@@ -22,7 +36,7 @@ public class SoundFactory {
         if (!alreadyRegistered) {
             SoundEvent event = SoundEvent.createVariableRangeEvent(id);
             Registry.register(BuiltInRegistries.SOUND_EVENT, id, event);
-            KoperLib.LOGGER.info("SoundFactory: Registered sound event: {}", idStr);
+            com.koper.koper_lib.core.KoperLog.detail(KoperLib.LOGGER, "SoundFactory: Registered sound event: {}", idStr);
         }
 
         String soundKey = id.getPath(); 
@@ -34,20 +48,29 @@ public class SoundFactory {
             // Rebuild with normalized names
             JsonArray normalized = new JsonArray();
             for (var elem : soundsArray) {
+                JsonObject entry = null;
                 if (elem.isJsonObject()) {
-                    normalized.add(elem.getAsJsonObject());
+                    entry = elem.getAsJsonObject();
                 } else if (elem.isJsonPrimitive()) {
                     // bare string: just the name
-                    JsonObject s = new JsonObject();
-                    s.addProperty("name", elem.getAsString());
-                    normalized.add(s);
+                    entry = new JsonObject();
+                    entry.addProperty("name", elem.getAsString());
+                }
+                if (entry == null) continue;
+                normalized.add(entry);
+                // an "event" entry points at another sound event, not at a file
+                if (entry.has("name") && !(entry.has("type") && "event".equals(entry.get("type").getAsString()))) {
+                    Identifier file = Identifier.tryParse(entry.get("name").getAsString());
+                    if (file != null) CLAIMED.add(file.toString());
                 }
             }
             soundEntry.add("sounds", normalized);
         } else {
             JsonArray defaultSounds = new JsonArray();
             JsonObject defaultEntry = new JsonObject();
-            defaultEntry.addProperty("name", id.getNamespace() + ":sounds/" + soundKey);
+            // sounds.json names are already relative to assets/<ns>/sounds/. "ns:sounds/x" sent
+            // minecraft looking for sounds/sounds/x.ogg, so no auto-detected pack sound ever played
+            defaultEntry.addProperty("name", id.getNamespace() + ":" + soundKey);
             defaultEntry.addProperty("stream", false);
             defaultSounds.add(defaultEntry);
             soundEntry.add("sounds", defaultSounds);

@@ -18,12 +18,17 @@ public class KoperBlockData implements KoperData {
     public Float jumpFactor;
     public Float bounce;
     public Boolean dropsSelf;
+    // states the dropped item carries and places back (a levelled part keeps its level)
+    public java.util.List<String> keepStates = new java.util.ArrayList<>();
     public Boolean transparent;
+    public Boolean cullAgainstSelf;  // glass-like: the face against the same block is not drawn
     public Boolean collidable;
     public Boolean randomTicks;
     public Boolean ignitedByLava;
     public Boolean noTerrainParticles;
     public Boolean replaceable;
+    // a model larger than its cell: invisible part blocks fill the rest of it, see KoperBigBlocks
+    public Boolean bigBlock;
     public String logic;
     public List<String> scripts = new ArrayList<>();
     public String creativeTab;
@@ -67,6 +72,8 @@ public class KoperBlockData implements KoperData {
     // where facing comes from when placed: null = front toward the player (old behaviour),
     // "player" = the way the player looks (horizontal), "look" = incl. up/down, "face" = clicked face
     public String facingFrom;
+    // quarter turns counter-clockwise applied to a horizontal placement facing (bedrock y_rotation_offset)
+    public int facingTurns;
     public java.util.List<DropEntry> drops = new java.util.ArrayList<>();
 
     public static class DropEntry {
@@ -111,6 +118,7 @@ public class KoperBlockData implements KoperData {
         if (json.has("light_level")) this.lightLevel = json.get("light_level").getAsInt();
         if (json.has("own_assets")) this.ownAssets = json.get("own_assets").getAsBoolean();
         if (json.has("facing_from")) this.facingFrom = json.get("facing_from").getAsString();
+        if (json.has("facing_offset")) this.facingTurns = Math.floorMod(Math.round(json.get("facing_offset").getAsFloat() / 90f), 4);
         if (json.has("light_by_state") && json.get("light_by_state").isJsonObject()) {
             this.lightByState.clear();
             json.getAsJsonObject("light_by_state").entrySet().forEach(e -> this.lightByState.put(e.getKey(), e.getValue().getAsInt()));
@@ -132,6 +140,7 @@ public class KoperBlockData implements KoperData {
         if (json.has("drop_self")) this.dropsSelf = json.get("drop_self").getAsBoolean();
         if (json.has("drops_nothing")) this.dropsSelf = !json.get("drops_nothing").getAsBoolean();
         if (json.has("transparent")) this.transparent = json.get("transparent").getAsBoolean();
+        if (json.has("cull_against_self")) this.cullAgainstSelf = json.get("cull_against_self").getAsBoolean();
         if (json.has("no_occlusion")) this.transparent = json.get("no_occlusion").getAsBoolean();
         if (json.has("non_opaque")) this.transparent = json.get("non_opaque").getAsBoolean();
         if (json.has("collidable")) this.collidable = json.get("collidable").getAsBoolean();
@@ -202,6 +211,7 @@ public class KoperBlockData implements KoperData {
         if (json.has("render_layer")) this.renderType = json.get("render_layer").getAsString();
         if (json.has("shape")) this.shape = json.get("shape").getAsString();
         if (json.has("hitbox")) this.hitbox = json.get("hitbox").deepCopy();
+        if (json.has("big_block")) this.bigBlock = json.get("big_block").getAsBoolean();
         if (json.has("shape_box")) this.hitbox = json.get("shape_box").deepCopy();
         if (json.has("collision_box")) this.collisionBox = json.get("collision_box").deepCopy();
         if (json.has("collision")) this.collisionBox = json.get("collision").deepCopy();
@@ -291,6 +301,10 @@ public class KoperBlockData implements KoperData {
                     if (d.item != null) this.drops.add(d);
                 }
             });
+        }
+        if (json.has("keep_states") && json.get("keep_states").isJsonArray()) {
+            this.keepStates.clear();
+            json.getAsJsonArray("keep_states").forEach(e -> this.keepStates.add(e.getAsString()));
         }
         if (json.has("states") && json.get("states").isJsonArray()) {
             this.stateProperties.clear();

@@ -132,7 +132,7 @@ public class DimensionFactory {
             }
         }
 
-        KoperLib.LOGGER.info("DimensionFactory: Registered dimension data: " + idStr);
+        com.koper.koper_lib.core.KoperLog.detail(KoperLib.LOGGER, "DimensionFactory: Registered dimension data: " + idStr);
     }
 
     private static String getString(JsonObject j, String key, String def) {

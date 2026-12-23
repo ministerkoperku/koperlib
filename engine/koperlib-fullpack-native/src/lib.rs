@@ -19,6 +19,53 @@ pub extern "C" fn koper_version(buf: *mut u8, len: usize) -> i32 {
 pub extern "C" fn koper_script_create_vm() -> i64 { scripting::scripting_create_vm() }
 
 #[no_mangle]
+pub extern "C" fn koper_script_create_vm_with(sandboxed: i32) -> i64 {
+    scripting::scripting_create_vm_with(sandboxed != 0)
+}
+
+fn c_str<'a>(ptr: *const u8) -> Option<&'a str> {
+    if ptr.is_null() { return None; }
+    unsafe { std::ffi::CStr::from_ptr(ptr.cast()) }.to_str().ok()
+}
+
+#[no_mangle]
+pub extern "C" fn koper_script_exec_flag(handle: i64, code: *const u8) -> i32 {
+    c_str(code).map_or(-1, |code| scripting::scripting_exec_flag(handle, code))
+}
+
+#[no_mangle]
+pub extern "C" fn koper_script_set_policy(handle: i64, json: *const u8) -> i32 {
+    c_str(json).map_or(1, |json| scripting::scripting_set_policy(handle, json))
+}
+
+#[no_mangle]
+pub extern "C" fn koper_script_set_memory_limit(handle: i64, bytes: i64) {
+    scripting::scripting_set_memory_limit(handle, bytes)
+}
+
+#[no_mangle]
+pub extern "C" fn koper_script_regate(handle: i64) -> i32 { scripting::scripting_regate(handle) }
+
+#[no_mangle]
+pub extern "C" fn koper_script_tick(handle: i64, game_time: i64, is_day: i32) -> i32 {
+    scripting::scripting_tick(handle, game_time, is_day != 0)
+}
+
+/// "apiver K experimental,features" so Java can check its own constants against the engine.
+#[no_mangle]
+pub extern "C" fn koper_script_api_info(buf: *mut u8, len: usize) -> i32 {
+    let info = format!(
+        "{} {} {}\0",
+        scripting::api::API_VERSION,
+        scripting::api::K_FORMAT,
+        scripting::api::experimental_features().join(",")
+    );
+    if buf.is_null() || len < info.len() { return -1; }
+    unsafe { std::ptr::copy_nonoverlapping(info.as_ptr(), buf, info.len()); }
+    (info.len() - 1) as i32
+}
+
+#[no_mangle]
 pub extern "C" fn koper_script_destroy_vm(handle: i64) { scripting::scripting_destroy_vm(handle) }
 
 #[no_mangle]

@@ -38,6 +38,9 @@ final class KfxNodeSchemas {
         Map.entry(SOURCE_SPIRAL, new Schema(
             properties(
                 optional("radius", KfxResolvedValue.number(1.0)),
+                optional("radius_to", KfxResolvedValue.number(0.0)),
+                optional("along", KfxResolvedValue.number(0.0)),
+                optional("phase", KfxResolvedValue.number(0.0)),
                 optional("spin", KfxResolvedValue.number(2.0)),
                 optional("wobble", KfxResolvedValue.number(0.0)),
                 optional("depth", KfxResolvedValue.number(1.5)),

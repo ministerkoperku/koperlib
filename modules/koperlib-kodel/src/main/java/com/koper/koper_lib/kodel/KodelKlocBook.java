@@ -66,10 +66,23 @@ public final class KodelKlocBook {
         if (prop == null) return null;
         Object value = state.getValue(prop);
         if (!(value instanceof Direction dir)) return null;
-        if (dir.getSerializedName().equals(bind.rotateBase())) return null;
+        Quaternionf roll = rollQuat(state, baseDir(bind.rotateBase()));
+        if (dir.getSerializedName().equals(bind.rotateBase())) return roll;
         // spelled out rather than Direction.byName, which answers null for up and down
         // and leaves a floor mounted model spinning like it was authored facing north
-        return dirQuat(dir).mul(dirQuat(baseDir(bind.rotateBase())).conjugate());
+        Quaternionf q = dirQuat(dir).mul(dirQuat(baseDir(bind.rotateBase())).conjugate());
+        return roll == null ? q : q.mul(roll);
+    }
+
+    // an int "roll" state turns the model a quarter per step about the axis it was authored facing,
+    // before rotate_by: a pipe bend on a face, turned to the side it leaves by. null for no roll
+    public static Quaternionf rollQuat(BlockState state, Direction base) {
+        if (!(state.getBlock().getStateDefinition().getProperty("roll")
+                instanceof net.minecraft.world.level.block.state.properties.IntegerProperty roll)) return null;
+        int steps = Math.floorMod(state.getValue(roll), 4);
+        if (steps == 0) return null;
+        return new Quaternionf().rotationAxis((float) Math.toRadians(90 * steps),
+                base.getStepX(), base.getStepY(), base.getStepZ());
     }
 
     private static Direction baseDir(String name) {

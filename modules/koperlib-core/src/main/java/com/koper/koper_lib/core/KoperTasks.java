@@ -1,5 +1,6 @@
 package com.koper.koper_lib.core;
 
+import com.koper.koper_lib.api.core.KoperPerWorld;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.minecraft.server.MinecraftServer;
 
@@ -7,7 +8,7 @@ import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 
 public final class KoperTasks {
-    private static final Queue<Task> TASKS = new ConcurrentLinkedQueue<>();
+    private static final Queue<Task> TASKS = KoperPerWorld.all(new ConcurrentLinkedQueue<>());
     private static boolean registered;
 
     private KoperTasks() {}

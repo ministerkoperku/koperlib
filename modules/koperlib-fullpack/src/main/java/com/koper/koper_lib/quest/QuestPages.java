@@ -51,6 +51,23 @@ public final class QuestPages {
     private static final Map<UUID, String> OPEN_CHAPTER = new ConcurrentHashMap<>();
     private static final Map<UUID, String> PICKED = new ConcurrentHashMap<>();
 
+    /**
+     * A mod that keeps its own quest tracker plugs it in here and the book grows a Pin button for
+     * active quests. Without one the button just reads "-" and does nothing.
+     */
+    public interface Pins {
+        boolean pinned(ServerPlayer player, String questId);
+
+        /** Pins or unpins; the returned line goes to the action bar, null for silence. */
+        String toggle(ServerPlayer player, String questId);
+    }
+
+    private static volatile Pins pins;
+
+    public static void pins(Pins hook) {
+        pins = hook;
+    }
+
     // ── page ────────────────────────────────────────────────────────────────
 
     public static void bakeAndRegister() {
@@ -123,8 +140,9 @@ public final class QuestPages {
         }
 
         j.rule("split3", 162, 176, 144, 1, 0xFF465164);
-        j.button("start", 162, 180, 70, 16, "Start", 0xFF2F5D3A);
-        j.button("refresh", 236, 180, 70, 16, "Refresh", null);
+        j.button("start", 162, 180, 46, 16, "Start", 0xFF2F5D3A);
+        j.button("pin", 211, 180, 46, 16, "-", null);
+        j.button("refresh", 260, 180, 46, 16, "Refresh", null);
         j.button("shelf", 8, 180, 140, 16, "← Books", null);
 
         return j.done();
@@ -280,6 +298,7 @@ public final class QuestPages {
             KuiPoke.text(player, "qicon", "minecraft:air");
             KuiPoke.text(player, "qname", "§7nothing here yet");
             KuiPoke.text(player, "qstate", "");
+            KuiPoke.text(player, "pin", "-");
             for (int line = 0; line < DESC_LINES; line++) KuiPoke.text(player, "desc" + line, "", "");
             blankRows(player, 0);
             return;
@@ -293,6 +312,9 @@ public final class QuestPages {
         KuiPoke.text(player, "qicon", quest.icon);
         KuiPoke.text(player, "qname", QuestChase.label(quest));
         KuiPoke.text(player, "qstate", stateLine(player, quest, state));
+        Pins hook = pins;
+        KuiPoke.text(player, "pin", hook == null || !QuestChase.ACTIVE.equals(state) ? "-"
+            : hook.pinned(player, questId) ? "Unpin" : "Pin");
 
         List<String> lines = wrap(quest.description, WRAP, Integer.MAX_VALUE);
         boolean more = lines.size() > DESC_LINES;
@@ -406,6 +428,17 @@ public final class QuestPages {
                 if (picked != null && !QuestChase.start(player, picked))
                     player.sendSystemMessage(Component.literal("§7Not yet."), true);
                 refresh(player);
+                return true;
+            }
+
+            if (poke.is("pin") && "click".equals(poke.action())) {
+                String picked = PICKED.get(who);
+                Pins hook = pins;
+                if (picked != null && hook != null && QuestChase.ACTIVE.equals(QuestChase.status(player, picked))) {
+                    String said = hook.toggle(player, picked);
+                    if (said != null) player.sendSystemMessage(Component.literal(said), true);
+                }
+                showDetail(player, picked);
                 return true;
             }
 

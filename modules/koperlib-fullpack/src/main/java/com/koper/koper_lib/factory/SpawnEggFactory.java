@@ -34,6 +34,6 @@ public final class SpawnEggFactory {
         KoperLib.VIRTUAL_PACK.addPresetModel(id, texture, "item");
         KoperLib.VIRTUAL_PACK.addTranslation("item." + id.getNamespace() + "." + id.getPath(),
             json.has("name") ? json.get("name").getAsString() : FactoryUtils.capitalizeWords(id.getPath()));
-        KoperLib.LOGGER.info("SpawnEggFactory: Registered spawn egg {} -> {}", id, entityId);
+        com.koper.koper_lib.core.KoperLog.detail(KoperLib.LOGGER, "SpawnEggFactory: Registered spawn egg {} -> {}", id, entityId);
     }
 }

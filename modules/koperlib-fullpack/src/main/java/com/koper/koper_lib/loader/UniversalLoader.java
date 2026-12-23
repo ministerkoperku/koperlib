@@ -67,6 +67,7 @@ public class UniversalLoader {
         try {
             KoperLib.LOGGER.info("UniversalLoader: Starting content scan...");
             loadedIds.clear();
+            com.koper.koper_lib.factory.SoundFactory.beginScan();
 
             // 1. Root koperlib/ directory (legacy jsons/ path)
             File rootJsons = KoperLibDirectories.JSONS.toFile();
@@ -98,21 +99,21 @@ public class UniversalLoader {
 
         File koperDir = new File(packDir, "koperlib");
         if (koperDir.exists() && koperDir.isDirectory()) {
-            KoperLib.LOGGER.info("[UniversalLoader] Scanning FullPack (koperlib/): {}", packName);
+            com.koper.koper_lib.core.KoperLog.detail(KoperLib.LOGGER, "[UniversalLoader] Scanning FullPack (koperlib/): {}", packName);
             scanContentDirectory(koperDir);
             found = true;
         }
 
         File dataDir = new File(packDir, "data");
         if (dataDir.exists() && dataDir.isDirectory()) {
-            KoperLib.LOGGER.info("[UniversalLoader] Scanning FullPack (data/): {}", packName);
+            com.koper.koper_lib.core.KoperLog.detail(KoperLib.LOGGER, "[UniversalLoader] Scanning FullPack (data/): {}", packName);
             scanContentDirectory(dataDir);
             found = true;
         }
 
         File jsonsDir = new File(packDir, "jsons");
         if (jsonsDir.exists() && jsonsDir.isDirectory()) {
-            KoperLib.LOGGER.info("[UniversalLoader] Scanning FullPack (jsons/): {}", packName);
+            com.koper.koper_lib.core.KoperLog.detail(KoperLib.LOGGER, "[UniversalLoader] Scanning FullPack (jsons/): {}", packName);
             scanContentDirectory(jsonsDir);
             found = true;
         }
@@ -123,7 +124,7 @@ public class UniversalLoader {
             File flatDir = new File(packDir, dirName);
             if (flatDir.exists() && flatDir.isDirectory()) {
                 if (!flatFound) {
-                    KoperLib.LOGGER.info("[UniversalLoader] Scanning FullPack (flat/): {}", packName);
+                    com.koper.koper_lib.core.KoperLog.detail(KoperLib.LOGGER, "[UniversalLoader] Scanning FullPack (flat/): {}", packName);
                     flatFound = true;
                 }
                 if (recursiveContentType(dirName)) scanJsonTree(flatDir, DIR_TO_TYPE.get(dirName));
@@ -218,6 +219,8 @@ public class UniversalLoader {
             // only the flat-name JSON (not subdir) — if json exists SoundFactory already registered it
             File flatJson = new File(rootSoundsDir, f.getName().replace(".ogg", ".json"));
             if (matchingJson.exists() || flatJson.exists()) continue;
+            // a variant some sound JSON already plays
+            if (com.koper.koper_lib.factory.SoundFactory.claimed(namespace + ":" + rel)) continue;
 
             // build synthetic sound json and hand it to SoundFactory
             com.google.gson.JsonObject json = new com.google.gson.JsonObject();
@@ -359,7 +362,7 @@ public class UniversalLoader {
                                 : currentPackDir.getName().toLowerCase();
                             String scriptId = ns + ":" + baseName;
                             json.addProperty("script", scriptId);
-                            KoperLib.LOGGER.info("[UniversalLoader] Auto-bound script {} → {}", scriptId,
+                            com.koper.koper_lib.core.KoperLog.detail(KoperLib.LOGGER, "[UniversalLoader] Auto-bound script {} → {}", scriptId,
                                 json.has("id") ? json.get("id").getAsString() : baseName);
                         }
                     }
@@ -455,8 +458,12 @@ public class UniversalLoader {
                         String tabName = json.has("name") ? json.get("name").getAsString() : null;
                         String icon    = json.has("icon")  ? json.get("icon").getAsString()  : null;
                         int order      = json.has("order") ? json.get("order").getAsInt()    : 999;
-                        CreativeTabRegistry.defineTab(tabId, tabName, icon, order);
-                        KoperLib.LOGGER.info("UniversalLoader: Registered creative tab: {}", tabId);
+                        String parent  = json.has("parent") ? json.get("parent").getAsString() : null;
+                        java.util.List<String> members = new java.util.ArrayList<>();
+                        if (json.has("items") && json.get("items").isJsonArray())
+                            for (var member : json.getAsJsonArray("items")) members.add(member.getAsString());
+                        CreativeTabRegistry.defineTab(tabId, tabName, icon, order, parent, members);
+                        com.koper.koper_lib.core.KoperLog.detail(KoperLib.LOGGER, "UniversalLoader: Registered creative tab: {}", tabId);
                     }
                 }
 

@@ -244,8 +244,12 @@ impl GraphProgram {
             }
             8 => {
                 let turns = p(10, 2.0).abs().max(1.0);
-                let a = lane * std::f32::consts::TAU * turns + spin;
-                (a.cos() * radius, (lane - 0.5) * depth.max(1.0), a.sin() * radius)
+                let a = lane * std::f32::consts::TAU * turns + spin + p(18, 0.0).to_radians();
+                // radius_to narrows it along its length here, not over time like a ring
+                let near = p(2, 1.0);
+                let far = p(3, 0.0);
+                let r = if far > 0.0 { lerp(near, far, lane) } else { near };
+                (a.cos() * r, (lane - 0.5) * depth.max(1.0) + p(19, 0.0), a.sin() * r)
             }
             5 => {
                 let r = p(4, 0.08) * (0.35 + random01(key) * 0.65);
@@ -681,9 +685,10 @@ fn spiral(out: &mut Vec<f32>, basis: &Basis, op: &[f32], progress: f32, age: f32
     let size = if op[5] > 0.0 { op[5] } else { 0.025 };
     for i in 0..visible {
         let t = i as f32 / (count - 1).max(1) as f32;
-        let a = t * std::f32::consts::TAU * turns + age * 0.017453292 * op[11];
-        let r = if op[10] as i32 == 1 { radius * t } else { radius };
-        push_particle(out, basis, a.cos() * r, (t - 0.5) * height, a.sin() * r, size, color, op[8], op[18] + i as f32 * 29.0);
+        let a = t * std::f32::consts::TAU * turns + (age * op[11] + op[21]) * 0.017453292;
+        let wide = if op[19] > 0.0 { radius + (op[19] - radius) * t } else { radius };
+        let r = if op[10] as i32 == 1 { wide * t } else { wide };
+        push_particle(out, basis, a.cos() * r, (t - 0.5) * height + op[22], a.sin() * r, size, color, op[8], op[18] + i as f32 * 29.0);
     }
 }
 

@@ -1,0 +1,12 @@
+{
+  "required": true,
+  "package": "com.koper.koper_lib.kfx.mixin",
+  "plugin": "com.koper.koper_lib.coremod.KoperMixinKrzykacz",
+  "compatibilityLevel": "JAVA_21",
+  "client": [
+    "KfxDeepPassMixin", "KfxShakeMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

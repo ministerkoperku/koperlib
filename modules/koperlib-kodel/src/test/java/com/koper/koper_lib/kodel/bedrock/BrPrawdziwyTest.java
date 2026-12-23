@@ -31,12 +31,14 @@ class BrPrawdziwyTest {
             for (BrTyp.Geo g : t.geos) {
                 long inst = BrNatywka.spawn(g.def, 5);
                 BrKlatka k = new BrKlatka(g.bones.length);
+                assertTrue(BrNatywka.describe(g.def).getAsJsonArray("errors").isEmpty(), e.getKey() + " Molang compile errors");
                 float[] q = new float[g.queries.length];
                 int[] qs = new int[g.queries.length];
                 java.util.Arrays.fill(qs, -1);
                 long start = System.nanoTime();
                 for (int f = 0; f < 120; f++) {
                     assertTrue(BrNatywka.tick(inst, q, qs, 1 / 60f, k, true), e.getKey());
+                    for (float value : k.mats) assertTrue(Float.isFinite(value), e.getKey() + " non-finite bone matrix");
                     ticks++;
                 }
                 nanos += System.nanoTime() - start;
@@ -52,10 +54,13 @@ class BrPrawdziwyTest {
             for (BrTyp.Geo g : t.geos) {
                 long inst = BrNatywka.spawn(g.def, 9);
                 BrKlatka k = new BrKlatka(g.bones.length);
+                assertTrue(BrNatywka.describe(g.def).getAsJsonArray("errors").isEmpty(), e.getKey() + " Molang compile errors");
                 float[] q = new float[g.queries.length];
                 int[] qs = new int[g.queries.length];
                 java.util.Arrays.fill(qs, -1);
-                if (BrNatywka.tick(inst, q, qs, g.cScratch, g.cstrScratch, 1 / 60f, k, false)) attTicked++;
+                assertTrue(BrNatywka.tick(inst, q, qs, g.cScratch, g.cstrScratch, 1 / 60f, k, false), e.getKey());
+                for (float value : k.mats) assertTrue(Float.isFinite(value), e.getKey() + " non-finite bone matrix");
+                attTicked++;
                 BrNatywka.free(inst);
             }
             t.zwolnij();
@@ -64,5 +69,7 @@ class BrPrawdziwyTest {
         System.out.printf("entities %d built, %d on the vanilla model, %d not buildable (%s); %.1f us per tick%n",
             built, vanillaModel, failed, bad.toString().trim(), nanos / 1000.0 / Math.max(1, ticks));
         assertTrue(built > 0);
+        assertTrue(failed == 0, "unbuildable entities: " + bad);
+        assertTrue(attFailed == 0, "unbuildable attachables: " + attFailed);
     }
 }

@@ -20,7 +20,7 @@ public interface KodelKlocowy {
     /// seconds into the clip. the default runs off world time so every block of a
     /// kind moves together; override it to give each one its own head
     default float kodelSeconds(float partialTick) {
-        return (System.nanoTime() % 1_000_000_000_000L) / 1_000_000_000f;
+        return (float) (KodelClock.seconds() % 1_000_000.0);
     }
 
     default float kodelScale() {

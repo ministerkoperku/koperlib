@@ -16,6 +16,41 @@ use crate::vk::pipeline::{attr, shader_mod, compile_wgsl, bytemuck_cast};
 #[cfg(feature = "vk")]
 use super::KenderVkCtx;
 
+// Vanilla fog for kender's own pixels (MC's include/fog.glsl, same numbers MC's FogRenderer wrote this
+// frame). Without it every mob and body drawn here ignored the End fog, blindness, water and the
+// render-distance fade, so they stayed crisp where vanilla hides everything. binding 9 = a tiny UBO
+// ring, one slot per frame. vp holds the body pose, so the camera-relative position is rebuilt from
+// clip space: view = (clip.x / P00, clip.y / P11, clip.w / P23); `up` = world up in view space.
+#[cfg(feature = "vk")]
+const FOG_WGSL: &str = r#"
+// w0..w2: rows taking a view-space vector to world axes (camera-relative); proj.w = 1 when sun maps are bound
+struct KFog { color: vec4<f32>, range: vec4<f32>, proj: vec4<f32>, up: vec4<f32>,
+              w0: vec4<f32>, w1: vec4<f32>, w2: vec4<f32> };
+@group(0) @binding(9) var<uniform> kfog: KFog;
+// x = spherical, y = cylindrical distance; call on the clip position BEFORE the Vulkan y flip
+fn kfog_dist(clip: vec4<f32>) -> vec2<f32> {
+    let p = vec3<f32>(clip.x * kfog.proj.x, clip.y * kfog.proj.y, clip.w * kfog.proj.z);
+    let sph = length(p);
+    let y = dot(p, kfog.up.xyz);
+    return vec2<f32>(sph, max(sqrt(max(sph * sph - y * y, 0.0)), abs(y)));
+}
+// view-space position from the clip position, BEFORE the Vulkan y flip
+fn kfog_view(clip: vec4<f32>) -> vec3<f32> {
+    return vec3<f32>(clip.x * kfog.proj.x, clip.y * kfog.proj.y, clip.w * kfog.proj.z);
+}
+fn kfog_linear(d: f32, s: f32, e: f32) -> f32 {
+    if (d <= s) { return 0.0; }
+    if (d >= e) { return 1.0; }
+    return (d - s) / (e - s);
+}
+fn kfog_amount(fd: vec2<f32>) -> f32 {
+    return max(kfog_linear(fd.x, kfog.range.x, kfog.range.y), kfog_linear(fd.y, kfog.range.z, kfog.range.w)) * kfog.color.a;
+}
+"#;
+
+#[cfg(feature = "vk")]
+pub(crate) fn with_fog(src: &str) -> String { format!("{FOG_WGSL}{src}") }
+
 // WGSL. instance matrix comes in as 4 vec4 vertex attrs; vp+sky are push constants (80 B, vert+frag).
 #[cfg(feature = "vk")]
 const GEO_VERT: &str = r#"
@@ -39,6 +74,8 @@ struct VsOut {
     @location(1) light: vec2<f32>,
     @location(2) tint: vec3<f32>,
     @location(3) normal: vec3<f32>,
+    @location(4) fogd: vec2<f32>,
+    @location(5) vpos: vec3<f32>,
 };
 // tint rides as a VALUE r + g*256 + b*65536 (fits float's 24-bit mantissa exactly) —
 // raw RGBA8 bit patterns in a float land in NaN space and get eaten, don't try it
@@ -53,6 +90,8 @@ fn main(v: VsIn) -> VsOut {
     let m = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
     var o: VsOut;
     o.clip = pc.vp * m * vec4<f32>(v.pos, 1.0);
+    o.fogd = kfog_dist(o.clip);
+    o.vpos = kfog_view(o.clip);
     o.clip.y = -o.clip.y;   // Vulkan clip-space Y points down; MC's proj expects the GL flip we don't get here
     o.uv = v.uv;
     o.light = v.light;
@@ -90,6 +129,8 @@ struct VsOut {
     @location(1) light: vec2<f32>,
     @location(2) tint: vec3<f32>,
     @location(3) normal: vec3<f32>,
+    @location(4) fogd: vec2<f32>,
+    @location(5) vpos: vec3<f32>,
 };
 fn bmat(idx: u32) -> mat4x4<f32> {
     let o = idx * 16u;
@@ -111,6 +152,8 @@ fn main(v: VsIn) -> VsOut {
     let b = bmat(u32(v.bone_base + 0.5) + u32(v.bone + 0.5));
     var o: VsOut;
     o.clip = pc.vp * m * b * vec4<f32>(v.pos, 1.0);
+    o.fogd = kfog_dist(o.clip);
+    o.vpos = kfog_view(o.clip);
     o.clip.y = -o.clip.y;
     o.uv = v.uv + v.uv_offset;
     o.light = v.light;
@@ -151,6 +194,8 @@ struct VsOut {
     @location(1) light: vec2<f32>,
     @location(2) tint: vec3<f32>,
     @location(3) normal: vec3<f32>,
+    @location(4) fogd: vec2<f32>,
+    @location(5) vpos: vec3<f32>,
 };
 fn tint3(v: f32) -> vec3<f32> {
     let i = u32(v);
@@ -175,6 +220,8 @@ fn main(v: VsIn) -> VsOut {
     let spun = qrot(kin, base - piv) + piv;
     var o: VsOut;
     o.clip = pc.vp * m * vec4<f32>(spun, 1.0);
+    o.fogd = kfog_dist(o.clip);
+    o.vpos = kfog_view(o.clip);
     o.clip.y = -o.clip.y;
     o.uv = v.uv;
     o.light = v.light;
@@ -209,6 +256,8 @@ struct VsOut {
     @location(1) light: vec2<f32>,
     @location(2) tint: vec3<f32>,
     @location(3) normal: vec3<f32>,
+    @location(4) fogd: vec2<f32>,
+    @location(5) vpos: vec3<f32>,
 };
 @vertex
 fn main(v: VsIn) -> VsOut {
@@ -216,6 +265,8 @@ fn main(v: VsIn) -> VsOut {
     let world = m * vec4<f32>(v.pos, 1.0);
     var o: VsOut;
     o.clip = pc.vp * world;
+    o.fogd = kfog_dist(o.clip);
+    o.vpos = kfog_view(o.clip);
     o.clip.y = -o.clip.y;
     // offset from the quad's own origin, not absolute world — otherwise a render-origin shift
     // (every 256 blocks walked) would slide every shadow's UV
@@ -235,11 +286,12 @@ const SHADOW_FRAG: &str = r#"
 @group(0) @binding(1) var samp: sampler;
 @fragment
 fn main(@location(0) uv: vec2<f32>, @location(1) light: vec2<f32>, @location(2) tint: vec3<f32>,
-        @location(3) normal: vec3<f32>) -> @location(0) vec4<f32> {
+        @location(3) normal: vec3<f32>, @location(4) fogd: vec2<f32>) -> @location(0) vec4<f32> {
     // outside the quad the shadow must not wrap around — clamp kills the repeat
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) { discard; }
     let c = textureSample(tex, samp, uv);
-    return vec4<f32>(0.0, 0.0, 0.0, c.a * tint.x);
+    // a blob shadow fades with the fog instead of turning into a fog-coloured stain
+    return vec4<f32>(0.0, 0.0, 0.0, c.a * tint.x * (1.0 - kfog_amount(fogd)));
 }
 "#;
 
@@ -276,20 +328,28 @@ fn face_shade(n: vec3<f32>) -> f32 {
     let n2 = n * n * vec3<f32>(0.6, 0.25, 0.8);
     return min(n2.x + n2.y * (3.0 + n.y) + n2.z, 1.0);
 }
+
+// apply_fog from vanilla. additive layers (material 4, eyes/glow) fade out instead, like eyes.fsh:
+// mixing them toward the fog colour would make them glow brighter in the fog
+fn kfog_apply(col: vec3<f32>, fd: vec2<f32>) -> vec3<f32> {
+    let f = kfog_amount(fd);
+    if (pc.material > 3.5 && pc.material < 4.5) { return col * (1.0 - f); }
+    return mix(col, kfog.color.rgb, f);
+}
 "#;
 
 #[cfg(feature = "vk")]
 const GEO_FRAG_BODY: &str = r#"
 @fragment
 fn main(@location(0) uv: vec2<f32>, @location(1) light: vec2<f32>, @location(2) tint: vec3<f32>,
-        @location(3) normal: vec3<f32>) -> @location(0) vec4<f32> {
+        @location(3) normal: vec3<f32>, @location(4) fogd: vec2<f32>, @location(5) vpos: vec3<f32>) -> @location(0) vec4<f32> {
     let c = textureSample(tex, samp, uv);
     if (abs(pc.material - 2.0) > 0.1 && c.a < 0.1) { discard; }
     let emissive = pc.material > 2.5 && pc.material < 4.5;
     let shade = select(face_shade(normalize(normal)), 1.0, pc.material > 4.5);
-    let lit = select(light_rgb(light) * shade, vec3<f32>(1.0), emissive);
+    let lit = select(light_rgb(sun_light(light, vpos)) * shade, vec3<f32>(1.0), emissive);
     let alpha = select(1.0, c.a, (pc.material > 0.5 && pc.material < 1.5) || pc.material > 2.5);
-    return vec4<f32>(c.rgb * lit * tint, alpha);
+    return vec4<f32>(kfog_apply(c.rgb * lit * tint, fogd), alpha);
 }
 "#;
 
@@ -304,26 +364,99 @@ struct FsOut {
 };
 @fragment
 fn main(@location(0) uv: vec2<f32>, @location(1) light: vec2<f32>, @location(2) tint: vec3<f32>,
-        @location(3) normal: vec3<f32>, @builtin(position) frag: vec4<f32>) -> FsOut {
+        @location(3) normal: vec3<f32>, @location(4) fogd: vec2<f32>, @location(5) vpos: vec3<f32>, @builtin(position) frag: vec4<f32>) -> FsOut {
     let c = textureSample(tex, samp, uv);
     if (abs(pc.material - 2.0) > 0.1 && c.a < 0.1) { discard; }
     let emissive = pc.material > 2.5 && pc.material < 4.5;
     let shade = select(face_shade(normalize(normal)), 1.0, pc.material > 4.5);
-    let lit = select(light_rgb(light) * shade, vec3<f32>(1.0), emissive);
+    let lit = select(light_rgb(sun_light(light, vpos)) * shade, vec3<f32>(1.0), emissive);
     let alpha = select(1.0, c.a, (pc.material > 0.5 && pc.material < 1.5) || pc.material > 2.5);
     var o: FsOut;
-    o.color = vec4<f32>(c.rgb * lit * tint, alpha);
+    o.color = vec4<f32>(kfog_apply(c.rgb * lit * tint, fogd), alpha);
     let bits = bitcast<u32>(frag.z);
     o.depth = bitcast<f32>(select(0u, bits - 16u, bits > 16u));
     return o;
 }
 "#;
 
+
+// Sun shadows from a shader mod (Sulkan's SulkanShadowData + cascade depth maps), so a body sitting in a
+// shadow gets darker like the terrain next to it. Plain shadow mapping, written for kender: pick the first
+// active cascade that covers the distance, 2x2 PCF on the terrain and the entity map, receiver depth tests
+// LESS like the maps were drawn. Without a shader mod proj.w is 0 and nothing here runs.
+#[cfg(feature = "vk")]
+const SUN_WGSL: &str = r#"
+struct SunData { vp: array<mat4x4<f32>, 4>, params: array<vec4<f32>, 4>, light: vec4<f32>, extra: vec4<f32> };
+@group(0) @binding(10) var<uniform> sun: SunData;
+@group(0) @binding(11) var sun_t0: texture_2d<f32>;
+@group(0) @binding(12) var sun_t1: texture_2d<f32>;
+@group(0) @binding(13) var sun_t2: texture_2d<f32>;
+@group(0) @binding(14) var sun_t3: texture_2d<f32>;
+@group(0) @binding(15) var sun_e0: texture_2d<f32>;
+@group(0) @binding(16) var sun_e1: texture_2d<f32>;
+
+fn sun_depth(c: i32, uv: vec2<f32>) -> f32 {
+    if (c == 0) { return textureSampleLevel(sun_t0, samp, uv, 0.0).r; }
+    if (c == 1) { return textureSampleLevel(sun_t1, samp, uv, 0.0).r; }
+    if (c == 2) { return textureSampleLevel(sun_t2, samp, uv, 0.0).r; }
+    return textureSampleLevel(sun_t3, samp, uv, 0.0).r;
+}
+fn sun_entity_depth(c: i32, uv: vec2<f32>) -> f32 {
+    if (c == 0) { return textureSampleLevel(sun_e0, samp, uv, 0.0).r; }
+    if (c == 1) { return textureSampleLevel(sun_e1, samp, uv, 0.0).r; }
+    return 1.0;
+}
+fn sun_size(c: i32) -> vec2<f32> {
+    if (c == 0) { return vec2<f32>(textureDimensions(sun_t0)); }
+    if (c == 1) { return vec2<f32>(textureDimensions(sun_t1)); }
+    if (c == 2) { return vec2<f32>(textureDimensions(sun_t2)); }
+    return vec2<f32>(textureDimensions(sun_t3));
+}
+// 1 = lit by the sun, 0 = in shadow. rel = camera-relative world position, n = world normal
+fn sun_visibility(rel: vec3<f32>, n: vec3<f32>) -> f32 {
+    if (kfog.proj.w < 0.5) { return 1.0; }
+    let dist = length(rel);
+    var c = -1;
+    for (var i = 0; i < 4; i = i + 1) {
+        if (c < 0 && sun.params[i].w > 0.5 && dist <= sun.params[i].z) { c = i; }
+    }
+    if (c < 0) { return 1.0; }
+    let texel_world = max(sun.params[c].x, 0.0001);
+    let clip = sun.vp[c] * vec4<f32>(rel + n * texel_world * 1.5, 1.0);
+    let w = max(abs(clip.w), 0.000001);
+    let uv = clip.xy / w * 0.5 + vec2<f32>(0.5);
+    let z = clip.z / w;
+    if (uv.x <= 0.0 || uv.y <= 0.0 || uv.x >= 1.0 || uv.y >= 1.0 || z >= 1.0) { return 1.0; }
+    let px = vec2<f32>(1.0) / sun_size(c);
+    let bias = 0.0008;
+    var lit = 0.0;
+    for (var k = 0; k < 4; k = k + 1) {
+        let o = vec2<f32>(f32(k & 1) - 0.5, f32(k >> 1u) - 0.5) * px;
+        var d = sun_depth(c, uv + o);
+        if (c < 2) { d = min(d, sun_entity_depth(c, uv + o)); }
+        lit = lit + select(0.0, 1.0, z - bias <= d);
+    }
+    // a face turned away from the sun gets no direct light either
+    let facing = smoothstep(0.0, 0.2, dot(n, normalize(sun.light.xyz)));
+    return lit * 0.25 * facing;
+}
+// sky light dims where the sun is blocked, by day only; block light (torches) is left alone
+fn sun_light(light: vec2<f32>, vpos: vec3<f32>) -> vec2<f32> {
+    if (kfog.proj.w < 0.5 || light.y <= 0.0) { return light; }
+    let rel = vec3<f32>(dot(kfog.w0.xyz, vpos), dot(kfog.w1.xyz, vpos), dot(kfog.w2.xyz, vpos));
+    // face normal from screen derivatives: exact for flat block faces, and already in world axes
+    var n = normalize(cross(dpdx(rel), dpdy(rel)));
+    if (dot(n, rel) > 0.0) { n = -n; }
+    let shade = (1.0 - sun_visibility(rel, n)) * (1.0 - pc.sky);
+    return vec2<f32>(light.x, light.y * (1.0 - 0.4 * shade));
+}
+"#;
+
 // both frags share the light helpers — glue them at build time (concat! only eats literals)
 #[cfg(feature = "vk")]
-fn geo_frag() -> String { format!("{GEO_LIGHT_FNS}{GEO_FRAG_BODY}") }
+fn geo_frag() -> String { format!("{FOG_WGSL}{GEO_LIGHT_FNS}{SUN_WGSL}{GEO_FRAG_BODY}") }
 #[cfg(feature = "vk")]
-fn geo_frag_entity() -> String { format!("{GEO_LIGHT_FNS}{GEO_FRAG_ENTITY_BODY}") }
+fn geo_frag_entity() -> String { format!("{FOG_WGSL}{GEO_LIGHT_FNS}{SUN_WGSL}{GEO_FRAG_ENTITY_BODY}") }
 
 // Shadow-MAP casting (not the entity blob shadow above — different thing entirely). A shader mod
 // like Sulkan fills cascade depth targets from the light's point of view; anything Kender draws with
@@ -373,6 +506,299 @@ fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
 }
 "#;
 
+// GreenMarine material capture (docs/EXTERNAL-RENDERERS.md in GreenMarine). Same buffers as the
+// static pipe; writes GM's two capture targets instead of colour so surface RT traces kender pixels
+// like terrain. Push carries the body's rotation separately from vp: vp already holds the parent
+// pose, but the captured normal must be in world space.
+#[cfg(feature = "vk")]
+const MAT_VERT: &str = r#"
+struct Push { vp: mat4x4<f32>, r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32> };
+var<push_constant> pc: Push;
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) normal: vec3<f32>,
+    @location(3) m0: vec4<f32>,
+    @location(4) m1: vec4<f32>,
+    @location(5) m2: vec4<f32>,
+    @location(6) m3: vec4<f32>,
+    @location(7) light: vec2<f32>,
+    @location(8) tintf: f32,
+};
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) tint: vec3<f32>,
+    @location(2) normal: vec3<f32>,
+};
+fn tint3(v: f32) -> vec3<f32> {
+    let i = u32(v);
+    return vec3<f32>(f32(i & 255u), f32((i >> 8u) & 255u), f32((i >> 16u) & 255u)) / 255.0;
+}
+@vertex
+fn main(v: VsIn) -> VsOut {
+    let m = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
+    var o: VsOut;
+    o.clip = pc.vp * m * vec4<f32>(v.pos, 1.0);
+    o.clip.y = -o.clip.y;   // same flip as the colour pass: GM hands us MC's projection
+    o.uv = v.uv;
+    o.tint = tint3(v.tintf);
+    let parent = mat3x3<f32>(pc.r0.xyz, pc.r1.xyz, pc.r2.xyz);
+    o.normal = normalize(parent * (m * vec4<f32>(v.normal, 0.0)).xyz);
+    return o;
+}
+"#;
+
+// skinned twin of MAT_VERT: bots and animated blocks ride the bone SSBO like the colour pass
+#[cfg(feature = "vk")]
+const MAT_SKIN_VERT: &str = r#"
+struct Push { vp: mat4x4<f32>, r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32> };
+var<push_constant> pc: Push;
+@group(0) @binding(2) var<storage, read> bones: array<f32>;
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) normal: vec3<f32>,
+    @location(3) bone: f32,
+    @location(4) m0: vec4<f32>,
+    @location(5) m1: vec4<f32>,
+    @location(6) m2: vec4<f32>,
+    @location(7) m3: vec4<f32>,
+    @location(8) light: vec2<f32>,
+    @location(9) bone_base: f32,
+    @location(10) tintf: f32,
+    @location(11) uv_offset: vec2<f32>,
+};
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) tint: vec3<f32>,
+    @location(2) normal: vec3<f32>,
+};
+fn bmat(idx: u32) -> mat4x4<f32> {
+    let o = idx * 16u;
+    return mat4x4<f32>(
+        vec4<f32>(bones[o],      bones[o+1u],  bones[o+2u],  bones[o+3u]),
+        vec4<f32>(bones[o+4u],  bones[o+5u],  bones[o+6u],  bones[o+7u]),
+        vec4<f32>(bones[o+8u],  bones[o+9u],  bones[o+10u], bones[o+11u]),
+        vec4<f32>(bones[o+12u], bones[o+13u], bones[o+14u], bones[o+15u]));
+}
+fn tint3(v: f32) -> vec3<f32> {
+    let i = u32(v);
+    return vec3<f32>(f32(i & 255u), f32((i >> 8u) & 255u), f32((i >> 16u) & 255u)) / 255.0;
+}
+@vertex
+fn main(v: VsIn) -> VsOut {
+    let m = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
+    let b = bmat(u32(v.bone_base + 0.5) + u32(v.bone + 0.5));
+    var o: VsOut;
+    o.clip = pc.vp * m * b * vec4<f32>(v.pos, 1.0);
+    o.clip.y = -o.clip.y;
+    o.uv = v.uv + v.uv_offset;
+    o.tint = tint3(v.tintf);
+    let parent = mat3x3<f32>(pc.r0.xyz, pc.r1.xyz, pc.r2.xyz);
+    o.normal = normalize(parent * (m * b * vec4<f32>(v.normal, 0.0)).xyz);
+    return o;
+}
+"#;
+
+#[cfg(feature = "vk")]
+const SURFACE_POLICY: &str = include_str!("surface_material.wgsl");
+
+#[cfg(feature = "vk")]
+fn material_frag() -> String { format!("{SURFACE_POLICY}\n{MAT_FRAG}") }
+
+#[cfg(feature = "vk")]
+fn overlay_frag() -> String { format!("{SURFACE_POLICY}\n{GMO_FRAG}") }
+
+// r0.w = surface class, r1.w = roughness, r2.w = kender material (0 cutout, 2 solid)
+#[cfg(feature = "vk")]
+const MAT_FRAG: &str = r#"
+struct Push { vp: mat4x4<f32>, r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32> };
+var<push_constant> pc: Push;
+@group(0) @binding(0) var tex: texture_2d<f32>;
+@group(0) @binding(8) var material_tex: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;
+struct FsOut {
+    @location(0) normal_depth: vec4<f32>,
+    @location(1) albedo: vec4<f32>,
+};
+@fragment
+fn main(@location(0) uv: vec2<f32>, @location(1) tint: vec3<f32>, @location(2) normal: vec3<f32>,
+        @builtin(position) frag: vec4<f32>) -> FsOut {
+    let c = textureSample(tex, samp, uv);
+    if (abs(pc.r2.w - 2.0) > 0.1 && c.a < 0.1) { discard; }
+    var o: FsOut;
+    o.normal_depth = vec4<f32>(normalize(normal), frag.z);
+    // atlas texels are sRGB; GM wants linear albedo
+    let lin = pow(max(c.rgb * tint, vec3<f32>(0.0)), vec3<f32>(2.2));
+    var mapped = vec4<f32>(0.0);
+    if (pc.r1.w < 0.0) { mapped = textureSampleLevel(material_tex, samp, uv, 0.0); }
+    let surface = kenderProperties(c.r,c.g,c.b,pc.r0.w,pc.r1.w,mapped.r,mapped.g,mapped.b,mapped.a);
+    o.albedo = vec4<f32>(lin, surface.x + clamp(surface.y, 0.0, 1.0) * 0.5);
+    return o;
+}
+"#;
+
+// GreenMarine surface RT on kender's own pixels (phase B). A second, depth-equal pass over the opaque
+// models after the normal draw: where GM's material capture saw this very surface, the colour is
+// replaced by GM's traced lighting and reflection, shaded the way Solstice shades terrain (metal: no
+// diffuse, reflection tinted by albedo). Everywhere else the fragment discards and the first pass stays.
+// Push (128 B): r* = parent rotation with class/roughness/material in w, t = parent translation minus
+// camera (render-origin space) with has_lm in w. World position relative to the camera falls out of it.
+#[cfg(feature = "vk")]
+const GMO_VERT: &str = r#"
+struct Push { vp: mat4x4<f32>, r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32>, t: vec4<f32> };
+var<push_constant> pc: Push;
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) normal: vec3<f32>,
+    @location(3) m0: vec4<f32>,
+    @location(4) m1: vec4<f32>,
+    @location(5) m2: vec4<f32>,
+    @location(6) m3: vec4<f32>,
+    @location(7) light: vec2<f32>,
+    @location(8) tintf: f32,
+};
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) light: vec2<f32>,
+    @location(2) tint: vec3<f32>,
+    @location(3) normal: vec3<f32>,
+    @location(4) rel: vec3<f32>,
+};
+fn tint3(v: f32) -> vec3<f32> {
+    let i = u32(v);
+    return vec3<f32>(f32(i & 255u), f32((i >> 8u) & 255u), f32((i >> 16u) & 255u)) / 255.0;
+}
+@vertex
+fn main(v: VsIn) -> VsOut {
+    let m = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
+    var o: VsOut;
+    // exactly the colour pass's expression, so the depth-equal test meets the same depth
+    o.clip = pc.vp * m * vec4<f32>(v.pos, 1.0);
+    o.clip.y = -o.clip.y;
+    o.uv = v.uv;
+    o.light = v.light;
+    o.tint = tint3(v.tintf);
+    let parent = mat3x3<f32>(pc.r0.xyz, pc.r1.xyz, pc.r2.xyz);
+    o.normal = normalize(parent * (m * vec4<f32>(v.normal, 0.0)).xyz);
+    o.rel = parent * (m * vec4<f32>(v.pos, 1.0)).xyz + pc.t.xyz;
+    return o;
+}
+"#;
+
+#[cfg(feature = "vk")]
+const GMO_SKIN_VERT: &str = r#"
+struct Push { vp: mat4x4<f32>, r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32>, t: vec4<f32> };
+var<push_constant> pc: Push;
+@group(0) @binding(2) var<storage, read> bones: array<f32>;
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) normal: vec3<f32>,
+    @location(3) bone: f32,
+    @location(4) m0: vec4<f32>,
+    @location(5) m1: vec4<f32>,
+    @location(6) m2: vec4<f32>,
+    @location(7) m3: vec4<f32>,
+    @location(8) light: vec2<f32>,
+    @location(9) bone_base: f32,
+    @location(10) tintf: f32,
+    @location(11) uv_offset: vec2<f32>,
+};
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) light: vec2<f32>,
+    @location(2) tint: vec3<f32>,
+    @location(3) normal: vec3<f32>,
+    @location(4) rel: vec3<f32>,
+};
+fn bmat(idx: u32) -> mat4x4<f32> {
+    let o = idx * 16u;
+    return mat4x4<f32>(
+        vec4<f32>(bones[o],      bones[o+1u],  bones[o+2u],  bones[o+3u]),
+        vec4<f32>(bones[o+4u],  bones[o+5u],  bones[o+6u],  bones[o+7u]),
+        vec4<f32>(bones[o+8u],  bones[o+9u],  bones[o+10u], bones[o+11u]),
+        vec4<f32>(bones[o+12u], bones[o+13u], bones[o+14u], bones[o+15u]));
+}
+fn tint3(v: f32) -> vec3<f32> {
+    let i = u32(v);
+    return vec3<f32>(f32(i & 255u), f32((i >> 8u) & 255u), f32((i >> 16u) & 255u)) / 255.0;
+}
+@vertex
+fn main(v: VsIn) -> VsOut {
+    let m = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
+    let b = bmat(u32(v.bone_base + 0.5) + u32(v.bone + 0.5));
+    var o: VsOut;
+    o.clip = pc.vp * m * b * vec4<f32>(v.pos, 1.0);
+    o.clip.y = -o.clip.y;
+    o.uv = v.uv + v.uv_offset;
+    o.light = v.light;
+    o.tint = tint3(v.tintf);
+    let parent = mat3x3<f32>(pc.r0.xyz, pc.r1.xyz, pc.r2.xyz);
+    o.normal = normalize(parent * (m * b * vec4<f32>(v.normal, 0.0)).xyz);
+    o.rel = parent * (m * b * vec4<f32>(v.pos, 1.0)).xyz + pc.t.xyz;
+    return o;
+}
+"#;
+
+#[cfg(feature = "vk")]
+const GMO_FRAG: &str = r#"
+struct Push { vp: mat4x4<f32>, r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32>, t: vec4<f32> };
+var<push_constant> pc: Push;
+@group(0) @binding(0) var tex: texture_2d<f32>;
+@group(0) @binding(8) var material_tex: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;          // nearest
+@group(0) @binding(4) var lin: sampler;           // linear
+@group(0) @binding(5) var rt_light: texture_2d<f32>;
+@group(0) @binding(6) var rt_refl: texture_2d<f32>;
+@group(0) @binding(7) var capture: texture_2d<f32>;
+@fragment
+fn main(@location(0) uv: vec2<f32>, @location(1) light: vec2<f32>, @location(2) tint: vec3<f32>,
+        @location(3) normal: vec3<f32>, @location(4) rel: vec3<f32>,
+        @builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = textureSample(tex, samp, uv);
+    if (abs(pc.r2.w - 2.0) > 0.1 && c.a < 0.1) { discard; }
+    let n = normalize(normal);
+    let suv = frag.xy / vec2<f32>(textureDimensions(capture));
+    let cap = textureSampleLevel(capture, samp, suv, 0.0);
+    // greenmarineExternalSameSurface: the RT texel belongs to this fragment only if the capture saw it
+    if (dot(cap.xyz, n) <= 0.95 || abs(cap.w - frag.z) >= max(0.00001, frag.z * 0.01)) { discard; }
+    let L = textureSampleLevel(rt_light, lin, suv, 0.0);
+    let R = textureSampleLevel(rt_refl, lin, suv, 0.0);
+    let albedo = pow(max(c.rgb * tint, vec3<f32>(0.0)), vec3<f32>(2.2));
+    let irradiance = max(L.rgb, vec3<f32>(0.0));
+    // rel is the fragment relative to the camera, so the eye direction is just -rel
+    let ndv = max(dot(n, normalize(-rel)), 0.0);
+    var mapped = vec4<f32>(0.0);
+    if (pc.r1.w < 0.0) { mapped = textureSampleLevel(material_tex, samp, uv, 0.0); }
+    let surface = kenderProperties(c.r,c.g,c.b,pc.r0.w,pc.r1.w,mapped.r,mapped.g,mapped.b,mapped.a);
+    let rough = clamp(surface.y, 0.0, 1.0);
+    var col: vec3<f32>;
+    if (abs(surface.x - 2.0) < 0.1) {
+        // metal: no diffuse; traced reflection (irradiance on a miss) tinted by albedo Fresnel,
+        // blurred towards irradiance by roughness. same shape as Solstice's terrain metals
+        let f = albedo + (vec3<f32>(1.0) - albedo) * pow(1.0 - ndv, 5.0);
+        let refl = mix(irradiance, max(R.rgb, vec3<f32>(0.0)), clamp(R.a * surface.z, 0.0, 1.0));
+        let env = mix(refl, irradiance, smoothstep(0.25, 0.95, rough) * 0.75);
+        col = env * f;
+    } else {
+        // greenmarineExternalShade with greenmarineExternalFresnel
+        let f0 = kenderDielectricF0(surface.x, surface.w);
+        let f = (f0 + (1.0 - f0) * pow(1.0 - ndv, 5.0)) * (1.0 - rough);
+        let display = albedo * kenderDisplayLevel(c.r,c.g,c.b,surface.x,surface.w);
+        col = mix(display * irradiance, max(R.rgb, vec3<f32>(0.0)), clamp(R.a * f * surface.z, 0.0, 1.0));
+    }
+    // Solstice writes its world pass through solDisplay (gamma 2.2); tonemapping happens later on the whole frame
+    col += albedo * kenderDisplayLevel(c.r,c.g,c.b,surface.x,surface.w) * surface.w;
+    return vec4<f32>(pow(max(col, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)), 1.0);
+}
+"#;
+
 // GPU frustum cull: sphere-vs-6-planes per instance, survivors compacted into the culled buffer,
 // instanceCount bumped atomically in the indirect command. this is what makes 100k blocks cost
 // ~nothing when they're off screen — the vertex shader never sees them.
@@ -418,6 +844,49 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 #[repr(C)]
 struct GeoPush { vp: [f32; 16], sky: f32, material: f32, has_lm: f32, time: f32 } // 80 B, must match the WGSL Push
 
+// this frame's fog, laid out as the WGSL KFog: colour, (env start, env end, render start, render end),
+// (1/P00, 1/P11, 1/P23, 0), (world up in view space, 0). written into the ring once per frame in draw().
+#[cfg(feature = "vk")]
+pub const FOG_FLOATS: usize = 28;  // + three rows of view space -> world axes (sun shadows need world space)
+#[cfg(feature = "vk")]
+static FOG_DATA: Mutex<[f32; FOG_FLOATS]> = Mutex::new([0.0; FOG_FLOATS]);
+#[cfg(feature = "vk")]
+const SUN_MAPS: usize = 6;         // Sulkan: 4 terrain cascades + 2 entity cascades
+#[cfg(feature = "vk")]
+const SUN_DUMMY_BYTES: u64 = 512;  // > Sulkan's SulkanShadowData (352 B)
+// the shader mod's shadow maps for this frame. null views = no shader mod, the frag skips sun shadows
+#[cfg(feature = "vk")]
+#[derive(Clone, Copy)]
+struct SunShadows { views: [vk::ImageView; SUN_MAPS], buf: vk::Buffer, offset: u64, range: u64 }
+#[cfg(feature = "vk")]
+static SUN: Mutex<Option<SunShadows>> = Mutex::new(None);
+#[cfg(feature = "vk")]
+pub fn set_sun_shadows(views: &[i64], buf: i64, offset: i64, range: i64) {
+    use ash::vk::Handle;
+    let mut sun = SUN.lock().unwrap();
+    if buf == 0 || views.len() < SUN_MAPS || views.iter().take(SUN_MAPS).any(|v| *v == 0) { *sun = None; return; }
+    let mut v = [vk::ImageView::null(); SUN_MAPS];
+    for i in 0..SUN_MAPS { v[i] = vk::ImageView::from_raw(views[i] as u64); }
+    *sun = Some(SunShadows { views: v, buf: vk::Buffer::from_raw(buf as u64), offset: offset as u64, range: range as u64 });
+}
+#[cfg(feature = "vk")]
+const FOG_SLOTS: u64 = 8;          // > BUF_KEEP frames, so a slot is never rewritten while the GPU reads it
+#[cfg(feature = "vk")]
+const FOG_SLOT_BYTES: u64 = 256;   // the largest minUniformBufferOffsetAlignment Vulkan allows
+#[cfg(feature = "vk")]
+pub fn set_fog(data: &[f32]) {
+    let mut f = FOG_DATA.lock().unwrap();
+    let n = data.len().min(FOG_FLOATS);
+    f[..n].copy_from_slice(&data[..n]);
+}
+#[cfg(feature = "vk")]
+fn sun_map_binding(b: u32) -> vk::DescriptorSetLayoutBinding<'static> {
+    vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+        .descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT)
+}
+#[cfg(feature = "vk")]
+fn fog_slot(frame: u64) -> u64 { (frame % FOG_SLOTS) * FOG_SLOT_BYTES }
+
 // kinetic clock, seconds, session-relative (small — f32 sin/cos stays precise). Java pushes it once
 // per frame instead of threading a param through every draw entry point.
 #[cfg(feature = "vk")]
@@ -462,6 +931,7 @@ struct GeoModel {
     mesh: GpuBuf, vert_count: u32, cap_bytes: u64,
     idx: GpuBuf, idx_count: u32, idx_cap: u32,
     tex_view: vk::ImageView,
+    material_view: vk::ImageView,
     center: [f32; 3], radius: f32,   // local bounding sphere for the GPU cull
     skinned: bool,
     material: u32,
@@ -471,9 +941,13 @@ struct GeoModel {
     dynamic: bool, // instances re-fed every frame (kontra) — cull would compact LAST frame's transforms -> jitter
     spin: bool,    // kinetic instances, angle resolved in the vertex shader from pc.time
     shadow: bool,  // flywheel entity shadow — UV derived from world position
+    cull_back: bool, // vanilla block model: one-sided faces like the chunk renderer draws them
     // pose applied before every instance of this model. lets kontra instances stay in kontra-LOCAL
     // space and never get rewritten when the ship moves — only these 16 floats change per frame.
     parent: Option<[f32; 16]>,
+    // GreenMarine material capture: surface class (1 opaque, 2 metal, 5 glass, ...) and roughness.
+    // GM's own BlockMaterials decide these for block meshes; mods set them for models (metal bots)
+    surface: [f32; 2],
 }
 
 // column-major 4x4, same layout JOML's Matrix4f.get(float[]) hands us
@@ -528,9 +1002,14 @@ struct CullPipe { layout: vk::PipelineLayout, pipe: vk::Pipeline, set_layout: vk
 
 #[cfg(feature = "vk")]
 struct GeoState {
+    // baked chunks of giant bodies, see hull.rs. all null when the driver refused them
+    hull_layout: vk::PipelineLayout,
+    hull_pipes: [vk::Pipeline; super::hull::LAYERS],
     layout:     vk::PipelineLayout,
     pipe:       vk::Pipeline,
     blend_pipe: vk::Pipeline,
+    cull_pipe:  vk::Pipeline,       // null when the driver refused it: culled models then draw two-sided
+    cull_blend_pipe: vk::Pipeline,
     spin_pipe:  vk::Pipeline,
     spin_blend_pipe: vk::Pipeline,
     shadow_pipe: vk::Pipeline,
@@ -538,16 +1017,45 @@ struct GeoState {
     sampler:    vk::Sampler,
     lm_sampler: vk::Sampler,
     lightmap:   vk::ImageView,   // MC's level lightmap; null until Java feeds it
+    fog_ring:   GpuBuf,          // FOG_SLOTS x FOG_SLOT_BYTES, one KFog per frame, see FOG_WGSL, then SUN_DUMMY_BYTES of zeros
     push_desc:  ash::khr::push_descriptor::Device,
     skin:       Option<SkinPipe>,
     cull:       Option<CullPipe>,
     models:     HashMap<i64, GeoModel>,
     instances:  HashMap<i64, GeoInst>,
+    material_maps: HashMap<vk::ImageView, vk::ImageView>,
     // shadow-map casting. modules stay alive because the pipelines are built lazily: we only learn a
     // shader mod's cascade attachment formats when it opens the pass, and they're not ours to guess.
     smap_vm:    vk::ShaderModule,
     smap_fm:    vk::ShaderModule,
     smap_pipes: HashMap<u64, vk::Pipeline>,   // key = color_fmt << 32 | depth_fmt
+    // GreenMarine material capture, built on first use (formats arrive with GM's pass)
+    mat: Option<MatState>,
+    // GreenMarine RT overlay on kender's own pixels; Err = tried and failed, don't retry every frame
+    gmo: Option<Result<GmoState, ()>>,
+}
+
+#[cfg(feature = "vk")]
+struct GmoState {
+    set_layout: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    pipe: vk::Pipeline,
+    cull_pipe: vk::Pipeline,
+    skin_set_layout: vk::DescriptorSetLayout,
+    skin_layout: vk::PipelineLayout,
+    skin_pipe: vk::Pipeline,
+}
+
+#[cfg(feature = "vk")]
+struct MatState {
+    layout: vk::PipelineLayout,
+    vm: vk::ShaderModule,
+    fm: vk::ShaderModule,
+    pipes: HashMap<(u32, u32, u32, bool), vk::Pipeline>,   // (color0, color1, depth, cull_back)
+    // skinned variant; null layout when the skin pipe never came up
+    skin_layout: vk::PipelineLayout,
+    skin_vm: vk::ShaderModule,
+    skin_pipes: HashMap<(u32, u32, u32), vk::Pipeline>,
 }
 
 #[cfg(feature = "vk")]
@@ -562,6 +1070,17 @@ const BUF_KEEP: u64 = 4;
 static GEO_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(feature = "vk")]
 static GRAVEYARD: Mutex<Vec<(GpuBuf, u64)>> = Mutex::new(Vec::new());
+#[cfg(feature = "vk")]
+pub(super) fn retire_hull_buffer(buf: GpuBuf) { retire(buf); }
+
+#[cfg(feature = "vk")]
+pub(super) unsafe fn ensure_ready(ctx: &KenderVkCtx) -> Result<(), i32> {
+    let mut guard = GEO.lock().unwrap();
+    ensure(ctx, &mut guard)
+}
+
+pub(super) fn mat4_mul_pub(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] { mat4_mul(a, b) }
+
 #[cfg(feature = "vk")]
 fn retire(buf: GpuBuf) {
     let at = GEO_FRAME.load(std::sync::atomic::Ordering::Relaxed) + BUF_KEEP;
@@ -597,7 +1116,7 @@ unsafe fn ensure(ctx: &KenderVkCtx, g: &mut Option<GeoState>) -> Result<(), i32>
 unsafe fn ensure_inner(ctx: &KenderVkCtx, g: &mut Option<GeoState>) -> Result<(), i32> {
     crate::klog("[Kender] ensure: building geo pipelines (first time)...");
     let dev = &ctx.device;
-    let vspv = compile_wgsl(GEO_VERT)
+    let vspv = compile_wgsl(&with_fog(GEO_VERT))
         .map_err(|e| { crate::kerr(&format!("[Kender] GEO_VERT (wgsl) compile FAILED: {e}")); -30i32 })?;
     let fspv = compile_wgsl(&geo_frag())
         .map_err(|e| { crate::kerr(&format!("[Kender] GEO_FRAG (wgsl) compile FAILED: {e}")); -31i32 })?;
@@ -609,6 +1128,8 @@ unsafe fn ensure_inner(ctx: &KenderVkCtx, g: &mut Option<GeoState>) -> Result<()
 
     // set 0: binding 0 = sampled texture, binding 1 = sampler (WGSL splits them). PUSH_DESCRIPTOR -> bound inline per draw
     let binds = [
+        vk::DescriptorSetLayoutBinding::default().binding(8).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+            .descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
         vk::DescriptorSetLayoutBinding::default()
             .binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
             .descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
@@ -621,6 +1142,15 @@ unsafe fn ensure_inner(ctx: &KenderVkCtx, g: &mut Option<GeoState>) -> Result<()
         vk::DescriptorSetLayoutBinding::default()
             .binding(4).descriptor_type(vk::DescriptorType::SAMPLER)
             .descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(9).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .descriptor_count(1).stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
+        // a shader mod's sun shadows (Sulkan): 10 = its shadow data UBO, 11..14 terrain cascades, 15..16 entity ones
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(10).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        sun_map_binding(11), sun_map_binding(12), sun_map_binding(13),
+        sun_map_binding(14), sun_map_binding(15), sun_map_binding(16),
     ];
     let set_layout = dev.create_descriptor_set_layout(
         &vk::DescriptorSetLayoutCreateInfo::default()
@@ -673,16 +1203,36 @@ unsafe fn ensure_inner(ctx: &KenderVkCtx, g: &mut Option<GeoState>) -> Result<()
         iattr(7, vk::Format::R32G32_SFLOAT,       64),  // light (block, sky)
         iattr(8, vk::Format::R32_SFLOAT,          72),  // tint (value-encoded rgb)
     ];
-    let pipe = build_geo_pipe(dev, ctx.pipe_cache, layout, vm, fm, ctx.color_fmt, ctx.depth_fmt, &static_bindings, &static_attrs, 0, true)
+    let pipe = build_geo_pipe(dev, ctx.pipe_cache, layout, vm, fm, ctx.color_fmt, ctx.depth_fmt, &static_bindings, &static_attrs, 0, true, vk::CullModeFlags::NONE)
         .map_err(|e| { crate::kerr(&format!("[Kender] geo pipeline build FAILED: code {e}")); e })?;
-    let blend_pipe = build_geo_pipe(dev, ctx.pipe_cache, layout, vm, fm, ctx.color_fmt, ctx.depth_fmt, &static_bindings, &static_attrs, 1, true)
+    let blend_pipe = build_geo_pipe(dev, ctx.pipe_cache, layout, vm, fm, ctx.color_fmt, ctx.depth_fmt, &static_bindings, &static_attrs, 1, true, vk::CullModeFlags::NONE)
         .map_err(|e| { crate::kerr(&format!("[Kender] geo blend pipeline build FAILED: code {e}")); e })?;
+    // vanilla block models count on back faces being culled: redstone dust is an up AND a down face on
+    // one plane, a torch head is a cage of one-sided planes. drawn two-sided the dust z-fights its own
+    // darker underside (the flicker) and the cage closes into a solid red cube.
+    // FRONT on purpose: with this projection (reverse-z, vulkan y) MC's quads come out clockwise on
+    // screen, so the faces facing away are the "front" ones here. culling BACK showed every block inside-out
+    let cull_pipe = build_geo_pipe(dev, ctx.pipe_cache, layout, vm, fm, ctx.color_fmt, ctx.depth_fmt, &static_bindings, &static_attrs, 0, true, vk::CullModeFlags::FRONT)
+        .unwrap_or(vk::Pipeline::null());
+    // Blended block meshes test against opaque geometry but leave depth for later world passes.
+    let cull_blend_pipe = build_geo_pipe(dev, ctx.pipe_cache, layout, vm, fm, ctx.color_fmt, ctx.depth_fmt, &static_bindings, &static_attrs, 1, false, vk::CullModeFlags::FRONT)
+        .unwrap_or(vk::Pipeline::null());
     dev.destroy_shader_module(vm, None);
+
+    // giant bodies: 32 bytes of pose on top of the shared push block, its own vertex layout, same frag.
+    // no pipeline here means giant bodies fall back to the per-block path, loudly
+    let (hull_layout, hull_pipes) = match build_hull_pipes(dev, ctx, set_layout, fm) {
+        Ok(built) => built,
+        Err(e) => {
+            crate::kerr(&format!("[Kender] hull pipeline build failed (code {e}), giant bodies cannot use baked chunks"));
+            (vk::PipelineLayout::null(), [vk::Pipeline::null(); super::hull::LAYERS])
+        }
+    };
 
     // kinetic pipeline — same frag, fatter instance stride, angle from pc.time.
     // if it fails to build we fall back to treating spin models as plain static ones (Java keeps
     // baking the angle on the CPU), so a driver that hates this shader costs fps, not pixels.
-    let spin_spv = compile_wgsl(SPIN_VERT)
+    let spin_spv = compile_wgsl(&with_fog(SPIN_VERT))
         .map_err(|e| { crate::kerr(&format!("[Kender] SPIN_VERT compile FAILED: {e}")); -36i32 });
     let svm = match spin_spv.as_ref().ok().map(|spv| shader_mod(dev, spv)) {
         Some(Ok(m)) => m,
@@ -712,8 +1262,8 @@ unsafe fn ensure_inner(ctx: &KenderVkCtx, g: &mut Option<GeoState>) -> Result<()
         crate::kerr("[Kender] spin shader unavailable — kinetic instances stay on the CPU path");
         (vk::Pipeline::null(), vk::Pipeline::null())
     } else {
-        let a = build_geo_pipe(dev, ctx.pipe_cache, layout, svm, fm, ctx.color_fmt, ctx.depth_fmt, &spin_bindings, &spin_attrs, 0, true);
-        let b = build_geo_pipe(dev, ctx.pipe_cache, layout, svm, fm, ctx.color_fmt, ctx.depth_fmt, &spin_bindings, &spin_attrs, 1, true);
+        let a = build_geo_pipe(dev, ctx.pipe_cache, layout, svm, fm, ctx.color_fmt, ctx.depth_fmt, &spin_bindings, &spin_attrs, 0, true, vk::CullModeFlags::NONE);
+        let b = build_geo_pipe(dev, ctx.pipe_cache, layout, svm, fm, ctx.color_fmt, ctx.depth_fmt, &spin_bindings, &spin_attrs, 1, true, vk::CullModeFlags::NONE);
         dev.destroy_shader_module(svm, None);
         match (a, b) {
             (Ok(x), Ok(y)) => (x, y),
@@ -738,11 +1288,16 @@ unsafe fn ensure_inner(ctx: &KenderVkCtx, g: &mut Option<GeoState>) -> Result<()
     dev.destroy_shader_module(efm, None);
 
     let push_desc = ash::khr::push_descriptor::Device::new(&ctx.instance, &ctx.device);
+    let fog_ring = GpuBuf::new(dev, &ctx.mem_props, FOG_SLOTS * FOG_SLOT_BYTES + SUN_DUMMY_BYTES, vk::BufferUsageFlags::UNIFORM_BUFFER)
+        .map_err(|e| { crate::kerr(&format!("[Kender] fog buffer refused: {e:?}")); -37i32 })?;
+    // every slot starts as "no fog" (colour alpha 0) until Java sends MC's numbers
+    // and the tail stays zero for good: a shadow UBO with every cascade inactive, bound when no shader mod is
+    std::ptr::write_bytes(fog_ring.mapped_ptr(), 0, (FOG_SLOTS * FOG_SLOT_BYTES + SUN_DUMMY_BYTES) as usize);
 
     // shadows: blend-only, own vert+frag. soft-fails like spin — no pipeline just means no instanced shadows.
     let shadow_pipe = (|| -> Option<vk::Pipeline> {
-        let vspv = compile_wgsl(SHADOW_VERT).ok()?;
-        let fspv = compile_wgsl(SHADOW_FRAG).ok()?;
+        let vspv = compile_wgsl(&with_fog(SHADOW_VERT)).ok()?;
+        let fspv = compile_wgsl(&with_fog(SHADOW_FRAG)).ok()?;
         let vm2 = shader_mod(dev, &vspv).ok()?;
         let fm2 = shader_mod(dev, &fspv).ok()?;
         let binds = [
@@ -761,7 +1316,7 @@ unsafe fn ensure_inner(ctx: &KenderVkCtx, g: &mut Option<GeoState>) -> Result<()
             iattr(8, vk::Format::R32_SFLOAT,          72),  // alpha
             iattr(9, vk::Format::R32G32B32_SFLOAT,    76),  // entity xz + radius
         ];
-        let p = build_geo_pipe(dev, ctx.pipe_cache, layout, vm2, fm2, ctx.color_fmt, ctx.depth_fmt, &binds, &attrs, 1, true).ok();
+        let p = build_geo_pipe(dev, ctx.pipe_cache, layout, vm2, fm2, ctx.color_fmt, ctx.depth_fmt, &binds, &attrs, 1, true, vk::CullModeFlags::NONE).ok();
         dev.destroy_shader_module(vm2, None);
         dev.destroy_shader_module(fm2, None);
         p
@@ -780,10 +1335,10 @@ unsafe fn ensure_inner(ctx: &KenderVkCtx, g: &mut Option<GeoState>) -> Result<()
         crate::kerr("[Kender] shadow-map shaders failed — kender geometry won't cast into shader-mod cascades");
     }
 
-    *g = Some(GeoState { layout, pipe, blend_pipe, spin_pipe, spin_blend_pipe, shadow_pipe, set_layout, sampler, lm_sampler,
-                         lightmap: vk::ImageView::null(), push_desc, skin, cull,
-                         models: HashMap::new(), instances: HashMap::new(),
-                         smap_vm, smap_fm, smap_pipes: HashMap::new() });
+    *g = Some(GeoState { hull_layout, hull_pipes, layout, pipe, blend_pipe, cull_pipe, cull_blend_pipe, spin_pipe, spin_blend_pipe, shadow_pipe, set_layout, sampler, lm_sampler,
+                         lightmap: vk::ImageView::null(), fog_ring, push_desc, skin, cull,
+                         models: HashMap::new(), instances: HashMap::new(), material_maps: HashMap::new(),
+                         smap_vm, smap_fm, smap_pipes: HashMap::new(), mat: None, gmo: None });
     crate::klog(&format!("[Kender] geo pipelines built OK (color={} depth={} skin={} cull={})",
         ctx.color_fmt.as_raw(), ctx.depth_fmt.as_raw(),
         g.as_ref().unwrap().skin.is_some(), g.as_ref().unwrap().cull.is_some()));
@@ -794,11 +1349,13 @@ unsafe fn ensure_inner(ctx: &KenderVkCtx, g: &mut Option<GeoState>) -> Result<()
 #[cfg(feature = "vk")]
 unsafe fn build_skin(ctx: &KenderVkCtx, dev: &Device, fm: vk::ShaderModule,
                      entity_fm: vk::ShaderModule) -> Result<SkinPipe, i32> {
-    let vspv = compile_wgsl(SKIN_VERT)
+    let vspv = compile_wgsl(&with_fog(SKIN_VERT))
         .map_err(|e| { crate::kerr(&format!("[Kender] SKIN_VERT compile FAILED: {e}")); -40i32 })?;
     let vm = shader_mod(dev, &vspv)?;
 
     let binds = [
+        vk::DescriptorSetLayoutBinding::default().binding(8).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+            .descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
         vk::DescriptorSetLayoutBinding::default()
             .binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
             .descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
@@ -814,6 +1371,15 @@ unsafe fn build_skin(ctx: &KenderVkCtx, dev: &Device, fm: vk::ShaderModule,
         vk::DescriptorSetLayoutBinding::default()
             .binding(4).descriptor_type(vk::DescriptorType::SAMPLER)
             .descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(9).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .descriptor_count(1).stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
+        // a shader mod's sun shadows (Sulkan): 10 = its shadow data UBO, 11..14 terrain cascades, 15..16 entity ones
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(10).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        sun_map_binding(11), sun_map_binding(12), sun_map_binding(13),
+        sun_map_binding(14), sun_map_binding(15), sun_map_binding(16),
     ];
     let set_layout = dev.create_descriptor_set_layout(
         &vk::DescriptorSetLayoutCreateInfo::default()
@@ -850,15 +1416,52 @@ unsafe fn build_skin(ctx: &KenderVkCtx, dev: &Device, fm: vk::ShaderModule,
         iattr(10, vk::Format::R32_SFLOAT,         76),  // tint
         iattr(11, vk::Format::R32G32_SFLOAT,      80),  // animated texture offset
     ];
-    let pipe = build_geo_pipe(dev, ctx.pipe_cache, layout, vm, fm, ctx.color_fmt, ctx.depth_fmt, &bindings, &attrs, 0, true)?;
-    let blend_pipe = build_geo_pipe(dev, ctx.pipe_cache, layout, vm, fm, ctx.color_fmt, ctx.depth_fmt, &bindings, &attrs, 1, true)?;
-    let entity_pipe = build_geo_pipe(dev, ctx.pipe_cache, layout, vm, entity_fm, ctx.color_fmt, ctx.depth_fmt, &bindings, &attrs, 0, true)?;
-    let entity_blend_pipe = build_geo_pipe(dev, ctx.pipe_cache, layout, vm, entity_fm, ctx.color_fmt, ctx.depth_fmt, &bindings, &attrs, 1, true)?;
-    let entity_no_depth_pipe = build_geo_pipe(dev, ctx.pipe_cache, layout, vm, entity_fm, ctx.color_fmt, ctx.depth_fmt, &bindings, &attrs, 1, false)?;
-    let entity_add_pipe = build_geo_pipe(dev, ctx.pipe_cache, layout, vm, entity_fm, ctx.color_fmt, ctx.depth_fmt, &bindings, &attrs, 2, true)?;
+    let pipe = build_geo_pipe(dev, ctx.pipe_cache, layout, vm, fm, ctx.color_fmt, ctx.depth_fmt, &bindings, &attrs, 0, true, vk::CullModeFlags::NONE)?;
+    let blend_pipe = build_geo_pipe(dev, ctx.pipe_cache, layout, vm, fm, ctx.color_fmt, ctx.depth_fmt, &bindings, &attrs, 1, true, vk::CullModeFlags::NONE)?;
+    let entity_pipe = build_geo_pipe(dev, ctx.pipe_cache, layout, vm, entity_fm, ctx.color_fmt, ctx.depth_fmt, &bindings, &attrs, 0, true, vk::CullModeFlags::NONE)?;
+    let entity_blend_pipe = build_geo_pipe(dev, ctx.pipe_cache, layout, vm, entity_fm, ctx.color_fmt, ctx.depth_fmt, &bindings, &attrs, 1, true, vk::CullModeFlags::NONE)?;
+    let entity_no_depth_pipe = build_geo_pipe(dev, ctx.pipe_cache, layout, vm, entity_fm, ctx.color_fmt, ctx.depth_fmt, &bindings, &attrs, 1, false, vk::CullModeFlags::NONE)?;
+    let entity_add_pipe = build_geo_pipe(dev, ctx.pipe_cache, layout, vm, entity_fm, ctx.color_fmt, ctx.depth_fmt, &bindings, &attrs, 2, true, vk::CullModeFlags::NONE)?;
     dev.destroy_shader_module(vm, None);
     Ok(SkinPipe { layout, pipe, blend_pipe, entity_pipe, entity_blend_pipe,
         entity_no_depth_pipe, entity_add_pipe, set_layout })
+}
+
+#[cfg(feature = "vk")]
+unsafe fn build_hull_pipes(dev: &Device, ctx: &KenderVkCtx, set_layout: vk::DescriptorSetLayout, fm: vk::ShaderModule)
+        -> Result<(vk::PipelineLayout, [vk::Pipeline; super::hull::LAYERS]), i32> {
+    let spv = compile_wgsl(&with_fog(super::hull::HULL_VERT)).map_err(|e| {
+        crate::kerr(&format!("[Kender] HULL_VERT compile FAILED: {e}")); -40i32 })?;
+    let vm = shader_mod(dev, &spv)?;
+    let push = vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
+        .offset(0).size(std::mem::size_of::<super::hull::HullPush>() as u32);
+    let layout = dev.create_pipeline_layout(
+        &vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(std::slice::from_ref(&set_layout))
+            .push_constant_ranges(std::slice::from_ref(&push)),
+        None,
+    ).map_err(|_| -41i32)?;
+    let bindings = [
+        vk::VertexInputBindingDescription::default().binding(0).stride(super::hull::HULL_VERTEX_BYTES as u32).input_rate(vk::VertexInputRate::VERTEX),
+        vk::VertexInputBindingDescription::default().binding(1).stride(super::hull::CHUNK_RECORD_BYTES as u32).input_rate(vk::VertexInputRate::INSTANCE),
+    ];
+    let attrs = [
+        attr(0, vk::Format::R16G16B16A16_UNORM, 0),
+        attr(1, vk::Format::R16G16_UNORM, 8),
+        attr(2, vk::Format::R8G8B8A8_SNORM, 12),
+        attr(3, vk::Format::R8G8B8A8_UNORM, 16),
+        iattr(4, vk::Format::R32G32B32_SFLOAT, 0),
+        iattr(5, vk::Format::R32G32_SFLOAT, 12),
+        iattr(6, vk::Format::R32G32_UINT, 20),
+    ];
+    // Match instanced blocks: only solid and cutout hull layers write depth.
+    let opaque = build_geo_pipe(dev, ctx.pipe_cache, layout, vm, fm, ctx.color_fmt, ctx.depth_fmt, &bindings, &attrs, 0, true, vk::CullModeFlags::FRONT);
+    let blend = build_geo_pipe(dev, ctx.pipe_cache, layout, vm, fm, ctx.color_fmt, ctx.depth_fmt, &bindings, &attrs, 1, false, vk::CullModeFlags::FRONT);
+    dev.destroy_shader_module(vm, None);
+    let opaque = opaque?;
+    let blend = blend?;
+    Ok((layout, [opaque, blend, opaque]))
 }
 
 #[cfg(feature = "vk")]
@@ -914,6 +1517,27 @@ unsafe fn build_geo_pipe(
     attrs: &[vk::VertexInputAttributeDescription],
     blend: u32,
     depth_write: bool,
+    cull: vk::CullModeFlags,
+) -> Result<vk::Pipeline, i32> {
+    build_geo_pipe_cmp(dev, cache, layout, vm, fm, color_fmt, depth_fmt, bindings, attrs, blend, depth_write, cull,
+        vk::CompareOp::GREATER_OR_EQUAL)
+}
+
+// same, with the depth test spelled out: a shader mod's shadow cascades are ordinary depth (cleared to 1,
+// nearer = smaller, Sulkan 0.6 tests LESS_OR_EQUAL), not MC's reverse-Z. drawn with the camera's
+// GREATER_OR_EQUAL, nothing ever passed and bodies cast no shadow
+#[cfg(feature = "vk")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn build_geo_pipe_cmp(
+    dev: &Device, cache: vk::PipelineCache, layout: vk::PipelineLayout,
+    vm: vk::ShaderModule, fm: vk::ShaderModule,
+    color_fmt: vk::Format, depth_fmt: vk::Format,
+    bindings: &[vk::VertexInputBindingDescription],
+    attrs: &[vk::VertexInputAttributeDescription],
+    blend: u32,
+    depth_write: bool,
+    cull: vk::CullModeFlags,
+    compare: vk::CompareOp,
 ) -> Result<vk::Pipeline, i32> {
     let entry = c"main";
     let stages = [
@@ -947,7 +1571,7 @@ unsafe fn build_geo_pipe(
     // NONE cull: geo winding isn't verified consistent; fragment cost isn't the bottleneck (vertex count was)
     let rs = vk::PipelineRasterizationStateCreateInfo::default()
         .polygon_mode(vk::PolygonMode::FILL)
-        .cull_mode(vk::CullModeFlags::NONE)
+        .cull_mode(cull)
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
         .line_width(1.0);
     let ms = vk::PipelineMultisampleStateCreateInfo::default()
@@ -956,7 +1580,7 @@ unsafe fn build_geo_pipe(
     // a block 14.8 away gave z/w = near/dist = 0.0034. so nearer = larger depth -> compare GREATER_OR_EQUAL.
     let ds = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(true).depth_write_enable(depth_write)
-        .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL);
+        .depth_compare_op(compare);
     let cb = vk::PipelineColorBlendStateCreateInfo::default()
         .attachments(std::slice::from_ref(&blend_att));
     let dyn_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_s);
@@ -977,6 +1601,433 @@ unsafe fn build_geo_pipe(
     dev.create_graphics_pipelines(cache, std::slice::from_ref(&ci), None)
         .map_err(|_| -33i32)
         .map(|v| v[0])
+}
+
+// two colour targets, no blending: GM's material capture contract
+#[cfg(feature = "vk")]
+unsafe fn build_mat_pipe(dev: &Device, cache: vk::PipelineCache, layout: vk::PipelineLayout,
+                         vm: vk::ShaderModule, fm: vk::ShaderModule,
+                         color0: vk::Format, color1: vk::Format, depth: vk::Format,
+                         bindings: &[vk::VertexInputBindingDescription],
+                         attrs: &[vk::VertexInputAttributeDescription],
+                         cull: vk::CullModeFlags) -> Result<vk::Pipeline, i32> {
+    let entry = c"main";
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vm).name(entry),
+        vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fm).name(entry),
+    ];
+    let fmts = [color0, color1];
+    let mut rendering = vk::PipelineRenderingCreateInfo::default()
+        .color_attachment_formats(&fmts).depth_attachment_format(depth);
+    let dyn_s = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let att = vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA);
+    let atts = [att, att];
+    let vi = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(bindings).vertex_attribute_descriptions(attrs);
+    let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let vps = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+    let rs = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL).cull_mode(cull)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE).line_width(1.0);
+    let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let ds = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(true).depth_write_enable(true)
+        .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL);   // reversed-Z, same as GM's terrain capture
+    let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&atts);
+    let dyn_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_s);
+    let ci = vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages).vertex_input_state(&vi).input_assembly_state(&ia).viewport_state(&vps)
+        .rasterization_state(&rs).multisample_state(&ms).depth_stencil_state(&ds)
+        .color_blend_state(&cb).dynamic_state(&dyn_state).layout(layout).push_next(&mut rendering);
+    dev.create_graphics_pipelines(cache, std::slice::from_ref(&ci), None)
+        .map_err(|_| -33i32).map(|v| v[0])
+}
+
+#[cfg(feature = "vk")]
+#[repr(C)]
+struct MatPush { vp: [f32; 16], r0: [f32; 4], r1: [f32; 4], r2: [f32; 4] } // 112 B, matches MAT_* Push
+
+#[cfg(feature = "vk")]
+unsafe fn ensure_mat(ctx: &KenderVkCtx, g: &mut GeoState) -> bool {
+    if g.mat.is_some() { return true; }
+    let dev = &ctx.device;
+    let built = (|| -> Result<MatState, String> {
+        let vs = compile_wgsl(MAT_VERT).map_err(|e| format!("MAT_VERT: {e}"))?;
+        let fs = compile_wgsl(&material_frag()).map_err(|e| format!("MAT_FRAG: {e}"))?;
+        let vm = shader_mod(dev, &vs).map_err(|e| format!("vert module {e}"))?;
+        let fm = shader_mod(dev, &fs).map_err(|e| format!("frag module {e}"))?;
+        let push = vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
+            .offset(0).size(std::mem::size_of::<MatPush>() as u32);
+        let layout = dev.create_pipeline_layout(
+            &vk::PipelineLayoutCreateInfo::default()
+                .set_layouts(std::slice::from_ref(&g.set_layout))
+                .push_constant_ranges(std::slice::from_ref(&push)), None)
+            .map_err(|e| format!("layout {e:?}"))?;
+        let (skin_layout, skin_vm) = match &g.skin {
+            Some(skin) => {
+                let svs = compile_wgsl(MAT_SKIN_VERT).map_err(|e| format!("MAT_SKIN_VERT: {e}"))?;
+                let svm = shader_mod(dev, &svs).map_err(|e| format!("skin vert module {e}"))?;
+                let sl = dev.create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default()
+                        .set_layouts(std::slice::from_ref(&skin.set_layout))
+                        .push_constant_ranges(std::slice::from_ref(&push)), None)
+                    .map_err(|e| format!("skin layout {e:?}"))?;
+                (sl, svm)
+            }
+            None => (vk::PipelineLayout::null(), vk::ShaderModule::null()),
+        };
+        Ok(MatState { layout, vm, fm, pipes: HashMap::new(), skin_layout, skin_vm, skin_pipes: HashMap::new() })
+    })();
+    match built {
+        Ok(m) => { g.mat = Some(m); true }
+        Err(e) => { crate::kerr(&format!("[Kender] GreenMarine material shaders failed: {e}")); false }
+    }
+}
+
+#[cfg(feature = "vk")]
+/// Draws every opaque/cutout static model into GreenMarine's open material capture pass.
+/// view_proj is world-relative-to-render-origin -> clip, parents applied per model here.
+/// Returns models drawn, or <0: -1 no state, -2 nothing to draw, -3 pipeline failed.
+pub unsafe fn draw_material(ctx: &KenderVkCtx, cmd_raw: i64, width: u32, height: u32, view_proj: &[f32],
+                            color0_fmt: u32, color1_fmt: u32, depth_fmt: u32) -> i32 {
+    use ash::vk::Handle;
+    let cmd = vk::CommandBuffer::from_raw(cmd_raw as u64);
+    let mut guard = GEO.lock().unwrap();
+    if ensure(ctx, &mut guard).is_err() { return -1; }
+    let g = guard.as_mut().unwrap();
+    if g.models.is_empty() { return -2; }
+    if !ensure_mat(ctx, g) { return -3; }
+
+    let binds = [
+        vk::VertexInputBindingDescription::default().binding(0).stride(VERT_STRIDE).input_rate(vk::VertexInputRate::VERTEX),
+        vk::VertexInputBindingDescription::default().binding(1).stride(INST_STRIDE).input_rate(vk::VertexInputRate::INSTANCE),
+    ];
+    let attrs = [
+        attr(0,  vk::Format::R32G32B32_SFLOAT,    0),
+        attr(1,  vk::Format::R32G32_SFLOAT,       12),
+        attr(2,  vk::Format::R32G32B32_SFLOAT,    20),
+        iattr(3, vk::Format::R32G32B32A32_SFLOAT, 0),
+        iattr(4, vk::Format::R32G32B32A32_SFLOAT, 16),
+        iattr(5, vk::Format::R32G32B32A32_SFLOAT, 32),
+        iattr(6, vk::Format::R32G32B32A32_SFLOAT, 48),
+        iattr(7, vk::Format::R32G32_SFLOAT,       64),
+        iattr(8, vk::Format::R32_SFLOAT,          72),
+    ];
+    let pipe_for = |cull_back: bool, g: &mut GeoState| -> vk::Pipeline {
+        let m = g.mat.as_mut().unwrap();
+        let key = (color0_fmt, color1_fmt, depth_fmt, cull_back);
+        if let Some(p) = m.pipes.get(&key) { return *p; }
+        let cull = if cull_back { vk::CullModeFlags::FRONT } else { vk::CullModeFlags::NONE };
+        let p = build_mat_pipe(&ctx.device, ctx.pipe_cache, m.layout, m.vm, m.fm,
+            vk::Format::from_raw(color0_fmt as i32), vk::Format::from_raw(color1_fmt as i32),
+            vk::Format::from_raw(depth_fmt as i32), &binds, &attrs, cull)
+            .unwrap_or_else(|e| { crate::kerr(&format!("[Kender] GreenMarine material pipeline failed ({color0_fmt}/{color1_fmt}/{depth_fmt}) code {e}")); vk::Pipeline::null() });
+        if p != vk::Pipeline::null() { crate::klog(&format!("[Kender] GreenMarine material pipeline built ({color0_fmt}/{color1_fmt}/{depth_fmt}, cull={cull_back})")); }
+        m.pipes.insert(key, p);
+        p
+    };
+
+    let vp: [f32; 16] = view_proj.try_into().unwrap_or([0f32; 16]);
+    let vport = vk::Viewport { x: 0.0, y: 0.0, width: width as f32, height: height as f32, min_depth: 0.0, max_depth: 1.0 };
+    let scissor = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width, height } };
+    ctx.device.cmd_set_viewport(cmd, 0, std::slice::from_ref(&vport));
+    ctx.device.cmd_set_scissor(cmd, 0, std::slice::from_ref(&scissor));
+
+    let ids: Vec<i64> = g.models.keys().copied().collect();
+    let mut bound = vk::Pipeline::null();
+    let mut drawn = 0i32;
+    for id in ids {
+        let (cull_back, material, surface, parent, tex, material_view, mesh, idx, idx_count, skip) = {
+            let model = &g.models[&id];
+            let skip = model.skinned || model.spin || model.shadow || model.material == 1
+                || model.vert_count == 0 || model.tex_view == vk::ImageView::null();
+            (model.cull_back, model.material, model.surface, model.parent, model.tex_view, model.material_view,
+             model.mesh.buf, model.idx.buf, model.idx_count, skip)
+        };
+        if skip { continue; }
+        let Some(inst) = g.instances.get(&id) else { continue };
+        if inst.count == 0 || inst.bufs.is_empty() { continue; }
+        let (inst_buf, inst_count) = (inst.bufs[inst.cur].buf, inst.count);
+        let pipe = pipe_for(cull_back && g.cull_pipe != vk::Pipeline::null(), g);
+        if pipe == vk::Pipeline::null() { continue; }
+        if pipe != bound { ctx.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe); bound = pipe; }
+        let layout = g.mat.as_ref().unwrap().layout;
+        let (pvp, rot) = match &parent {
+            Some(p) => (mat4_mul(&vp, p), [p[0], p[1], p[2], p[4], p[5], p[6], p[8], p[9], p[10]]),
+            None => (vp, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
+        };
+        let pc = MatPush { vp: pvp,
+            r0: [rot[0], rot[1], rot[2], surface[0]],
+            r1: [rot[3], rot[4], rot[5], if material_view == vk::ImageView::null() { surface[1] } else { -surface[1] - 1.0 }],
+            r2: [rot[6], rot[7], rot[8], material as f32] };
+        ctx.device.cmd_push_constants(cmd, layout,
+            vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, bytemuck_cast(&pc));
+        push_material(ctx, g, cmd, layout, tex, material_view, None);
+        ctx.device.cmd_bind_index_buffer(cmd, idx, 0, vk::IndexType::UINT32);
+        ctx.device.cmd_bind_vertex_buffers(cmd, 0, &[mesh, inst_buf], &[0, 0]);
+        ctx.device.cmd_draw_indexed(cmd, idx_count, inst_count, 0, 0, 0);
+        drawn += 1;
+    }
+
+    // skinned models: bots, animated blocks, Kodel entities. same targets, bone SSBO bound like the colour pass
+    let skin_layout = g.mat.as_ref().unwrap().skin_layout;
+    if skin_layout != vk::PipelineLayout::null() {
+        let key = (color0_fmt, color1_fmt, depth_fmt);
+        let skin_pipe = match g.mat.as_ref().unwrap().skin_pipes.get(&key) {
+            Some(p) => *p,
+            None => {
+                let sbinds = [
+                    vk::VertexInputBindingDescription::default().binding(0).stride(SKIN_VERT_STRIDE).input_rate(vk::VertexInputRate::VERTEX),
+                    vk::VertexInputBindingDescription::default().binding(1).stride(SKIN_INST_STRIDE).input_rate(vk::VertexInputRate::INSTANCE),
+                ];
+                let sattrs = [
+                    attr(0,  vk::Format::R32G32B32_SFLOAT,    0),
+                    attr(1,  vk::Format::R32G32_SFLOAT,       12),
+                    attr(2,  vk::Format::R32G32B32_SFLOAT,    20),
+                    attr(3,  vk::Format::R32_SFLOAT,          32),
+                    iattr(4, vk::Format::R32G32B32A32_SFLOAT, 0),
+                    iattr(5, vk::Format::R32G32B32A32_SFLOAT, 16),
+                    iattr(6, vk::Format::R32G32B32A32_SFLOAT, 32),
+                    iattr(7, vk::Format::R32G32B32A32_SFLOAT, 48),
+                    iattr(8, vk::Format::R32G32_SFLOAT,       64),
+                    iattr(9, vk::Format::R32_SFLOAT,          72),
+                    iattr(10, vk::Format::R32_SFLOAT,         76),
+                    iattr(11, vk::Format::R32G32_SFLOAT,      80),
+                ];
+                let m = g.mat.as_ref().unwrap();
+                let p = build_mat_pipe(&ctx.device, ctx.pipe_cache, skin_layout, m.skin_vm, m.fm,
+                    vk::Format::from_raw(color0_fmt as i32), vk::Format::from_raw(color1_fmt as i32),
+                    vk::Format::from_raw(depth_fmt as i32), &sbinds, &sattrs, vk::CullModeFlags::NONE)
+                    .unwrap_or_else(|e| { crate::kerr(&format!("[Kender] GreenMarine skinned material pipeline failed code {e}")); vk::Pipeline::null() });
+                g.mat.as_mut().unwrap().skin_pipes.insert(key, p);
+                p
+            }
+        };
+        if skin_pipe != vk::Pipeline::null() {
+            let mut bound_skin = false;
+            for (id, model) in g.models.iter() {
+                // translucent, emissive-overlay and additive layers have no single surface to capture
+                if !model.skinned || !(model.material == 0 || model.material == 2) { continue; }
+                let Some(inst) = g.instances.get(id) else { continue };
+                let Some(bone_inst) = g.instances.get(&model.bone_source) else { continue };
+                if inst.count == 0 || inst.bufs.is_empty() || bone_inst.bones.is_empty()
+                    || model.vert_count == 0 || model.tex_view == vk::ImageView::null() { continue; }
+                if !bound_skin {
+                    ctx.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, skin_pipe);
+                    bound_skin = true;
+                }
+                let (pvp, rot) = match &model.parent {
+                    Some(p) => (mat4_mul(&vp, p), [p[0], p[1], p[2], p[4], p[5], p[6], p[8], p[9], p[10]]),
+                    None => (vp, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
+                };
+                let pc = MatPush { vp: pvp,
+                    r0: [rot[0], rot[1], rot[2], model.surface[0]],
+                    r1: [rot[3], rot[4], rot[5], if model.material_view == vk::ImageView::null() { model.surface[1] } else { -model.surface[1] - 1.0 }],
+                    r2: [rot[6], rot[7], rot[8], model.material as f32] };
+                ctx.device.cmd_push_constants(cmd, skin_layout,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, bytemuck_cast(&pc));
+                push_material(ctx, g, cmd, skin_layout, model.tex_view, model.material_view, Some(bone_inst.bones[bone_inst.bones_cur].buf));
+                ctx.device.cmd_bind_vertex_buffers(cmd, 0, &[model.mesh.buf, inst.bufs[inst.cur].buf], &[0, 0]);
+                ctx.device.cmd_bind_index_buffer(cmd, model.idx.buf, 0, vk::IndexType::UINT32);
+                ctx.device.cmd_draw_indexed(cmd, model.idx_count, inst.count, 0, 0, 0);
+                drawn += 1;
+            }
+        }
+    }
+    drawn
+}
+
+#[cfg(feature = "vk")]
+pub unsafe fn set_surface(ctx: &KenderVkCtx, id: i64, surface_class: f32, roughness: f32) {
+    let mut guard = GEO.lock().unwrap();
+    if ensure(ctx, &mut guard).is_err() { return; }
+    if let Some(m) = guard.as_mut().unwrap().models.get_mut(&id) {
+        m.surface = [surface_class, roughness.clamp(0.0, 1.0)];
+    }
+}
+
+#[cfg(feature = "vk")]
+#[repr(C)]
+struct GmoPush { vp: [f32; 16], r0: [f32; 4], r1: [f32; 4], r2: [f32; 4], t: [f32; 4] } // 128 B
+
+#[cfg(feature = "vk")]
+unsafe fn build_gmo(ctx: &KenderVkCtx, g: &GeoState) -> Result<GmoState, String> {
+    let dev = &ctx.device;
+    let img = |b: u32| vk::DescriptorSetLayoutBinding::default().binding(b)
+        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT);
+    let smp = |b: u32| vk::DescriptorSetLayoutBinding::default().binding(b)
+        .descriptor_type(vk::DescriptorType::SAMPLER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT);
+    let base = [img(0), smp(1), smp(4), img(5), img(6), img(7), img(8)];
+    let mut skinned = base.to_vec();
+    skinned.push(vk::DescriptorSetLayoutBinding::default().binding(2)
+        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::VERTEX));
+    let make_set = |b: &[vk::DescriptorSetLayoutBinding]| dev.create_descriptor_set_layout(
+        &vk::DescriptorSetLayoutCreateInfo::default()
+            .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR).bindings(b), None)
+        .map_err(|e| format!("set layout {e:?}"));
+    let set_layout = make_set(&base)?;
+    let skin_set_layout = make_set(&skinned)?;
+    let push = vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
+        .offset(0).size(std::mem::size_of::<GmoPush>() as u32);
+    let make_layout = |sl: &vk::DescriptorSetLayout| dev.create_pipeline_layout(
+        &vk::PipelineLayoutCreateInfo::default().set_layouts(std::slice::from_ref(sl))
+            .push_constant_ranges(std::slice::from_ref(&push)), None)
+        .map_err(|e| format!("layout {e:?}"));
+    let layout = make_layout(&set_layout)?;
+    let skin_layout = make_layout(&skin_set_layout)?;
+    let vm = shader_mod(dev, &compile_wgsl(GMO_VERT).map_err(|e| format!("GMO_VERT {e}"))?).map_err(|e| format!("vm {e}"))?;
+    let svm = shader_mod(dev, &compile_wgsl(GMO_SKIN_VERT).map_err(|e| format!("GMO_SKIN_VERT {e}"))?).map_err(|e| format!("svm {e}"))?;
+    let fm = shader_mod(dev, &compile_wgsl(&overlay_frag()).map_err(|e| format!("GMO_FRAG {e}"))?).map_err(|e| format!("fm {e}"))?;
+    let binds = [
+        vk::VertexInputBindingDescription::default().binding(0).stride(VERT_STRIDE).input_rate(vk::VertexInputRate::VERTEX),
+        vk::VertexInputBindingDescription::default().binding(1).stride(INST_STRIDE).input_rate(vk::VertexInputRate::INSTANCE),
+    ];
+    let attrs = [
+        attr(0,  vk::Format::R32G32B32_SFLOAT,    0),
+        attr(1,  vk::Format::R32G32_SFLOAT,       12),
+        attr(2,  vk::Format::R32G32B32_SFLOAT,    20),
+        iattr(3, vk::Format::R32G32B32A32_SFLOAT, 0),
+        iattr(4, vk::Format::R32G32B32A32_SFLOAT, 16),
+        iattr(5, vk::Format::R32G32B32A32_SFLOAT, 32),
+        iattr(6, vk::Format::R32G32B32A32_SFLOAT, 48),
+        iattr(7, vk::Format::R32G32_SFLOAT,       64),
+        iattr(8, vk::Format::R32_SFLOAT,          72),
+    ];
+    let sbinds = [
+        vk::VertexInputBindingDescription::default().binding(0).stride(SKIN_VERT_STRIDE).input_rate(vk::VertexInputRate::VERTEX),
+        vk::VertexInputBindingDescription::default().binding(1).stride(SKIN_INST_STRIDE).input_rate(vk::VertexInputRate::INSTANCE),
+    ];
+    let sattrs = [
+        attr(0,  vk::Format::R32G32B32_SFLOAT,    0),
+        attr(1,  vk::Format::R32G32_SFLOAT,       12),
+        attr(2,  vk::Format::R32G32B32_SFLOAT,    20),
+        attr(3,  vk::Format::R32_SFLOAT,          32),
+        iattr(4, vk::Format::R32G32B32A32_SFLOAT, 0),
+        iattr(5, vk::Format::R32G32B32A32_SFLOAT, 16),
+        iattr(6, vk::Format::R32G32B32A32_SFLOAT, 32),
+        iattr(7, vk::Format::R32G32B32A32_SFLOAT, 48),
+        iattr(8, vk::Format::R32G32_SFLOAT,       64),
+        iattr(9, vk::Format::R32_SFLOAT,          72),
+        iattr(10, vk::Format::R32_SFLOAT,         76),
+        iattr(11, vk::Format::R32G32_SFLOAT,      80),
+    ];
+    // no blend, depth test on the first pass's depth, no depth write: only same-surface texels change
+    let pipe = build_geo_pipe(dev, ctx.pipe_cache, layout, vm, fm, ctx.color_fmt, ctx.depth_fmt,
+        &binds, &attrs, 0, false, vk::CullModeFlags::NONE).map_err(|e| format!("pipe {e}"))?;
+    let cull_pipe = if g.cull_pipe != vk::Pipeline::null() {
+        build_geo_pipe(dev, ctx.pipe_cache, layout, vm, fm, ctx.color_fmt, ctx.depth_fmt,
+            &binds, &attrs, 0, false, vk::CullModeFlags::FRONT).unwrap_or(vk::Pipeline::null())
+    } else { vk::Pipeline::null() };
+    let skin_pipe = if g.skin.is_some() {
+        build_geo_pipe(dev, ctx.pipe_cache, skin_layout, svm, fm, ctx.color_fmt, ctx.depth_fmt,
+            &sbinds, &sattrs, 0, false, vk::CullModeFlags::NONE).unwrap_or(vk::Pipeline::null())
+    } else { vk::Pipeline::null() };
+    dev.destroy_shader_module(vm, None);
+    dev.destroy_shader_module(svm, None);
+    dev.destroy_shader_module(fm, None);
+    Ok(GmoState { set_layout, layout, pipe, cull_pipe, skin_set_layout, skin_layout, skin_pipe })
+}
+
+#[cfg(feature = "vk")]
+unsafe fn push_gmo(g: &GeoState, cmd: vk::CommandBuffer, layout: vk::PipelineLayout, tex: vk::ImageView, material_view: vk::ImageView,
+                   views: [vk::ImageView; 3], bones: Option<vk::Buffer>) {
+    let t = vk::DescriptorImageInfo::default().image_layout(MC_IMAGE_LAYOUT).image_view(tex);
+    let material = material_image(tex, material_view);
+    let near = vk::DescriptorImageInfo::default().sampler(g.sampler);
+    let lin = vk::DescriptorImageInfo::default().sampler(g.lm_sampler);
+    // GreenMarine hands its RT outputs over in GENERAL layout
+    let v0 = vk::DescriptorImageInfo::default().image_layout(vk::ImageLayout::GENERAL).image_view(views[0]);
+    let v1 = vk::DescriptorImageInfo::default().image_layout(vk::ImageLayout::GENERAL).image_view(views[1]);
+    let v2 = vk::DescriptorImageInfo::default().image_layout(vk::ImageLayout::GENERAL).image_view(views[2]);
+    fn w<'a>(b: u32, ty: vk::DescriptorType, info: &'a vk::DescriptorImageInfo) -> vk::WriteDescriptorSet<'a> {
+        vk::WriteDescriptorSet::default().dst_binding(b).descriptor_type(ty).image_info(std::slice::from_ref(info))
+    }
+    let binfo;
+    let mut writes = vec![
+        w(8, vk::DescriptorType::SAMPLED_IMAGE, &material),
+        w(0, vk::DescriptorType::SAMPLED_IMAGE, &t), w(1, vk::DescriptorType::SAMPLER, &near),
+        w(4, vk::DescriptorType::SAMPLER, &lin), w(5, vk::DescriptorType::SAMPLED_IMAGE, &v0),
+        w(6, vk::DescriptorType::SAMPLED_IMAGE, &v1), w(7, vk::DescriptorType::SAMPLED_IMAGE, &v2),
+    ];
+    if let Some(b) = bones {
+        binfo = vk::DescriptorBufferInfo::default().buffer(b).offset(0).range(vk::WHOLE_SIZE);
+        writes.push(vk::WriteDescriptorSet::default().dst_binding(2)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&binfo)));
+    }
+    g.push_desc.cmd_push_descriptor_set(cmd, vk::PipelineBindPoint::GRAPHICS, layout, 0, &writes);
+}
+
+/// GreenMarine RT on kender's own pixels, recorded right after the normal draw in the same pass.
+/// cam_rel = camera minus render origin. views = lighting, reflection, captured normal+depth.
+/// Returns models redrawn, or <0: -1 no state, -3 pipelines failed.
+#[cfg(feature = "vk")]
+pub unsafe fn draw_rt_overlay(ctx: &KenderVkCtx, cmd_raw: i64, view_proj: &[f32], cam_rel: [f32; 3],
+                              views: [i64; 3]) -> i32 {
+    use ash::vk::Handle;
+    let cmd = vk::CommandBuffer::from_raw(cmd_raw as u64);
+    let mut guard = GEO.lock().unwrap();
+    if ensure(ctx, &mut guard).is_err() { return -1; }
+    let g = guard.as_mut().unwrap();
+    if g.gmo.is_none() {
+        let built = build_gmo(ctx, g);
+        if let Err(e) = &built { crate::kerr(&format!("[Kender] GreenMarine RT overlay unavailable: {e}")); }
+        else { crate::klog("[Kender] GreenMarine RT overlay pipelines built"); }
+        g.gmo = Some(built.map_err(|_| ()));
+    }
+    let Some(Ok(gmo)) = g.gmo.as_ref() else { return -3 };
+    let (layout, pipe, cull_pipe, skin_layout, skin_pipe) = (gmo.layout, gmo.pipe, gmo.cull_pipe, gmo.skin_layout, gmo.skin_pipe);
+    let views = views.map(|v| vk::ImageView::from_raw(v as u64));
+    let vp: [f32; 16] = view_proj.try_into().unwrap_or([0f32; 16]);
+    let push_for = |model: &GeoModel| -> GmoPush {
+        let (pvp, rot, tr) = match &model.parent {
+            Some(p) => (mat4_mul(&vp, p), [p[0], p[1], p[2], p[4], p[5], p[6], p[8], p[9], p[10]], [p[12], p[13], p[14]]),
+            None => (vp, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0]),
+        };
+        GmoPush { vp: pvp,
+            r0: [rot[0], rot[1], rot[2], model.surface[0]],
+            r1: [rot[3], rot[4], rot[5], if model.material_view == vk::ImageView::null() { model.surface[1] } else { -model.surface[1] - 1.0 }],
+            r2: [rot[6], rot[7], rot[8], model.material as f32],
+            t: [tr[0] - cam_rel[0], tr[1] - cam_rel[1], tr[2] - cam_rel[2], 1.0] }
+    };
+    let mut drawn = 0i32;
+    let mut bound = vk::Pipeline::null();
+    for (id, model) in g.models.iter() {
+        if model.skinned || model.spin || model.shadow || !(model.material == 0 || model.material == 2)
+            || model.vert_count == 0 || model.tex_view == vk::ImageView::null() { continue; }
+        let Some(inst) = g.instances.get(id) else { continue };
+        if inst.count == 0 || inst.bufs.is_empty() { continue; }
+        let p = if model.cull_back && cull_pipe != vk::Pipeline::null() { cull_pipe } else { pipe };
+        if p != bound { ctx.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, p); bound = p; }
+        let pc = push_for(model);
+        ctx.device.cmd_push_constants(cmd, layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, bytemuck_cast(&pc));
+        push_gmo(g, cmd, layout, model.tex_view, model.material_view, views, None);
+        ctx.device.cmd_bind_index_buffer(cmd, model.idx.buf, 0, vk::IndexType::UINT32);
+        ctx.device.cmd_bind_vertex_buffers(cmd, 0, &[model.mesh.buf, inst.bufs[inst.cur].buf], &[0, 0]);
+        ctx.device.cmd_draw_indexed(cmd, model.idx_count, inst.count, 0, 0, 0);
+        drawn += 1;
+    }
+    if skin_pipe != vk::Pipeline::null() {
+        let mut bound_skin = false;
+        for (id, model) in g.models.iter() {
+            // world pass only: entity-pass models are drawn after this and would not have depth yet
+            if !model.skinned || model.pass != 0 || !(model.material == 0 || model.material == 2) { continue; }
+            let Some(inst) = g.instances.get(id) else { continue };
+            let Some(bone_inst) = g.instances.get(&model.bone_source) else { continue };
+            if inst.count == 0 || inst.bufs.is_empty() || bone_inst.bones.is_empty()
+                || model.vert_count == 0 || model.tex_view == vk::ImageView::null() { continue; }
+            if !bound_skin { ctx.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, skin_pipe); bound_skin = true; }
+            let pc = push_for(model);
+            ctx.device.cmd_push_constants(cmd, skin_layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, bytemuck_cast(&pc));
+            push_gmo(g, cmd, skin_layout, model.tex_view, model.material_view, views, Some(bone_inst.bones[bone_inst.bones_cur].buf));
+            ctx.device.cmd_bind_vertex_buffers(cmd, 0, &[model.mesh.buf, inst.bufs[inst.cur].buf], &[0, 0]);
+            ctx.device.cmd_bind_index_buffer(cmd, model.idx.buf, 0, vk::IndexType::UINT32);
+            ctx.device.cmd_draw_indexed(cmd, model.idx_count, inst.count, 0, 0, 0);
+            drawn += 1;
+        }
+    }
+    drawn
 }
 
 // ── public API (called from FFM) ───────────────────────────────────────────────
@@ -1024,19 +2075,27 @@ unsafe fn upload_impl(ctx: &KenderVkCtx, id: i64, verts: &[f32], stride: usize, 
     let center = [(mn[0] + mx[0]) * 0.5, (mn[1] + mx[1]) * 0.5, (mn[2] + mx[2]) * 0.5];
     let radius = (((mx[0] - mn[0]).powi(2) + (mx[1] - mn[1]).powi(2) + (mx[2] - mn[2]).powi(2)).sqrt()) * 0.5;
 
-    let entry = g.models.entry(id).or_insert_with(|| {
-        let buf = GpuBuf::new(&ctx.device, &ctx.mem_props, need, vk::BufferUsageFlags::VERTEX_BUFFER)
-            .expect("kender geo: OOM mesh");
-        let ibuf = GpuBuf::new(&ctx.device, &ctx.mem_props, 4, vk::BufferUsageFlags::INDEX_BUFFER)
-            .expect("kender geo: OOM idx");
-        GeoModel { mesh: buf, vert_count: 0, cap_bytes: need, idx: ibuf, idx_count: 0, idx_cap: 0,
+    // out of GPU memory: skip the model instead of taking the game down
+    if !g.models.contains_key(&id) {
+        let buf = match GpuBuf::new(&ctx.device, &ctx.mem_props, need, vk::BufferUsageFlags::VERTEX_BUFFER) {
+            Ok(b) => b,
+            Err(e) => { oom_once("mesh", need, e); return; }
+        };
+        let ibuf = match GpuBuf::new(&ctx.device, &ctx.mem_props, 4, vk::BufferUsageFlags::INDEX_BUFFER) {
+            Ok(b) => b,
+            Err(e) => { retire(buf); oom_once("idx", 4, e); return; }
+        };
+        g.models.insert(id, GeoModel { mesh: buf, vert_count: 0, cap_bytes: need, idx: ibuf, idx_count: 0, idx_cap: 0,
                    tex_view: vk::ImageView::null(), center, radius, skinned, material: 0, pass: 0,
-                   order: 0, bone_source: id, dynamic: false, spin: false, shadow: false, parent: None }
-    });
+                   order: 0, bone_source: id, dynamic: false, spin: false, shadow: false, cull_back: false, parent: None, surface: [1.0, 1.0], material_view: vk::ImageView::null() });
+    }
+    let entry = g.models.get_mut(&id).unwrap();
     if need > entry.cap_bytes {
         let cap = fatcap(need);
-        let nb = GpuBuf::new(&ctx.device, &ctx.mem_props, cap, vk::BufferUsageFlags::VERTEX_BUFFER)
-            .expect("kender geo: OOM mesh grow");
+        let nb = match GpuBuf::new(&ctx.device, &ctx.mem_props, cap, vk::BufferUsageFlags::VERTEX_BUFFER) {
+            Ok(b) => b,
+            Err(e) => { oom_once("mesh grow", cap, e); return; }
+        };
         retire(std::mem::replace(&mut entry.mesh, nb));
         entry.cap_bytes = cap;
     }
@@ -1059,14 +2118,25 @@ unsafe fn upload_impl(ctx: &KenderVkCtx, id: i64, verts: &[f32], stride: usize, 
             let b = q * 4;
             inds.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
         }
-        let nb = GpuBuf::new(&ctx.device, &ctx.mem_props, (cap_idx as u64) * 4, vk::BufferUsageFlags::INDEX_BUFFER)
-            .expect("kender geo: OOM idx grow");
+        let nb = match GpuBuf::new(&ctx.device, &ctx.mem_props, (cap_idx as u64) * 4, vk::BufferUsageFlags::INDEX_BUFFER) {
+            Ok(b) => b,
+            Err(e) => { oom_once("idx grow", (cap_idx as u64) * 4, e); return; }
+        };
         retire(std::mem::replace(&mut entry.idx, nb));
         let ib = std::slice::from_raw_parts(inds.as_ptr() as *const u8, inds.len() * 4);
         entry.idx.upload(&ctx.device, ib);
         entry.idx_cap = cap_idx;
     }
     entry.idx_count = idx_count;
+}
+
+#[cfg(feature = "vk")]
+fn oom_once(what: &str, bytes: u64, e: vk::Result) {
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap();
+    if said.iter().any(|w| w == what) { return; }
+    said.push(what.to_string());
+    crate::klog(&format!("[Kender] geo {what}: GPU buffer of {bytes} bytes refused ({e:?}), that model is not drawn until memory frees up"));
 }
 
 // pow2 fatten — exact-fit caps meant +1 block on a kontra = whole ring realloc, driver hiccup mid flight
@@ -1253,6 +2323,13 @@ pub unsafe fn set_material(ctx: &KenderVkCtx, id: i64, material: u32) {
     }
 }
 
+#[cfg(feature = "vk")]
+pub unsafe fn set_cull_back(ctx: &KenderVkCtx, id: i64) {
+    let mut guard = GEO.lock().unwrap();
+    if ensure(ctx, &mut guard).is_err() { return; }
+    if let Some(m) = guard.as_mut().unwrap().models.get_mut(&id) { m.cull_back = true; }
+}
+
 // 0 = world/block, 1 = opaque entity, 2 = translucent entity
 #[cfg(feature = "vk")]
 pub unsafe fn set_pass(ctx: &KenderVkCtx, id: i64, pass: u32) {
@@ -1275,6 +2352,23 @@ pub unsafe fn set_bone_source(ctx: &KenderVkCtx, id: i64, source: i64) {
     if let Some(m) = guard.as_mut().unwrap().models.get_mut(&id) { m.bone_source = source; }
 }
 
+/// Borrowed addon views are host-owned GENERAL images; zero albedo detaches every association.
+#[cfg(feature = "vk")]
+pub unsafe fn set_texture_material(ctx: &KenderVkCtx, albedo: i64, material: i64) {
+    use ash::vk::Handle;
+    let mut guard = GEO.lock().unwrap();
+    if ensure(ctx, &mut guard).is_err() { return; }
+    let g = guard.as_mut().unwrap();
+    let a = vk::ImageView::from_raw(albedo as u64);
+    let m = vk::ImageView::from_raw(material as u64);
+    if albedo == 0 { g.material_maps.clear(); }
+    else if material == 0 { g.material_maps.remove(&a); }
+    else { g.material_maps.insert(a, m); }
+    for model in g.models.values_mut() {
+        if albedo == 0 || model.tex_view == a { model.material_view = m; }
+    }
+}
+
 /// Set a model's texture (raw VkImageView from MC). Bound via push-descriptor with the shared nearest sampler.
 #[cfg(feature = "vk")]
 pub unsafe fn set_texture(ctx: &KenderVkCtx, id: i64, image_view: i64) {
@@ -1282,8 +2376,28 @@ pub unsafe fn set_texture(ctx: &KenderVkCtx, id: i64, image_view: i64) {
     let mut guard = GEO.lock().unwrap();
     if ensure(ctx, &mut guard).is_err() { return; }
     let g = guard.as_mut().unwrap();
+    let view = vk::ImageView::from_raw(image_view as u64);
+    let material = g.material_maps.get(&view).copied().unwrap_or(vk::ImageView::null());
     if let Some(m) = g.models.get_mut(&id) {
-        m.tex_view = vk::ImageView::from_raw(image_view as u64);
+        m.material_view = material;
+        m.tex_view = view;
+    }
+}
+
+/// Old view, new view pairs: MC closed the old ones. Each model moves once, so a handle vulkan gave out
+/// again is not mistaken for the texture that had it before.
+#[cfg(feature = "vk")]
+pub unsafe fn swap_textures(ctx: &KenderVkCtx, pairs: &[i64]) {
+    use ash::vk::Handle;
+    let mut guard = GEO.lock().unwrap();
+    if ensure(ctx, &mut guard).is_err() { return; }
+    let g = guard.as_mut().unwrap();
+    for model in g.models.values_mut() {
+        let old = model.tex_view.as_raw() as i64;
+        if old == 0 { continue; }
+        let Some(pair) = pairs.chunks_exact(2).find(|p| p[0] == old) else { continue };
+        model.tex_view = vk::ImageView::from_raw(pair[1] as u64);
+        model.material_view = g.material_maps.get(&model.tex_view).copied().unwrap_or(vk::ImageView::null());
     }
 }
 
@@ -1527,9 +2641,9 @@ pub unsafe fn draw_shadow_map(ctx: &KenderVkCtx, cmd_raw: i64, width: u32, heigh
                 iattr(7, vk::Format::R32G32_SFLOAT,       64),
                 iattr(8, vk::Format::R32_SFLOAT,          72),
             ];
-            let built = build_geo_pipe(&ctx.device, ctx.pipe_cache, g.layout, g.smap_vm, g.smap_fm,
+            let built = build_geo_pipe_cmp(&ctx.device, ctx.pipe_cache, g.layout, g.smap_vm, g.smap_fm,
                 vk::Format::from_raw(color_fmt as i32), vk::Format::from_raw(depth_fmt as i32),
-                &binds, &attrs, 0, true);
+                &binds, &attrs, 0, true, vk::CullModeFlags::NONE, vk::CompareOp::LESS_OR_EQUAL);
             let p = match built {
                 Ok(p) => p,
                 Err(e) => {
@@ -1557,7 +2671,10 @@ pub unsafe fn draw_shadow_map(ctx: &KenderVkCtx, cmd_raw: i64, width: u32, heigh
     for (id, model) in g.models.iter() {
         // translucent casters would need sorted shadow alpha; skip them rather than blot the cascade
         if model.skinned || model.shadow || model.material == 1 { continue; }
-        if want_dynamic != 2 && model.dynamic != (want_dynamic == 1) { continue; }
+        // a body's models carry its pose as a parent matrix and are never marked dynamic, but they move:
+        // they belong in the entity cascade (refreshed every 1-8 frames), not the cached terrain one
+        let moving = model.dynamic || model.parent.is_some();
+        if want_dynamic != 2 && moving != (want_dynamic == 1) { continue; }
         let Some(inst) = g.instances.get(id) else { continue };
         if inst.count == 0 || inst.bufs.is_empty() || model.vert_count == 0
             || model.tex_view == vk::ImageView::null() { continue; }
@@ -1597,11 +2714,28 @@ pub unsafe fn draw(ctx: &KenderVkCtx, cmd: vk::CommandBuffer, view_proj: &[f32],
         }
         return;
     };
-    if g.models.is_empty() { return; }
+    if pass.is_none() || pass == Some(0) {
+        let mut fog = *FOG_DATA.lock().unwrap();
+        // proj.w tells the frag whether sun shadow maps are bound this frame
+        fog[11] = if SUN.lock().unwrap().is_some() { 1.0 } else { 0.0 };
+        std::ptr::copy_nonoverlapping(fog.as_ptr() as *const u8, g.fog_ring.mapped_ptr().add(fog_slot(f) as usize), FOG_FLOATS * 4);
+    }
+    if g.models.is_empty() && !super::hull::any_body() { return; }
 
     let vp: [f32; 16] = view_proj.try_into().unwrap_or([0f32; 16]);
     let has_lm = if g.lightmap == vk::ImageView::null() { 0.0 } else { 1.0 };
     let mut pc = GeoPush { vp, sky, material: 0.0, has_lm, time: spin_time() };
+
+    // giant bodies first, in the block pass only: opaque hulls hide most of what comes after
+    if pass.is_none() || pass == Some(0) {
+        if g.hull_layout != vk::PipelineLayout::null() && super::hull::any_body() {
+            let pipes = super::hull::HullPipes { layout: g.hull_layout, by_layer: g.hull_pipes, has_lm, sky, time: spin_time() };
+            let planes = extract_planes(&vp);
+            let layout = g.hull_layout;
+            let mut bind = |view: vk::ImageView| push_tex(ctx, g, cmd, layout, view, None);
+            super::hull::draw(ctx, cmd, &vp, &planes, &pipes, &mut bind);
+        }
+    }
 
     // one-shot diagnostic: what is the draw ACTUALLY doing?
     if !DREW_ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -1619,17 +2753,19 @@ pub unsafe fn draw(ctx: &KenderVkCtx, cmd: vk::CommandBuffer, view_proj: &[f32],
 
     // pass 1: static models
     for material in [0u32, 2, 1] {
-        let mut bound_static = false;
+        let mut bound_static = vk::Pipeline::null();
         pc.material = material as f32;
         for (id, model) in g.models.iter() {
             if model.skinned || model.spin || model.shadow || model.material != material
                 || pass.is_some_and(|p| model.pass != p) { continue; }
             let Some(inst) = g.instances.get(id) else { continue };
             if inst.count == 0 || inst.bufs.is_empty() || model.vert_count == 0 || model.tex_view == vk::ImageView::null() { continue; }
-            if !bound_static {
-                let pipe = if material == 1 { g.blend_pipe } else { g.pipe };
+            let culled = if material == 1 { g.cull_blend_pipe } else { g.cull_pipe };
+            let pipe = if model.cull_back && culled != vk::Pipeline::null() { culled }
+                else if material == 1 { g.blend_pipe } else { g.pipe };
+            if bound_static != pipe {
                 ctx.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe);
-                bound_static = true;
+                bound_static = pipe;
             }
             // per model now, not once per pipeline: a kontra model folds its ship pose into vp here,
             // which is what lets its instance buffer stay static while the ship flies around. 80 B.
@@ -1749,24 +2885,74 @@ pub unsafe fn draw(ctx: &KenderVkCtx, cmd: vk::CommandBuffer, view_proj: &[f32],
     if spy { crate::klog(&format!("[Kender] draw(pass={:?}) recorded={}", pass, recorded)); }
 }
 
+// MC 26.3's Vulkan backend keeps every texture in GENERAL, and its own descriptors say GENERAL too. kender owns no
+// images and never transitions one, so read-only-optimal here described a layout the image was never in: a
+// validation error on every draw (vkCmdDrawIndexed imageLayout-00344), and on RADV the layout feeds how the
+// descriptor treats compression. hunted while chasing the owner's GPU reset, 2026-12-17
+#[cfg(feature = "vk")]
+const MC_IMAGE_LAYOUT: vk::ImageLayout = vk::ImageLayout::GENERAL;
+
 // push the texture (binding 0) + shared sampler (binding 1) [+ bone SSBO (binding 2)] inline — no pool
+#[cfg(feature = "vk")]
+fn material_image(albedo: vk::ImageView, material: vk::ImageView) -> vk::DescriptorImageInfo {
+    let present = material != vk::ImageView::null();
+    vk::DescriptorImageInfo::default()
+        .image_view(if present { material } else { albedo })
+        .image_layout(MC_IMAGE_LAYOUT)
+}
+
+#[cfg(feature = "vk")]
+unsafe fn push_material(ctx: &KenderVkCtx, g: &GeoState, cmd: vk::CommandBuffer,
+                       layout: vk::PipelineLayout, tex: vk::ImageView, material: vk::ImageView, bones: Option<vk::Buffer>) {
+    push_tex(ctx, g, cmd, layout, tex, bones);
+    let image = material_image(tex, material);
+    let write = vk::WriteDescriptorSet::default().dst_binding(8)
+        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(std::slice::from_ref(&image));
+    g.push_desc.cmd_push_descriptor_set(cmd, vk::PipelineBindPoint::GRAPHICS, layout, 0, std::slice::from_ref(&write));
+}
+
+#[cfg(feature = "vk")]
+fn sun_write<'a>(b: u32, info: &'a vk::DescriptorImageInfo) -> vk::WriteDescriptorSet<'a> {
+    vk::WriteDescriptorSet::default().dst_binding(b).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+        .image_info(std::slice::from_ref(info))
+}
+
 #[cfg(feature = "vk")]
 unsafe fn push_tex(ctx: &KenderVkCtx, g: &GeoState, cmd: vk::CommandBuffer,
                    layout: vk::PipelineLayout, tex: vk::ImageView, bones: Option<vk::Buffer>) {
     let _ = ctx;
     let img = vk::DescriptorImageInfo::default()
-        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .image_layout(MC_IMAGE_LAYOUT)
         .image_view(tex);
     let smp = vk::DescriptorImageInfo::default().sampler(g.sampler);
     // lightmap binding must ALWAYS be a live view or the set is incomplete — before MC hands us
     // its lightmap we point it at the model texture and the shader ignores it (has_lm = 0).
     let lm_view = if g.lightmap == vk::ImageView::null() { tex } else { g.lightmap };
     let lm_img = vk::DescriptorImageInfo::default()
-        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .image_layout(MC_IMAGE_LAYOUT)
         .image_view(lm_view);
     let lm_smp = vk::DescriptorImageInfo::default().sampler(g.lm_sampler);
+    let fog = vk::DescriptorBufferInfo::default().buffer(g.fog_ring.buf)
+        .offset(fog_slot(GEO_FRAME.load(std::sync::atomic::Ordering::Relaxed))).range((FOG_FLOATS * 4) as u64);
+    // sun shadows: the shader mod's maps, or the model texture + a zeroed UBO (every cascade inactive)
+    let sun = *SUN.lock().unwrap();
+    let sun_buf = match sun {
+        Some(s) => vk::DescriptorBufferInfo::default().buffer(s.buf).offset(s.offset).range(s.range.min(SUN_DUMMY_BYTES).max(352)),
+        None => vk::DescriptorBufferInfo::default().buffer(g.fog_ring.buf).offset(FOG_SLOTS * FOG_SLOT_BYTES).range(SUN_DUMMY_BYTES),
+    };
+    let sun_imgs: [vk::DescriptorImageInfo; SUN_MAPS] = std::array::from_fn(|i| vk::DescriptorImageInfo::default()
+        .image_layout(MC_IMAGE_LAYOUT)
+        .image_view(sun.map(|s| s.views[i]).unwrap_or(tex)));
     let binfo;
     let mut writes = vec![
+        vk::WriteDescriptorSet::default().dst_binding(9)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .buffer_info(std::slice::from_ref(&fog)),
+        vk::WriteDescriptorSet::default().dst_binding(10)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .buffer_info(std::slice::from_ref(&sun_buf)),
+        sun_write(11, &sun_imgs[0]), sun_write(12, &sun_imgs[1]), sun_write(13, &sun_imgs[2]),
+        sun_write(14, &sun_imgs[3]), sun_write(15, &sun_imgs[4]), sun_write(16, &sun_imgs[5]),
         vk::WriteDescriptorSet::default().dst_binding(0)
             .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
             .image_info(std::slice::from_ref(&img)),
@@ -1850,6 +3036,8 @@ pub unsafe fn destroy(ctx: &KenderVkCtx) {
         for (b, _) in GRAVEYARD.lock().unwrap().drain(..) { b.destroy(&ctx.device); }
         ctx.device.destroy_pipeline(g.pipe, None);
         ctx.device.destroy_pipeline(g.blend_pipe, None);
+        if g.cull_pipe != vk::Pipeline::null() { ctx.device.destroy_pipeline(g.cull_pipe, None); }
+        if g.cull_blend_pipe != vk::Pipeline::null() { ctx.device.destroy_pipeline(g.cull_blend_pipe, None); }
         if g.spin_pipe != vk::Pipeline::null() {
             ctx.device.destroy_pipeline(g.spin_pipe, None);
             ctx.device.destroy_pipeline(g.spin_blend_pipe, None);
@@ -1872,8 +3060,25 @@ pub unsafe fn destroy(ctx: &KenderVkCtx) {
             ctx.device.destroy_pipeline_layout(c.layout, None);
             ctx.device.destroy_descriptor_set_layout(c.set_layout, None);
         }
+        if let Some(m) = g.mat {
+            for p in m.pipes.values() { if *p != vk::Pipeline::null() { ctx.device.destroy_pipeline(*p, None); } }
+            ctx.device.destroy_pipeline_layout(m.layout, None);
+            ctx.device.destroy_shader_module(m.vm, None);
+            ctx.device.destroy_shader_module(m.fm, None);
+            for p in m.skin_pipes.values() { if *p != vk::Pipeline::null() { ctx.device.destroy_pipeline(*p, None); } }
+            if m.skin_layout != vk::PipelineLayout::null() { ctx.device.destroy_pipeline_layout(m.skin_layout, None); }
+            if m.skin_vm != vk::ShaderModule::null() { ctx.device.destroy_shader_module(m.skin_vm, None); }
+        }
+        if let Some(Ok(o)) = g.gmo {
+            for p in [o.pipe, o.cull_pipe, o.skin_pipe] { if p != vk::Pipeline::null() { ctx.device.destroy_pipeline(p, None); } }
+            ctx.device.destroy_pipeline_layout(o.layout, None);
+            ctx.device.destroy_pipeline_layout(o.skin_layout, None);
+            ctx.device.destroy_descriptor_set_layout(o.set_layout, None);
+            ctx.device.destroy_descriptor_set_layout(o.skin_set_layout, None);
+        }
         ctx.device.destroy_sampler(g.sampler, None);
         ctx.device.destroy_sampler(g.lm_sampler, None);
+        g.fog_ring.destroy(&ctx.device);
     }
 }
 
@@ -1882,13 +3087,13 @@ pub unsafe fn destroy(ctx: &KenderVkCtx) {
 mod tests {
     #[test]
     fn wgsl_shaders_compile() {
-        for (name, src) in [("GEO_VERT", super::GEO_VERT.to_string()),
+        for (name, src) in [("GEO_VERT", super::with_fog(super::GEO_VERT)),
                             ("GEO_FRAG", super::geo_frag()),
                             ("GEO_FRAG_ENTITY", super::geo_frag_entity()),
-                            ("SKIN_VERT", super::SKIN_VERT.to_string()),
-                            ("SPIN_VERT", super::SPIN_VERT.to_string()),
-                            ("SHADOW_VERT", super::SHADOW_VERT.to_string()),
-                            ("SHADOW_FRAG", super::SHADOW_FRAG.to_string()),
+                            ("SKIN_VERT", super::with_fog(super::SKIN_VERT)),
+                            ("SPIN_VERT", super::with_fog(super::SPIN_VERT)),
+                            ("SHADOW_VERT", super::with_fog(super::SHADOW_VERT)),
+                            ("SHADOW_FRAG", super::with_fog(super::SHADOW_FRAG)),
                             ("SMAP_VERT", super::SMAP_VERT.to_string()),
                             ("SMAP_FRAG", super::SMAP_FRAG.to_string()),
                             ("CULL_COMP", super::CULL_COMP.to_string())] {
@@ -1917,7 +3122,13 @@ pub unsafe fn set_bones(_ctx: &KenderVkCtx, _id: i64, _data: &[f32]) {}
 #[cfg(not(feature = "vk"))]
 pub unsafe fn set_texture(_ctx: &KenderVkCtx, _id: i64, _image_view: i64) {}
 #[cfg(not(feature = "vk"))]
+pub unsafe fn swap_textures(_ctx: &KenderVkCtx, _pairs: &[i64]) {}
+#[cfg(not(feature = "vk"))]
 pub unsafe fn set_lightmap(_ctx: &KenderVkCtx, _image_view: i64) {}
+#[cfg(not(feature = "vk"))]
+pub fn set_fog(_data: &[f32]) {}
+#[cfg(not(feature = "vk"))]
+pub fn set_sun_shadows(_views: &[i64], _buf: i64, _offset: i64, _range: i64) {}
 #[cfg(not(feature = "vk"))]
 pub unsafe fn set_spin(_ctx: &KenderVkCtx, _id: i64) -> i32 { -1 }
 #[cfg(not(feature = "vk"))]
@@ -1931,6 +3142,13 @@ pub unsafe fn set_dynamic(_ctx: &KenderVkCtx, _id: i64) {}
 #[cfg(not(feature = "vk"))]
 pub unsafe fn set_material(_ctx: &KenderVkCtx, _id: i64, _material: u32) {}
 #[cfg(not(feature = "vk"))]
+pub unsafe fn set_surface(_ctx: &KenderVkCtx, _id: i64, _surface_class: f32, _roughness: f32) {}
+#[cfg(not(feature = "vk"))]
+pub unsafe fn draw_material(_ctx: &KenderVkCtx, _cmd_raw: i64, _width: u32, _height: u32, _view_proj: &[f32],
+                            _c0: u32, _c1: u32, _d: u32) -> i32 { -1 }
+#[cfg(not(feature = "vk"))]
+pub unsafe fn set_cull_back(_ctx: &KenderVkCtx, _id: i64) {}
+#[cfg(not(feature = "vk"))]
 pub unsafe fn set_pass(_ctx: &KenderVkCtx, _id: i64, _pass: u32) {}
 #[cfg(not(feature = "vk"))]
 pub unsafe fn set_order(_ctx: &KenderVkCtx, _id: i64, _order: u32) {}
@@ -1943,3 +3161,31 @@ pub unsafe fn set_skinned_frame(_ctx: &KenderVkCtx, _ids: &[i64], _meta: &[i32],
 pub unsafe fn record_cull(_ctx: &KenderVkCtx, _cmd: i64, _vp: &[f32]) -> i32 { -1 }
 #[cfg(not(feature = "vk"))]
 pub unsafe fn cull_wanted() -> i32 { 0 }
+
+#[cfg(all(test, feature = "vk"))]
+mod shader_tests {
+    use super::*;
+
+    // naga only sees these at runtime on the render thread; a typo would surface as a dead pass in game
+    #[test]
+    fn every_geo_shader_compiles() {
+        for (name, src) in [("GEO_VERT", with_fog(GEO_VERT)), ("geo_frag", geo_frag()),
+                            ("geo_frag_entity", geo_frag_entity()), ("SMAP_VERT", SMAP_VERT.to_string()),
+                            ("SMAP_FRAG", SMAP_FRAG.to_string()), ("MAT_VERT", MAT_VERT.to_string()),
+                            ("MAT_FRAG", material_frag()), ("MAT_SKIN_VERT", MAT_SKIN_VERT.to_string()),
+                            ("GMO_VERT", GMO_VERT.to_string()), ("GMO_SKIN_VERT", GMO_SKIN_VERT.to_string()),
+                            ("GMO_FRAG", overlay_frag())] {
+            assert!(compile_wgsl(&src).is_ok(), "{name} failed: {:?}", compile_wgsl(&src).err());
+        }
+    }
+
+    #[test]
+    fn material_push_matches_the_shader_block() {
+        // mat4 + 3 vec4, std430 push block: 112 bytes, under the 128 every device guarantees
+        assert_eq!(std::mem::size_of::<MatPush>(), 112);
+        assert_eq!(std::mem::size_of::<GmoPush>(), 128);
+    }
+}
+
+#[cfg(not(feature = "vk"))]
+pub unsafe fn set_texture_material(_ctx: &KenderVkCtx, _albedo: i64, _material: i64) {}

@@ -129,7 +129,7 @@ public class StatusEffectFactory {
                 FactoryUtils.capitalizeWords(id.getPath());
         KoperLib.VIRTUAL_PACK.addTranslation("effect." + id.getNamespace() + "." + id.getPath(), name);
 
-        KoperLib.LOGGER.info("StatusEffectFactory: Registered effect: " + idStr);
+        com.koper.koper_lib.core.KoperLog.detail(KoperLib.LOGGER, "StatusEffectFactory: Registered effect: " + idStr);
     }
 
     private static JsonObject collectEvents(JsonObject json) {

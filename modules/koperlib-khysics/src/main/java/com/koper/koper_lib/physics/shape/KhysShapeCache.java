@@ -1,6 +1,10 @@
 package com.koper.koper_lib.physics.shape;
 
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
+import com.mojang.math.OctahedralGroup;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -11,6 +15,7 @@ import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.shapes.CollisionContext;
+import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
 import java.util.List;
@@ -68,7 +73,9 @@ public final class KhysShapeCache {
                     a.maxX >= 0.999 && a.maxY >= 0.999 && a.maxZ >= 0.999)
                     return FULL_CUBE;
             }
-            return List.copyOf(aabbs);
+            List<AABB> boxes = List.copyOf(aabbs);
+            COLLISION_VOXELS.put(boxes, shape);
+            return boxes;
         } catch (Throwable t) {
             // Throwable not Exception — catches NoSuchMethodError etc too
             String key = state.getBlock().getClass().getSimpleName();
@@ -86,6 +93,7 @@ public final class KhysShapeCache {
 
     /** boxes for one block, sub-cell geometry from its local data included */
     public static List<AABB> get(BlockState state, net.minecraft.nbt.CompoundTag localData) {
+        if (com.koper.koper_lib.api.local.KoperLocalData.passable(localData)) return EMPTY;
         List<AABB> local = localCells(state, localData);
         return local != null ? local : get(state);
     }
@@ -94,12 +102,64 @@ public final class KhysShapeCache {
     public static VoxelShape voxel(BlockState state, net.minecraft.nbt.CompoundTag localData) {
         List<AABB> local = localCells(state, localData);
         if (local == null) return koperPickOutline(state);
+        // the crosshair asks this for every micro cell near it, every tick. rejoining up to 64 boxes each
+        // time was 15% of the render thread in a world with micro builds on bodies. same boxes, same shape
+        return collisionVoxel(local);
+    }
+
+    private static final Cache<List<AABB>, VoxelShape> COLLISION_VOXELS = CacheBuilder.newBuilder()
+        .weakKeys()
+        .maximumWeight(8192)
+        .weigher((List<AABB> boxes, VoxelShape shape) -> boxes.size())
+        .build();
+
+    public static VoxelShape collisionVoxel(List<AABB> boxes) {
+        if (boxes.isEmpty()) return net.minecraft.world.phys.shapes.Shapes.empty();
+        if (boxes == FULL_CUBE) return net.minecraft.world.phys.shapes.Shapes.block();
+        return COLLISION_VOXELS.asMap().computeIfAbsent(boxes, KhysShapeCache::joined);
+    }
+
+    private static final OctahedralGroup[][] GRID_ROTATIONS = new OctahedralGroup[6][6];
+    private static final Cache<List<AABB>, Map<OctahedralGroup, List<AABB>>> ROTATED_BOXES = CacheBuilder.newBuilder()
+        .weakKeys().maximumSize(4096).build();
+
+    static {
+        for (OctahedralGroup rotation : OctahedralGroup.values()) {
+            if (rotation.transformation().determinant() < 0) continue;
+            GRID_ROTATIONS[rotation.rotate(Direction.EAST).ordinal()][rotation.rotate(Direction.UP).ordinal()] = rotation;
+        }
+    }
+
+    /** Cardinal orientation of a body already known to be aligned with the world grid. */
+    public static OctahedralGroup gridRotation(float[] q) {
+        float x = q[0], y = q[1], z = q[2], w = q[3];
+        Direction east = Direction.getNearest(Math.round(1 - 2 * (y*y + z*z)), Math.round(2 * (x*y + w*z)),
+            Math.round(2 * (x*z - w*y)), Direction.EAST);
+        Direction up = Direction.getNearest(Math.round(2 * (x*y - w*z)), Math.round(1 - 2 * (x*x + z*z)),
+            Math.round(2 * (y*z + w*x)), Direction.UP);
+        OctahedralGroup rotation = GRID_ROTATIONS[east.ordinal()][up.ordinal()];
+        return rotation != null ? rotation : OctahedralGroup.IDENTITY;
+    }
+
+    public static List<AABB> inWorldAxes(List<AABB> boxes, OctahedralGroup rotation) {
+        if (rotation == OctahedralGroup.IDENTITY || boxes == FULL_CUBE || boxes.isEmpty()) return boxes;
+        return ROTATED_BOXES.asMap().computeIfAbsent(boxes, ignored -> new ConcurrentHashMap<>())
+            .computeIfAbsent(rotation, turn -> {
+                VoxelShape shape = Shapes.rotate(collisionVoxel(boxes), turn);
+                List<AABB> turned = List.copyOf(shape.toAabbs());
+                COLLISION_VOXELS.put(turned, shape);
+                return turned;
+            });
+    }
+
+    private static VoxelShape joined(List<AABB> boxes) {
         VoxelShape shape = net.minecraft.world.phys.shapes.Shapes.empty();
-        for (AABB box : local)
-            shape = net.minecraft.world.phys.shapes.Shapes.or(shape,
+        for (AABB box : boxes)
+            shape = net.minecraft.world.phys.shapes.Shapes.joinUnoptimized(shape,
                 net.minecraft.world.phys.shapes.Shapes.box(
-                    box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ));
-        return shape;
+                    box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ),
+                net.minecraft.world.phys.shapes.BooleanOp.OR);
+        return shape.optimize();
     }
 
     // an invisible technical block (suspension head plate etc) fell through to KGeoBook's full cube,
@@ -115,7 +175,29 @@ public final class KhysShapeCache {
                 // fine, old behaviour
             }
         }
-        return com.koper.koper_lib.api.core.KoperBlockShapes.shape(state);
+        VoxelShape model = com.koper.koper_lib.api.core.KoperBlockShapes.shape(state);
+        if (state == null || model != net.minecraft.world.phys.shapes.Shapes.block()) return model;
+        // no model spoke for this block, so the full cube above is only a default. a vanilla bell, lever,
+        // slab or torch picked as a full cube reports the cube's face and point: a bell hit "from above"
+        // never rings, a click on the air beside a torch counts. its own outline is what the world uses
+        return OWN_OUTLINES.computeIfAbsent(state, KhysShapeCache::ownOutline);
+    }
+
+    private static final Map<BlockState, VoxelShape> OWN_OUTLINES = new ConcurrentHashMap<>();
+
+    private static VoxelShape ownOutline(BlockState state) {
+        try {
+            VoxelShape own = state.getShape(net.minecraft.world.level.EmptyBlockGetter.INSTANCE,
+                net.minecraft.core.BlockPos.ZERO);
+            // a block with no outline at all stays reachable as a cube, or nobody could ever break it
+            return own.isEmpty() ? net.minecraft.world.phys.shapes.Shapes.block() : own;
+        } catch (RuntimeException wantsARealLevel) {
+            String key = state.getBlock().getClass().getSimpleName();
+            if (LOGGED_FALLBACKS.add("outline:" + key))
+                com.koper.koper_lib.coremod.KoperCore.LOGGER.error("[KhysShapeCache] {} cannot give its outline without a level, "
+                    + "it is picked as a full cube on bodies: {}", state, wantsARealLevel.toString());
+            return net.minecraft.world.phys.shapes.Shapes.block();
+        }
     }
 
     // null = nothing sub-cell here, caller falls back to the state shape
@@ -153,6 +235,8 @@ public final class KhysShapeCache {
     public static void invalidate() {
         CACHE.clear();
         LOCAL_CACHE.clear();
+        COLLISION_VOXELS.invalidateAll();
+        OWN_OUTLINES.clear();
         LOGGED_FALLBACKS.clear();
     }
 }

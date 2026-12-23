@@ -17,6 +17,10 @@ public class KuiResultSlot extends Slot {
     @Override
     public boolean mayPlace(ItemStack stack) { return false; }
 
+    // another player on the same block may have used the inputs up since the preview was drawn
+    @Override
+    public boolean mayPickup(Player player) { return menu.canTakeResult(); }
+
     @Override
     public void onTake(Player player, ItemStack taken) {
         menu.onResultTaken(player);

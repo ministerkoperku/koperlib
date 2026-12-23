@@ -88,7 +88,7 @@ Fields shared by every element:
 
 ## Element types
 
-**`label`** text. Uses `text` and `color`. With a `w` set it also takes `align`: `left`, `center` or `right`. Labels do not wrap, so long text has to be split into several labels. Text that does not fit is shortened at the last whole word with `...`, and hovering it shows the whole text. List rows, buttons and toggles shorten the same way.
+**`label`** text. Without an explicit `color`, text follows the active theme. Set `role: "muted"` for secondary text or `role: "accent"` for section headings; an explicit `color` overrides the role. With a `w` set it also takes `align`: `left`, `center` or `right`. Labels do not wrap, so long text has to be split into several labels. Text that does not fit is shortened at the last whole word with `...`, and hovering it shows the whole text. List rows, buttons and toggles shorten the same way.
 
 **`panel`** a filled background rectangle. Draw it first, since elements render in file order. Set `color` and it uses that instead of the theme grey, which is how pages, cards and sections read as separate things.
 
@@ -96,7 +96,7 @@ Fields shared by every element:
 
 **`image`** a texture. `frames` is a list of texture ids and `fps` the frame rate, so an image can animate.
 
-**`button`** clickable. Set `craft: true` to make it attempt a recipe, otherwise it fires an event to the pack script. `color` tints the face and the hover shade is derived from it, so a green Save and a red Delete take one field each.
+**`button`** clickable. Set `craft: true` to make it attempt a recipe, otherwise it fires an event to the pack script. `color` tints the face and the hover shade is derived from it, so a green Save and a red Delete take one field each. With `hide_empty: true` the button is neither drawn nor clickable while its text is empty, for rows a script fills in later.
 
 **`toggle`** on and off. `checked` sets the starting state.
 
@@ -106,7 +106,14 @@ Fields shared by every element:
 
 **`input`** a text field, with `placeholder` for the empty hint. The current contents are in `inputText`. It reports its text when the player presses Enter or Esc or leaves the field. Set `live: true` (or `KuiJson.liveInput` in Java) to report on every keystroke instead, for search boxes that filter while typing.
 
-**`progress`** a bar. `value` from 0 to 1. Set `anim: "auto"` with an `fps` to have it fill by itself over that many seconds.
+**`progress`** a bar. `value` from 0 to 1. Set `anim: "auto"` with an `fps` to have it fill by itself over that many seconds. A bar taller than it is wide fills from the bottom, like a tank, and `color` sets the fill.
+
+`style` changes how the bar is filled:
+
+* `"fluid"` fills it with the block atlas texture named by `fluid`, for example `"fluid": "mechanics_dream:block/gasoline_still"`. `KuiPoke.fluid(player, widget, texture)` swaps the texture while the page is open. The texture is tiled at 16 GUI pixels and keeps the animation it has in the world; a soft line glints on the surface. A texture missing from the atlas logs an error once and the bar is drawn plain.
+* `"battery"` draws a battery with a nub and its charge in cells: green above half, yellow above a fifth, red below, blinking under 15 %.
+
+Textures baked by the KUI baker keep the plain bar for both.
 
 **`slot`** one item slot.
 

@@ -50,3 +50,15 @@ build_output.txt
 # per-module dev runs (worlds, logs)
 modules/*/run/
 modules/*/logs/
+/engine/*.log
+
+# Local optional integration artifact
+/libs/create-fly-26.3-6.0.9-1.jar
+/libs/greenmarine-api.jar
+/libs/create-fly-26.3-6.0.9-3.jar
+/engine/koperlib-khysics/koperlib_khys_slow.log
+/branding/icons/generate_icons.py
+
+# cc-crate probe leftovers from cross builds
+engine/**/*.o
+/branding/banners/study/

@@ -1,5 +1,6 @@
 package com.koper.koper_lib.kender;
 
+import com.koper.koper_lib.physics.scope.KhysScope;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
@@ -16,6 +17,9 @@ import org.joml.Vector3f;
 // if the player is looking at a physics block closer than any vanilla block, we store the hit
 // PhysicsPlaceMixin reads this to intercept right-click-to-place
 public final class KenderTargeting {
+    /** One canonical picked cell. A null block entity is an authoritative answer for that cell. */
+    public record TargetCell(long body, BlockPos local, BlockState state,
+                             net.minecraft.world.level.block.entity.BlockEntity blockEntity) {}
 
     public record PhysHit(
         long  kontraId,
@@ -55,7 +59,7 @@ public final class KenderTargeting {
     private static volatile PhysHit current = null;
     // the world cell we last forced onto mc.hitResult — lets us recognise OUR phantom in the distance
     // gate without the lossy getClientBlockStateAt round-trip (which misses on rotated kontras → flicker)
-    private static volatile BlockPos lastSetPos = null;
+    private static volatile BlockHitResult projectedHit;
 
     // scratch — client tick is single-threaded, zero allocation per block per frame
     private static final Quaternionf SCRATCH_Q    = new Quaternionf();
@@ -73,7 +77,17 @@ public final class KenderTargeting {
     public static boolean isTargeting() { return current != null; }
 
     public static PhysHit refreshHit(Minecraft mc) {
-        update(mc);
+        HitResult original = mc.hitResult;
+        boolean projection = original instanceof BlockHitResult block && block.getType() == HitResult.Type.BLOCK
+            && mc.level != null && (block == projectedHit || KhysScope.CLIENT_BLOCK_LOOKUP_BYPASS.call(
+                () -> mc.level.getBlockState(block.getBlockPos()).isAir()));
+        update(mc, projection);
+        if (current == null && projection && mc.player != null) {
+            var player = mc.player;
+            Vec3 eye = player.getEyePosition().add(tickRideOffset(player));
+            mc.hitResult = clipRealWorld(player, eye, player.blockInteractionRange());
+            projectedHit = null;
+        }
         return current;
     }
 
@@ -81,13 +95,20 @@ public final class KenderTargeting {
     // mining/crack hits the right block. wbp rounding can re-derive a neighbour otherwise → dirt mines
     // at stone speed, or the cell maps to air and the block acts like you're hitting nothing.
     public static BlockState targetedState() {
+        TargetCell cell = targetedCell();
+        return cell == null ? null : cell.state();
+    }
+
+    public static TargetCell targetedCell() {
         PhysHit h = current;
         if (h == null) return null;
         KenderClientState.KontraRenderData k = KenderClientState.getById(h.kontraId());
         if (k == null) return null;
-        int idx = h.blockIndex();
-        if (idx < 0 || idx >= k.states.length) return null;
-        return k.states[idx];
+        BlockPos local = h.localPos();
+        BlockState state = k.localMap.get(local);
+        if (state == null) return null;
+        var entity = KenderClientState.ownedBlockEntity(k, local);
+        return new TargetCell(k.id, local, state, entity);
     }
 
     public static KenderClientState.KontraRenderData targetedGrid() {
@@ -104,7 +125,7 @@ public final class KenderTargeting {
 
     public static boolean targetsProjected(BlockPos pos, BlockState state) {
         PhysHit hit = current;
-        if (hit == null || !pos.equals(lastSetPos)) return false;
+        if (hit == null || projectedHit == null || !pos.equals(projectedHit.getBlockPos())) return false;
         BlockState targeted = targetedState();
         return targeted != null && (state == null || targeted.getBlock() == state.getBlock());
     }
@@ -125,6 +146,8 @@ public final class KenderTargeting {
             && bucket.getContent() == net.minecraft.world.level.material.Fluids.EMPTY;
     }
 
+    private static final Vector3f CAMERA_OFF = new Vector3f();
+
     public static BlockHitResult cameraClip(Vec3 from, Vec3 to, float currentBestDistance) {
         if (KenderClientState.isEmpty()) return null;
         Vec3 delta = to.subtract(from);
@@ -143,11 +166,21 @@ public final class KenderTargeting {
             Quaternionf q = new Quaternionf(rr[0], rr[1], rr[2], rr[3]);
             Quaternionf qi = new Quaternionf(q).conjugate();
 
-            int blockCount = k.offsets.length / 3;
-            for (int i = 0; i < blockCount; i++) {
-                Vector3f off = new Vector3f(k.offsets[i*3], k.offsets[i*3+1], k.offsets[i*3+2]);
+            int[] near = cellsAlongRay(k, new Vector3f((float)(from.x - px), (float)(from.y - py), (float)(from.z - pz)),
+                new Vector3f((float)dir.x, (float)dir.y, (float)dir.z), qi, best);
+            int blockCount = near != null ? near.length : k.offsets.length / 3;
+            for (int walk = 0; walk < blockCount; walk++) {
+                int i = near != null ? near[walk] : walk;
+                Vector3f off = CAMERA_OFF.set(k.offsets[i*3], k.offsets[i*3+1], k.offsets[i*3+2]);
                 q.transform(off);
                 double bx = px + off.x, by = py + off.y, bz = pz + off.z;
+                // only blocks near the ray: the camera asks this several times a frame, and testing every
+                // block's shape of a whole ship in view took three quarters of the frame (owner 2026-11-20,
+                // machine camera 105 fps). 1.8 blocks covers a shape poking out of its cell
+                double cx = bx - from.x, cy = by - from.y, cz = bz - from.z;
+                double along = Math.clamp(cx * dir.x + cy * dir.y + cz * dir.z, 0.0, best);
+                double ox = cx - dir.x * along, oy = cy - dir.y * along, oz = cz - dir.z * along;
+                if (ox * ox + oy * oy + oz * oz > 1.8 * 1.8) continue;
 
                 Vector3f lo = new Vector3f((float)(from.x - bx), (float)(from.y - by), (float)(from.z - bz));
                 Vector3f ld = new Vector3f((float)dir.x, (float)dir.y, (float)dir.z);
@@ -179,8 +212,37 @@ public final class KenderTargeting {
         return bestHit;
     }
 
+    // the aim has to use the body pose of the same tick the player stands in. body poses step forward at the
+    // START of the client tick, clicks are handled before entities move and this update runs after: so a
+    // click sees last tick's player against this tick's body, the update sees both in this tick. mixing
+    // them (or the frame-interpolated pose) put a flying plane's blocks a tick of travel off where they
+    // are drawn: the lever answered two blocks in front of itself, the controller behind it took its clicks
+    private static float[] tickPos(KenderClientState.KontraRenderData k) { return KenderClientState.phasePos(k); }
+    private static float[] tickRot(KenderClientState.KontraRenderData k) { return KenderClientState.phaseRot(k); }
+
+    // where a seated rider's eye is in the same tick: the seat on its body plus the riding point.
+    // anyone else's entity position already is in that tick
+    private static Vec3 tickRideOffset(LocalPlayer player) {
+        if (!(player.getVehicle() instanceof com.koper.koper_lib.physics.KontraSeat seat)) return Vec3.ZERO;
+        KenderClientState.KontraRenderData k = KenderClientState.getById(seat.kontraId());
+        if (k == null) return Vec3.ZERO;
+        float[] p = tickPos(k), r = tickRot(k);
+        if (p == null || r == null) return Vec3.ZERO;
+        float[] l = seat.localPos();
+        Vector3f w = new Quaternionf(r[0], r[1], r[2], r[3]).transform(new Vector3f(l[0], l[1], l[2]));
+        // minus the rider's own attachment point, the same as the camera (KontraRideClient.renderRideOffset).
+        // without it the aim started 0.6 above the eye the rider looks from: seated, the crosshair on a
+        // panel right in front of the seat picked nothing and no click reached it (owner 2026-12-03)
+        Vec3 attach = seat.getPassengerRidingPosition(player).subtract(seat.position())
+            .subtract(player.getVehicleAttachmentPoint(seat));
+        Vec3 off = new Vec3(p[0] + w.x + attach.x - player.getX(), p[1] + w.y + attach.y - player.getY(), p[2] + w.z + attach.z - player.getZ());
+        return com.koper.koper_lib.physics.KontraFrame.finite(off) && off.lengthSqr() < 64.0 ? off : Vec3.ZERO;
+    }
+
     public static void init() {
+        ClientTickEvents.START_CLIENT_TICK.register(mc -> KenderClientState.entitiesMoved = false);
         ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+            KenderClientState.entitiesMoved = true;
             // track right-click key transitions for placement cooldown bypass
             boolean rightDown = mc.options != null && mc.options.keyUse.isDown();
             freshRightClick = rightDown && !prevRightDown;
@@ -189,7 +251,18 @@ public final class KenderTargeting {
         });
     }
 
+    private static BlockHitResult clipRealWorld(LocalPlayer player, Vec3 eye, double reach) {
+        Vec3 end = eye.add(player.getLookAngle().scale(reach));
+        return KhysScope.CLIENT_BLOCK_LOOKUP_BYPASS.call(() -> player.level().clip(
+            new net.minecraft.world.level.ClipContext(eye, end, net.minecraft.world.level.ClipContext.Block.OUTLINE,
+                net.minecraft.world.level.ClipContext.Fluid.NONE, player)));
+    }
+
     private static void update(Minecraft mc) {
+        update(mc, false);
+    }
+
+    private static void update(Minecraft mc, boolean projection) {
         current = null;
         if (KenderClientState.isEmpty()) return;
 
@@ -201,23 +274,19 @@ public final class KenderTargeting {
         if (held.getItem().toString().contains("wand") || held.getItem().toString().contains("selection")) return;
 
         float vanillaDist = Float.MAX_VALUE;
-        Vec3 rideOffset=KontraRideClient.renderRideOffset(player,1);
+        Vec3 rideOffset=tickRideOffset(player);
         Vec3 eye=player.getEyePosition().add(rideOffset);
+        double reach = player.blockInteractionRange();
         if(rideOffset.lengthSqr()>1.0e-12) {
             // Both static occlusion and hull selection must start in the rendered rider frame.
-            com.koper.koper_lib.physics.KoperPhys.CLIENT_BLOCK_LOOKUP_BYPASS.set(true);
-            try {
-                var real=player.level().clip(new net.minecraft.world.level.ClipContext(
-                    eye,eye.add(player.getLookAngle().scale(5.0)),net.minecraft.world.level.ClipContext.Block.OUTLINE,
-                    net.minecraft.world.level.ClipContext.Fluid.NONE,player));
-                if(real.getType()!=HitResult.Type.MISS) vanillaDist=(float)real.getLocation().distanceTo(eye);
-            } finally {com.koper.koper_lib.physics.KoperPhys.CLIENT_BLOCK_LOOKUP_BYPASS.set(false);}
+            var real = clipRealWorld(player, eye, reach);
+            if (real.getType() != HitResult.Type.MISS) vanillaDist = (float) real.getLocation().distanceTo(eye);
         } else if (mc.hitResult != null && mc.hitResult.getType() != HitResult.Type.MISS) {
             // if vanilla is already seeing a physics block (via ClientLevelAccessMixin),
             // don't use its distance as the OBB upper limit — otherwise OBB hits the same
-            // block at the same distance and gets rejected (t >= vanillaDist - 0.05)
+            // block at the same distance and gets rejected by the static occlusion check
             boolean vanillaHitsPhysBlock = mc.hitResult instanceof BlockHitResult bhr
-                && (bhr.getBlockPos().equals(lastSetPos)
+                && (projection || bhr == projectedHit
                     || KenderClientState.getClientBlockStateAt(bhr.getBlockPos()) != null);
             if (!vanillaHitsPhysBlock) {
                 Vec3 loc = mc.hitResult.getLocation();
@@ -231,47 +300,43 @@ public final class KenderTargeting {
                 // server breaks the static block that was actually in the way, and never tells the
                 // client about a block it believes it never touched.
                 // so: ask the world again with the projection switched off and cap on that.
-                com.koper.koper_lib.physics.KoperPhys.CLIENT_BLOCK_LOOKUP_BYPASS.set(true);
-                try {
-                    Vec3 end = eye.add(player.getLookAngle().scale(5.0));
-                    HitResult real = player.level().clip(new net.minecraft.world.level.ClipContext(
-                        eye, end, net.minecraft.world.level.ClipContext.Block.OUTLINE,
-                        net.minecraft.world.level.ClipContext.Fluid.NONE, player));
-                    // only a real block in a DIFFERENT, nearer cell may veto the obb. when the
-                    // real hit is the same cell we project into they are the same surface —
-                    // a lowered lift plate shares its cell with the lift foot, and capping there
-                    // stopped you aiming at the plate at all
-                    if (real instanceof BlockHitResult realBlock
-                            && real.getType() != HitResult.Type.MISS
-                            && !(mc.hitResult instanceof BlockHitResult aimed
-                                 && realBlock.getBlockPos().equals(aimed.getBlockPos())))
-                        vanillaDist = (float) real.getLocation().distanceTo(eye);
-                } finally {
-                    com.koper.koper_lib.physics.KoperPhys.CLIENT_BLOCK_LOOKUP_BYPASS.set(false);
-                }
+                BlockHitResult real = clipRealWorld(player, eye, reach);
+                // A parked lift plate can share the exact cell of its real foot.
+                if (real.getType() != HitResult.Type.MISS
+                        && !(mc.hitResult instanceof BlockHitResult aimed
+                             && real.getBlockPos().equals(aimed.getBlockPos())))
+                    vanillaDist = (float) real.getLocation().distanceTo(eye);
             }
         }
 
         Vec3  look = player.getLookAngle();
-        float best = Math.min(5.0f, vanillaDist - 0.05f);
+        float best = Math.min((float)reach, vanillaDist - 1.0e-4f);
+        seatedAim = player.getVehicle() instanceof com.koper.koper_lib.physics.KontraSeat;
         PhysHit bestHit = null;
         long nowNs = System.nanoTime();
 
         for (KenderClientState.KontraRenderData k : KenderClientState.all()) {
-            float[] cp = KenderClientState.renderPos(k, nowNs);
-            float[] cr = KenderClientState.renderRot(k, nowNs);
+            float[] cp = tickPos(k);
+            float[] cr = tickRot(k);
             if (cp == null || cr == null) continue;
             SCRATCH_Q.set(cr[0], cr[1], cr[2], cr[3]);
             SCRATCH_QINV.set(cr[0], cr[1], cr[2], cr[3]).conjugate();
 
-            int blockCount = k.offsets.length / 3;
-            for (int i = 0; i < blockCount; i++) {
+            int[] near = cellsAlongRay(k, new Vector3f((float)(eye.x - cp[0]), (float)(eye.y - cp[1]), (float)(eye.z - cp[2])),
+                new Vector3f((float)look.x, (float)look.y, (float)look.z), SCRATCH_QINV, best);
+            int blockCount = near != null ? near.length : k.offsets.length / 3;
+            for (int walk = 0; walk < blockCount; walk++) {
+                int i = near != null ? near[walk] : walk;
                 SCRATCH_OFF.set(k.offsets[i*3], k.offsets[i*3+1], k.offsets[i*3+2]);
                 SCRATCH_Q.transform(SCRATCH_OFF);
                 double bx = cp[0] + SCRATCH_OFF.x, by = cp[1] + SCRATCH_OFF.y, bz = cp[2] + SCRATCH_OFF.z;
 
                 // ray to local block space
                 SCRATCH_LO.set((float)(eye.x - bx), (float)(eye.y - by), (float)(eye.z - bz));
+                // a block out of reach cannot be hit; checked before its shape, which for a micro cell is
+                // rebuilt from its data. a 1000 block ship in view cost milliseconds every tick (owner
+                // 2026-11-20: 1100 fps alone, 150 near a flying ship). 1.8 covers a shape poking out of its cell
+                if (SCRATCH_LO.lengthSquared() > (best + 1.8f) * (best + 1.8f)) continue;
                 SCRATCH_LD.set((float)look.x, (float)look.y, (float)look.z);
                 SCRATCH_QINV.transform(SCRATCH_LO);
                 SCRATCH_QINV.transform(SCRATCH_LD);
@@ -291,15 +356,20 @@ public final class KenderTargeting {
                             k.states[i], k.localData.get(localPos)));
                 float t = shapeHit != null ? shapeHit.distance() : -1f;
                 if (t < 0 || t >= best) continue;
-                best = t;
 
                 float hx = SCRATCH_LO.x + SCRATCH_LD.x * t;
                 float hy = SCRATCH_LO.y + SCRATCH_LD.y * t;
                 float hz = SCRATCH_LO.z + SCRATCH_LD.z * t;
+                if (k.states[i].getBlock() instanceof com.koper.koper_lib.api.core.KoperStateShape pick
+                        && pick.koperPickGivesWay(k.states[i])) {
+                    var reached = new net.minecraft.core.BlockPos(lx + Math.round(hx), ly + Math.round(hy), lz + Math.round(hz));
+                    if (!reached.equals(localPos) && k.localMap.containsKey(reached)) continue;
+                }
                 float[] localFace = shapeHit != null ? shapeHit.face() : dominantAxis(hx, hy, hz);
 
                 // use raw float offsets so placed block renders at correct world position
                 // (rounded integers shift by 0.5 on even-sized kontraktions where offsets are ±0.5)
+                best = t;
                 float newOx = k.offsets[i*3]     + localFace[0];
                 float newOy = k.offsets[i*3 + 1] + localFace[1];
                 float newOz = k.offsets[i*3 + 2] + localFace[2];
@@ -307,18 +377,18 @@ public final class KenderTargeting {
             }
         }
 
+        seatedAim = false;
         current = bestHit;
 
         // override mc.hitResult so vanilla draws outline + crack stages + mining sound automatically
         // ClientLevelAccessMixin returns physics block state at worldBlockPos so everything just works
-        lastSetPos = null;
         if (bestHit != null) {
             KenderClientState.KontraRenderData bestK = KenderClientState.getById(bestHit.kontraId());
             if (bestK != null) {
                 int idx = bestHit.blockIndex();
                 if (idx * 3 + 2 < bestK.offsets.length) {
-                    float[] bp = KenderClientState.renderPos(bestK, nowNs);
-                    float[] br = KenderClientState.renderRot(bestK, nowNs);
+                    float[] bp = tickPos(bestK);
+                    float[] br = tickRot(bestK);
                     if (bp == null || br == null) return;
                     Quaternionf bq = new Quaternionf(br[0], br[1], br[2], br[3]);
                     // block world center
@@ -338,14 +408,44 @@ public final class KenderTargeting {
                     bq.transform(fOff);
                     Direction face = Direction.getNearest(new net.minecraft.core.Vec3i(
                         Math.round(fOff.x), Math.round(fOff.y), Math.round(fOff.z)), Direction.UP);
-                    mc.hitResult = new BlockHitResult(eye.add(look.scale(bestHit.dist())), face, wbp, false);
-                    lastSetPos = wbp;
+                    projectedHit = new BlockHitResult(eye.add(look.scale(bestHit.dist())), face, wbp, false);
+                    mc.hitResult = projectedHit;
                 }
             }
         }
     }
 
     // Kay-Kajiya slab test vs unit cube [-0.5, 0.5]^3 centered at origin
+    // a ray reaches a few blocks, and testing it against all 200 000 of a titan's blocks every tick took
+    // more than rendering the titan. walks the cells the ray passes, one cell of slack on every side for
+    // shapes that stick out. null = small body, test everything like always
+    private static final int RAY_WALK_MIN_BLOCKS = 2048;
+    private static final Vector3f RAY_ORIGIN = new Vector3f(), RAY_DIRECTION = new Vector3f();
+    private static final net.minecraft.core.BlockPos.MutableBlockPos RAY_CELL = new net.minecraft.core.BlockPos.MutableBlockPos();
+
+    private static int[] cellsAlongRay(KenderClientState.KontraRenderData k, Vector3f originRelative, Vector3f direction,
+                                       Quaternionf inverse, float reach) {
+        if (k.states.length < RAY_WALK_MIN_BLOCKS) return null;
+        inverse.transform(RAY_ORIGIN.set(originRelative));
+        inverse.transform(RAY_DIRECTION.set(direction));
+        float shiftX = k.offsets[0] - k.locals[0], shiftY = k.offsets[1] - k.locals[1], shiftZ = k.offsets[2] - k.locals[2];
+        it.unimi.dsi.fastutil.ints.IntLinkedOpenHashSet found = new it.unimi.dsi.fastutil.ints.IntLinkedOpenHashSet();
+        long lastCentre = Long.MIN_VALUE;
+        for (float t = 0f; t <= reach + 0.5f; t += 0.5f) {
+            int cx = Math.round(RAY_ORIGIN.x + RAY_DIRECTION.x * t - shiftX);
+            int cy = Math.round(RAY_ORIGIN.y + RAY_DIRECTION.y * t - shiftY);
+            int cz = Math.round(RAY_ORIGIN.z + RAY_DIRECTION.z * t - shiftZ);
+            long centre = net.minecraft.core.BlockPos.asLong(cx, cy, cz);
+            if (centre == lastCentre) continue;
+            lastCentre = centre;
+            for (int dx = -1; dx <= 1; dx++) for (int dy = -1; dy <= 1; dy++) for (int dz = -1; dz <= 1; dz++) {
+                Integer index = k.indicesByLocal.get(RAY_CELL.set(cx + dx, cy + dy, cz + dz));
+                if (index != null) found.add((int)index);
+            }
+        }
+        return found.toIntArray();
+    }
+
     private static float slabTest(Vector3f o, Vector3f d) {
         return slabTest(o, d, -0.5f, -0.5f, -0.5f, 0.5f, 0.5f, 0.5f);
     }
@@ -362,8 +462,15 @@ public final class KenderTargeting {
         float tmin = Math.max(Math.max(Math.min(t1,t2), Math.min(t3,t4)), Math.min(t5,t6));
         float tmax = Math.min(Math.min(Math.max(t1,t2), Math.max(t3,t4)), Math.max(t5,t6));
         if (tmax < 0 || tmin > tmax) return -1f;
+        if (tmin < 0f && seatedAim) return -1f;
         return tmin < 0f ? tmax : tmin;
     }
+
+    // a seated rider's head pokes into the build around the seat (a wing over the cockpit, a roof): the
+    // camera sees through those faces from inside, but a ray starting in a box hit its far side, so that
+    // block took every click and the panel in front of the seat could not be used (owner 2026-12-03,
+    // omni seat-panel). while seated, what the eye is inside of does not catch the aim
+    private static boolean seatedAim;
 
     private record ShapeHit(float distance, float[] face) {}
 

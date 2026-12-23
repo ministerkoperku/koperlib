@@ -68,9 +68,17 @@ public final class KoperModuleNative {
 
     public MethodHandle function(String name, FunctionDescriptor descriptor) {
         if (lookup == null) return null;
-        return functions.computeIfAbsent(name, ignored -> lookup.find(name)
-            .map(symbol -> LINKER.downcallHandle(symbol, descriptor)).orElse(null));
+        MethodHandle cached = functions.get(name);
+        if (cached == null) {
+            // a missing export is remembered too: computeIfAbsent never stores null, so an old native
+            // without e.g. upload_section_shaped got a fresh dlsym on every single call
+            cached = functions.computeIfAbsent(name, ignored -> lookup.find(name)
+                .map(symbol -> LINKER.downcallHandle(symbol, descriptor)).orElse(MISSING));
+        }
+        return cached == MISSING ? null : cached;
     }
+
+    private static final MethodHandle MISSING = java.lang.invoke.MethodHandles.identity(Object.class);
 
     private static Path findLibrary(String name) {
         for (String directory : System.getProperty("java.library.path", "")

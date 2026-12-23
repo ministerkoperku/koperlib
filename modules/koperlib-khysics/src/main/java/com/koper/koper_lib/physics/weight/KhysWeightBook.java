@@ -54,7 +54,7 @@ public final class KhysWeightBook {
             float mass = (float) weigher.weigh(s, props.mass());
             return new KhysBlockProps(mass, props.friction(), props.restitution(), props.fragilityImpulse(),
                 props.buoyancyVolume(), props.aero(), props.dragCoeff(), props.liftCoeff(),
-                props.balloonLift(), props.wheel(), props.propellerCoefficient());
+                props.balloonLift(), props.wheel(), props.propellerCoefficient(), props.wheelRadius());
         });
     }
 
@@ -119,16 +119,27 @@ public final class KhysWeightBook {
                 if (id != null) EXACT.put(id, props);
             }
         } catch (Exception e) {
-            com.koper.koper_lib.coremod.KoperCore.LOGGER.warn("[KhysWeightBook] Failed to parse {}: {}", file.getFileName(), e.getMessage());
+            com.koper.koper_lib.coremod.KoperCore.LOGGER.error("[KhysWeightBook] {} is ignored, its block keeps derived physics: {}", file, e.toString());
         }
     }
 
     private static KhysBlockProps parseProps(JsonObject json) {
         float mass         = getFloat(json, "mass",              KhysBlockProps.DEFAULT.mass());
-        float friction     = getFloat(json, "friction",          KhysBlockProps.DEFAULT.friction());
-        float restitution  = getFloat(json, "restitution",       KhysBlockProps.DEFAULT.restitution());
+        // NaN = the pack did not say, resolve() takes the block's own vanilla surface (ice slides)
+        float friction     = getFloat(json, "friction",          Float.NaN);
+        float restitution  = getFloat(json, "restitution",       Float.NaN);
         float fragility    = getFloat(json, "fragility_impulse", KhysBlockProps.DEFAULT.fragilityImpulse());
-        float buoyancy     = getFloat(json, "buoyancy_volume",   KhysBlockProps.DEFAULT.buoyancyVolume());
+        // water displaced, in the same units as mass: more than the mass floats. "buoyancy_volume" says it
+        // outright, "density" (water = 1) says it the way people think about materials, and with neither
+        // the block's own material decides in resolve(), because a tag entry has no single block here.
+        // the old fallback of 1.0 sank every pack block heavier than one vanilla block, wood included
+        float buoyancy     = Float.NaN;
+        if (json.has("buoyancy_volume")) buoyancy = json.get("buoyancy_volume").getAsFloat();
+        else if (json.has("density")) {
+            float density = json.get("density").getAsFloat();
+            if (!(density > 0f) || !Float.isFinite(density)) throw new IllegalArgumentException("bad \"density\": " + density);
+            buoyancy = mass / density;
+        }
         float drag         = getFloat(json, "drag",              KhysBlockProps.DEFAULT.dragCoeff());
         float lift         = getFloat(json, "lift",              KhysBlockProps.DEFAULT.liftCoeff());
         float propeller    = getFloat(json, "propeller", lift);
@@ -136,7 +147,8 @@ public final class KhysWeightBook {
         // aero defaults on when the pack gives this block a wing (lift) or balloon — else opt in with "aero": true
         boolean aero       = json.has("aero") ? json.get("aero").getAsBoolean() : (lift > 0f || propeller > 0f || balloon > 0f);
         boolean wheel      = json.has("wheel") && json.get("wheel").getAsBoolean();
-        return new KhysBlockProps(mass, friction, restitution, fragility, buoyancy, aero, drag, lift, balloon, wheel, propeller);
+        float wheelRadius  = json.has("wheel_radius") ? json.get("wheel_radius").getAsFloat() : 0f;
+        return new KhysBlockProps(mass, friction, restitution, fragility, buoyancy, aero, drag, lift, balloon, wheel, propeller, wheelRadius);
     }
 
     private static float getFloat(JsonObject json, String key, float fallback) {
@@ -177,10 +189,29 @@ public final class KhysWeightBook {
 
         float resistance = block.getExplosionResistance();
         if (resistance > 0.0f)
-            return new Source("derived from blast resistance",
-                String.format("resistance=%.2f - no pack entry for this block", resistance));
+            {
+                var density = KhysBlockDensity.of(state);
+                return new Source("derived: mass from blast resistance, buoyancy from density",
+                    String.format(java.util.Locale.ROOT, "resistance=%.2f, density %.2f (%s) - no pack entry for this block",
+                        resistance, density.value(), density.from()));
+            }
 
         return new Source("default", "nothing matched, and the block has no blast resistance");
+    }
+
+    // a pack entry that named neither "buoyancy_volume" nor "density" carries NaN up to here
+    // and one that named no "friction" / "restitution" carries NaN for those: the block's own surface
+    private static KhysBlockProps withVolume(KhysBlockProps props, BlockState state) {
+        boolean noVolume = Float.isNaN(props.buoyancyVolume());
+        boolean noSurface = Float.isNaN(props.friction()) || Float.isNaN(props.restitution());
+        if (!noVolume && !noSurface) return props;
+        return new KhysBlockProps(props.mass(),
+            Float.isNaN(props.friction()) ? KhysBlockSurface.friction(state) : props.friction(),
+            Float.isNaN(props.restitution()) ? KhysBlockSurface.restitution(state) : props.restitution(),
+            props.fragilityImpulse(),
+            noVolume ? props.mass() / KhysBlockDensity.of(state).value() : props.buoyancyVolume(),
+            props.aero(), props.dragCoeff(), props.liftCoeff(),
+            props.balloonLift(), props.wheel(), props.propellerCoefficient(), props.wheelRadius());
     }
 
     private static KhysBlockProps resolve(BlockState state) {
@@ -190,7 +221,7 @@ public final class KhysWeightBook {
         // 1. exact block id match
         if (id != null) {
             KhysBlockProps exact = EXACT.get(id);
-            if (exact != null) return exact;
+            if (exact != null) return withVolume(exact, state);
         }
 
         // 2. block tag matches (iterate registered tags)
@@ -198,7 +229,7 @@ public final class KhysWeightBook {
             Identifier tagId = Identifier.tryParse(tagEntry.getKey());
             if (tagId == null) continue;
             TagKey<Block> tag = TagKey.create(Registries.BLOCK, tagId);
-            if (block.defaultBlockState().is(tag)) return tagEntry.getValue();
+            if (block.defaultBlockState().is(tag)) return withVolume(tagEntry.getValue(), state);
         }
 
         // 3. built-in koperlib tags — aero tags resolved FIRST so a block in both #light and #wing
@@ -221,16 +252,23 @@ public final class KhysWeightBook {
         float res = block.getExplosionResistance();
         if (res > 0.0f) {
             float derivedMass = Math.max(0.1f, Math.min(15.0f, 0.5f + res * 0.01f));
-            // derived masses all land ~0.5-0.75 so density alone can't split wood from stone in
-            // water. shrink the displaced volume with resistance instead: wood(3)→0.76 floats,
-            // stone(6)→0.37 sinks, obsidian→0.3 brick. packs override via buoyancy_volume anyway
-            float derivedVol = Math.max(0.3f, Math.min(1.0f, 1.15f - res * 0.13f));
-            return new KhysBlockProps(derivedMass, KhysBlockProps.DEFAULT.friction(),
-                KhysBlockProps.DEFAULT.restitution(), KhysBlockProps.DEFAULT.fragilityImpulse(),
+            // floating comes from the block's density, read from its properties (KhysBlockDensity): the
+            // water it displaces is its mass over that density, at most a whole block. the mass stays as it
+            // was, machines keep their balance. blast resistance alone sank modded wood with a stone-like
+            // resistance (owner, KL-119). packs override via buoyancy_volume anyway
+            float density = KhysBlockDensity.of(state).value();
+            float derivedVol = Math.max(0.02f, Math.min(1.0f, derivedMass / density));
+            return new KhysBlockProps(derivedMass, KhysBlockSurface.friction(state),
+                KhysBlockSurface.restitution(state), KhysBlockProps.DEFAULT.fragilityImpulse(),
                 derivedVol, false, KhysBlockProps.DEFAULT.dragCoeff(),
                 KhysBlockProps.DEFAULT.liftCoeff(), KhysBlockProps.DEFAULT.balloonLift(), false);
         }
 
-        return KhysBlockProps.DEFAULT;
+        float friction = KhysBlockSurface.friction(state), restitution = KhysBlockSurface.restitution(state);
+        if (friction == KhysBlockProps.DEFAULT.friction() && restitution == KhysBlockProps.DEFAULT.restitution())
+            return KhysBlockProps.DEFAULT;
+        KhysBlockProps d = KhysBlockProps.DEFAULT;
+        return new KhysBlockProps(d.mass(), friction, restitution, d.fragilityImpulse(), d.buoyancyVolume(),
+            d.aero(), d.dragCoeff(), d.liftCoeff(), d.balloonLift(), d.wheel());
     }
 }

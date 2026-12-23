@@ -25,7 +25,8 @@ public class FullPackLoader {
     // embedded packs that have been auto-copied from mod JARs; persisted so we detect user deletion
     private static final Set<String> AUTO_INSTALLED_EMBEDDED = new LinkedHashSet<>();
 
-    private static final Path CACHE_DIR = KoperLibDirectories.FULLPACKS.resolve(".cache");
+    // asked when used: reading pack metadata needs no game directory, and unit tests have none
+    private static Path cacheDir() { return KoperLibDirectories.FULLPACKS.resolve(".cache"); }
 
     // pack priority, top first, persisted as "pack_order" in options.json. like bedrock's pack stack: when two packs
     // define the same thing (three of them redraw the player) the higher one owns it and the others hook onto it.
@@ -75,6 +76,7 @@ public class FullPackLoader {
 
     public static boolean isEnabled(String packFolderName) {
         synchronized (PACK_STATE_LOCK) {
+            if (SESSION_PACKS.containsKey(packFolderName)) return true;
             return !DISABLED_PACKS.contains(packFolderName);
         }
     }
@@ -174,6 +176,7 @@ public class FullPackLoader {
         loadDisabledPacks();
         synchronized (PACK_STATE_LOCK) {
             LOADED_PACKS.clear();
+            com.koper.koper_lib.scripting.PackApi.clear();
             PACK_DIRS.clear();
         }
 
@@ -181,7 +184,7 @@ public class FullPackLoader {
         if (!fullPacksDir.exists() || !fullPacksDir.isDirectory()) return;
 
         try {
-            if (!Files.exists(CACHE_DIR)) Files.createDirectories(CACHE_DIR);
+            if (!Files.exists(cacheDir())) Files.createDirectories(cacheDir());
         } catch (IOException e) {
             KoperLib.LOGGER.error("Failed to create fullpacks cache", e);
         }
@@ -195,6 +198,8 @@ public class FullPackLoader {
 
         // scan on-disk packs (dirs + zips)
         scanPackDir(fullPacksDir, false);
+        // packs this session downloaded from a server, over a local one of the same name
+        for (File session : sessionPacks().values()) registerPack(session);
 
         // QoL: a fullpack dropped into mods/ or a global datapacks/ folder just works.
         // stranger dirs only take dirs/zips that actually carry koper metadata — a plain
@@ -286,7 +291,7 @@ public class FullPackLoader {
                 if (com.koper.koper_lib.bedrock.BedrockPaczkomat.isBedrockArchive(file.toPath())) continue;
                 String packName = file.getName().replace(".zip", "");
                 if (strangerDir && (hasLoadedPack(packName) || !zipHasKoperMeta(file))) continue;
-                Path target = CACHE_DIR.resolve(packName);
+                Path target = cacheDir().resolve(packName);
                 if (unzip(file, target)) {
                     registerPack(target.toFile());
                 }
@@ -322,6 +327,7 @@ public class FullPackLoader {
         String name = packDir.getName();
         KoperMeta meta = KoperMeta.load(packDir);
         if (meta != null) meta.sourcePath = packDir.toPath();
+        com.koper.koper_lib.scripting.PackApi.check(name, meta);
         synchronized (PACK_STATE_LOCK) {
             LOADED_PACKS.put(name, meta);
             PACK_DIRS.put(name, packDir);
@@ -331,10 +337,32 @@ public class FullPackLoader {
         }
     }
 
+    /**
+     * In a Gradle dev run a mod's resources are read from build/resources/main, which only changes when
+     * Gradle builds. A texture edited under src/main/resources never reached a reload or the dev watcher.
+     * When that source folder exists next to the build copy, packs are read from it instead.
+     */
+    public static Path devSource(Path embedded) {
+        if (!Boolean.getBoolean("fabric.development")) return embedded;
+        if (!embedded.getFileSystem().equals(FileSystems.getDefault())) return embedded;
+        String path = embedded.toAbsolutePath().normalize().toString();
+        String build = File.separator + "build" + File.separator + "resources" + File.separator + "main" + File.separator;
+        int at = path.lastIndexOf(build);
+        if (at < 0) return embedded;
+        Path source = Path.of(path.substring(0, at) + File.separator + "src" + File.separator + "main"
+                + File.separator + "resources" + File.separator + path.substring(at + build.length()));
+        if (!Files.isDirectory(source)) return embedded;
+        if (DEV_SOURCES_LOGGED.add(source))
+            KoperLib.LOGGER.info("[FullPackLoader] dev run: reading embedded packs from source {} instead of {}", source, embedded);
+        return source;
+    }
+
+    private static final Set<Path> DEV_SOURCES_LOGGED = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
     private static void loadEmbeddedPacks() {
         FabricLoader.getInstance().getAllMods().forEach(mod -> {
             String modId = mod.getMetadata().getId();
-            mod.findPath("koperlib/fullpacks").ifPresent(embeddedRoot -> {
+            mod.findPath("koperlib/fullpacks").map(FullPackLoader::devSource).ifPresent(embeddedRoot -> {
                 if (!Files.isDirectory(embeddedRoot)) return;
                 try {
                     Files.list(embeddedRoot).forEach(packPath -> {
@@ -347,6 +375,9 @@ public class FullPackLoader {
                                 KoperLib.LOGGER.info("[FullPackLoader] Refreshing auto-installed embedded pack '{}' from mod '{}'", packName, modId);
                                 try {
                                     syncDirectory(packPath, dest);
+                                    // the scan above read the old copy's meta. left at that, a new opt-in only
+                                    // reached the new scripts on the launch after this one
+                                    registerPack(dest.toFile());
                                 } catch (IOException e) {
                                     KoperLib.LOGGER.error("[FullPackLoader] Failed to refresh embedded pack '{}' from mod '{}'", packName, modId, e);
                                 }
@@ -387,6 +418,27 @@ public class FullPackLoader {
                 }
             });
         });
+    }
+
+    // packs a server sent this client: loaded until the client leaves, kept in koperlib/server-packs
+    private static final Map<String, File> SESSION_PACKS = new LinkedHashMap<>();
+
+    public static void setSessionPacks(Map<String, File> packs) {
+        synchronized (PACK_STATE_LOCK) {
+            SESSION_PACKS.clear();
+            SESSION_PACKS.putAll(packs);
+        }
+    }
+
+    public static Map<String, File> sessionPacks() {
+        synchronized (PACK_STATE_LOCK) {
+            return new LinkedHashMap<>(SESSION_PACKS);
+        }
+    }
+
+    // copied in from a mod's jar: such a pack belongs with that mod's Java
+    public static boolean isFromMod(String packFolderName) {
+        return wasAutoInstalled(packFolderName);
     }
 
     public static List<String> getLoadedPacks() {

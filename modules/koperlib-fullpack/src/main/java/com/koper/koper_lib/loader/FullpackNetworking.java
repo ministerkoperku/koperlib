@@ -31,6 +31,11 @@ public final class FullpackNetworking {
         KoperNetwork.clientbound("fullpack", SoulSyncPayload.TYPE, SoulSyncPayload.CODEC);
         KoperNetwork.serverbound("fullpack", KuiActionPayload.TYPE, KuiActionPayload.CODEC);
         KoperNetwork.serverbound("fullpack", ScriptChannelPayload.TYPE, ScriptChannelPayload.CODEC);
+        KoperNetwork.serverbound("fullpack", com.koper.koper_lib.network.ItemScrollPayload.TYPE,
+            com.koper.koper_lib.network.ItemScrollPayload.CODEC);
+        ServerPlayNetworking.registerGlobalReceiver(com.koper.koper_lib.network.ItemScrollPayload.TYPE, (payload, context) ->
+            context.server().execute(() ->
+                com.koper.koper_lib.scripting.UniversalScriptEngine.fireItemScroll(context.player(), payload)));
         KoperNetwork.clientbound("fullpack", ScriptChannelPayload.TYPE, ScriptChannelPayload.CODEC);
 
         ServerPlayNetworking.registerGlobalReceiver(ScriptChannelPayload.TYPE, (payload, context) ->
@@ -41,12 +46,15 @@ public final class FullpackNetworking {
 
         KoperNetwork.onJoin("fullpack", "pack-state", (player, server) ->
             KoperNetwork.send(player, new FullPackSyncPayload(FullpackManifest.loaded())));
+        KoperNetwork.onJoin("fullpack", "api-notices", com.koper.koper_lib.scripting.PackApi::tellIfOperator);
         KoperNetwork.onJoin("fullpack", "saved-state", (player, server) -> {
             com.koper.koper_lib.kui.KuiContainers.loadIfNeeded(server);
             com.koper.koper_lib.state.KoperSoulVault.syncOnJoin(player);
         });
         KoperNetwork.onLeave("fullpack", "kui-session", (player, server) -> {
             com.koper.koper_lib.kui.KuiSessions.clear(player.getUUID());
+            com.koper.koper_lib.kui.KuiPoke.closed(player);
+            com.koper.koper_lib.quest.DialogRunner.forget(player.getUUID());
             com.koper.koper_lib.kui.KuiContainers.save(server);
         });
 
@@ -55,11 +63,32 @@ public final class FullpackNetworking {
         );
     }
 
+    // what KuiWidgets sends. a script sees the action as part of an event name
+    private static final java.util.Set<String> ACTIONS =
+        java.util.Set.of("click", "toggle", "slider", "input", "select", "close");
+
     private static void handleKui(ServerPlayer player, KuiActionPayload payload) {
         if (player == null) return;
         String guiId = payload.guiId();
         String widget = payload.widget();
         String action = payload.action();
+        if (!ACTIONS.contains(action) || !Float.isFinite(payload.value())) return;
+        // every kui screen is opened by the server (KuiOpen), so a poke for any other gui is made up. without
+        // this a client could fire a pack's shop/craft script for a screen it was never shown. a late "close"
+        // from a page swap or a closed container still passes, the bookkeeping below sorts it out
+        boolean looking = com.koper.koper_lib.kui.KuiPoke.looking(player, guiId);
+        if (!looking && !(action.equals("close") && com.koper.koper_lib.kui.KuiPoke.openGui(player) == null)) return;
+        // a close is about the page, never a widget: with one attached it reached the button handlers of
+        // a page the player was not looking at
+        if (action.equals("close")) {
+            com.koper.koper_lib.kui.KuiPoke.closed(player, guiId);
+            if (com.koper.koper_lib.kui.KuiPoke.fire(player, guiId, "", action, 0f, "", false)) return;
+            var closing = com.koper.koper_lib.kui.KuiBook.get(guiId);
+            if (closing != null && closing.script != null)
+                com.koper.koper_lib.scripting.UniversalScriptEngine.fireGuiEvent(
+                    closing.script, player, guiId, "", action, 0f, "", false, null);
+            return;
+        }
 
         switch (action) {
             case "toggle" -> com.koper.koper_lib.kui.KuiSessions.put(
@@ -71,7 +100,6 @@ public final class FullpackNetworking {
             default -> {}
         }
 
-        if (action.equals("close")) com.koper.koper_lib.kui.KuiPoke.closed(player, guiId);
         if (com.koper.koper_lib.kui.KuiPoke.fire(player, guiId, widget, action,
             payload.value(), payload.text(), payload.checked())) return;
 

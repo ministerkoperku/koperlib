@@ -7,6 +7,14 @@ import net.minecraft.resources.Identifier;
 
 // entities standing on one deck this tick, with their feet in the deck's own frame (3 floats each)
 public record KontraStandersPayload(long body, int[] entities, float[] locals) implements CustomPacketPayload {
+    public KontraStandersPayload {
+        if (entities == null || locals == null || (long) entities.length * 3 != locals.length)
+            throw new IllegalArgumentException("invalid kontra stander local coordinates");
+        for (float value : locals) {
+            if (!Float.isFinite(value)) throw new IllegalArgumentException("non-finite kontra stander local coordinate");
+        }
+    }
+
     public static final Type<KontraStandersPayload> TYPE =
         new Type<>(Identifier.fromNamespaceAndPath("koper_lib", "kontra_standers"));
     public static final StreamCodec<RegistryFriendlyByteBuf, KontraStandersPayload> CODEC = StreamCodec.of(

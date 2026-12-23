@@ -66,6 +66,19 @@ class BedrockTlumaczTest {
     }
 
     @Test
+    void blockPlacerItemsShowTheirBlock() throws Exception {
+        JsonObject statue = json("items/bug_statue_item.json");
+        assertEquals("model", statue.get("item_display").getAsString());
+        assertTrue(statue.get("model").getAsString().contains("koper_bug"));
+        assertEquals("kbt:block/glow_crate", statue.get("armor_texture").getAsString());
+        assertFalse(statue.has("texture"));
+
+        JsonObject crate = json("items/crate_placer.json");
+        assertEquals("kbt:block/glow_crate", crate.get("texture").getAsString());
+        assertFalse(crate.has("model"));
+    }
+
+    @Test
     void blocks() throws Exception {
         JsonObject crate = json("blocks/glow_crate.json");
         assertEquals(1.0f, crate.get("hardness").getAsFloat(), 1e-6);
@@ -91,6 +104,18 @@ class BedrockTlumaczTest {
         assertTrue(states.contains("bool:kbt_lit"), states);
         assertTrue(states.contains("enum:kbt_color:red|blue"), states);
         assertTrue(states.contains("horizontal_facing"), states);
+        JsonObject aliases = side.getAsJsonObject("block_states");
+        assertNotNull(aliases, "scripts need original block state names after conversion");
+        JsonObject lampAliases = aliases.getAsJsonObject("kbt:lamp");
+        assertEquals("kbt_lit", lampAliases.get("kbt:lit").getAsString());
+        assertEquals("kbt_color", lampAliases.get("kbt:color").getAsString());
+        assertEquals("facing", lampAliases.get("minecraft:cardinal_direction").getAsString());
+        JsonObject scriptStates = new JsonObject();
+        scriptStates.addProperty(BedrockStany.javaName("kbt:lit", lampAliases), true);
+        scriptStates.addProperty(BedrockStany.javaName("kbt:color", lampAliases), "blue");
+        BedrockStany.mirror(scriptStates, lampAliases);
+        assertTrue(scriptStates.get("kbt:lit").getAsBoolean());
+        assertEquals("blue", scriptStates.get("kbt:color").getAsString());
         assertEquals("player", lamp.get("facing_from").getAsString());
         assertTrue(lamp.get("own_assets").getAsBoolean());
         JsonObject light = lamp.getAsJsonObject("light_by_state");
@@ -158,6 +183,26 @@ class BedrockTlumaczTest {
         assertTrue(fn.contains("effect give @s minecraft:speed 10 1 true"), fn);
         assertTrue(fn.contains("give @p[limit=1,sort=nearest,distance=..5] minecraft:stick 2\n"), fn);
         assertTrue(json("datapacks/bedrock/data/minecraft/tags/function/tick.json").toString().contains("kbt:hello"));
+    }
+
+    @Test
+    void tgaItemIconIsConverted(@TempDir Path rp, @TempDir Path converted) throws Exception {
+        Files.createDirectories(rp.resolve("textures/items"));
+        Files.writeString(rp.resolve("textures/item_texture.json"),
+            "{\"texture_data\":{\"zap_wand\":{\"textures\":\"textures/items/zap_wand\"}}}");
+        byte[] tga = new byte[21];
+        tga[2] = 2;
+        tga[12] = 1;
+        tga[14] = 1;
+        tga[16] = 24;
+        tga[18] = (byte) 255;
+        Files.write(rp.resolve("textures/items/zap_wand.tga"), tga);
+        JsonObject result = BedrockTlumacz.translate(new BedrockTlumacz.Paczka("tga_icon", sample().resolve("BP"), rp), converted);
+        JsonObject item = JsonParser.parseString(Files.readString(converted.resolve("items/zap_wand.json"))).getAsJsonObject();
+        assertEquals("kbt:item/zap_wand", item.get("texture").getAsString());
+        byte[] png = Files.readAllBytes(converted.resolve("assets/kbt/textures/item/zap_wand.png"));
+        assertArrayEquals(new byte[] {(byte) 137, 80, 78, 71, 13, 10, 26, 10}, java.util.Arrays.copyOf(png, 8));
+        assertFalse(result.getAsJsonArray("warnings").toString().contains("tga texture not converted"));
     }
 
     @Test

@@ -16,6 +16,13 @@ import java.util.Map;
 // This is deliberately not a BlockEntity substitute: providers own compact payloads.
 public final class KoperLocalData {
     public static final String TAG_KEY = "koper_local_data";
+    // a body cell with this flag in its local data is there (drawn, aimed at, weighed) but nothing collides
+    // with it, see KoperPhys.setPassable
+    public static final String PASSABLE_KEY = "koperlib_passable";
+
+    public static boolean passable(CompoundTag data) {
+        return data != null && data.getBooleanOr(PASSABLE_KEY, false);
+    }
 
     public interface Provider {
         CompoundTag capture(ServerLevel level, BlockPos pos, BlockState state);
@@ -30,7 +37,13 @@ public final class KoperLocalData {
         }
     }
 
-    public record Physics(int resolution, long occupiedCells, float mass) {}
+    // buoyancyVolume: water this cell displaces, in mass units like the weight book. NaN keeps the
+    // block's own value, right for a cell that is always full
+    public record Physics(int resolution, long occupiedCells, float mass, float buoyancyVolume) {
+        public Physics(int resolution, long occupiedCells, float mass) {
+            this(resolution, occupiedCells, mass, Float.NaN);
+        }
+    }
 
     // Bounds in block coordinates; material supplies the aerodynamic coefficients.
     public record AeroPiece(float x, float y, float z, float sizeX, float sizeY, float sizeZ,

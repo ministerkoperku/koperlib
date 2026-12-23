@@ -1,0 +1,12 @@
+{
+  "id": "physics_testing:selection_wand",
+  "type": "khys_selection_wand",
+  "name": "Khys Selection Wand",
+  "max_stack": 1,
+  "texture": "minecraft:item/stick",
+  "creative_tab": "physics_testing:main",
+  "lore": [
+    "two-point selection for kontraktion assembly",
+    "left = point A, right = point B"
+  ]
+}

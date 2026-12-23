@@ -40,6 +40,7 @@ public class KoperLib implements ModInitializer {
         KoperTasks.init();
         KoperItemRuntimeEvents.init();
         KoperBlockRuntimeEvents.init();
+        com.koper.koper_lib.api.bigblock.KoperBigBlocks.init();
         if (KoperRuntime.on(KoperRuntime.Feature.ENGINE)) {
             LOGGER.info("[KoperLib] Rust engine v{} ready.", RustBridge.version());
         }
@@ -75,6 +76,7 @@ public class KoperLib implements ModInitializer {
         if (!FabricLoader.getInstance().isModLoaded("koperlib_koperstuff"))
             com.koper.koper_lib.loader.FullpackCommands.register();
         com.koper.koper_lib.loader.FullpackNetworking.init();
+        com.koper.koper_lib.loader.FullpackDownloads.init();
         com.koper.koper_lib.api.KoperActions.init();
         com.koper.koper_lib.api.KoperCallLua.register();
         com.koper.koper_lib.block.KoperBrainRegistry.register();
@@ -97,10 +99,14 @@ public class KoperLib implements ModInitializer {
 
         net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.END_SERVER_TICK.register(server -> {
             com.koper.koper_lib.scripting.ScriptCommandDispatcher.drainBacklog();
+            com.koper.koper_lib.scripting.UniversalScriptEngine.tickTimers(server);
             com.koper.koper_lib.bedrock.BedrockSkrypciarz.tick(server);
             com.koper.koper_lib.bedrock.BedrockZachowanie.sprzatnijBossy();
             com.koper.koper_lib.bedrock.BedrockRozsiewacz.tick(server);
         });
+
+        net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STARTED.register(
+            server -> CreativeTabRegistry.started());
 
         // kui container contents persist per world
         net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STARTED.register(
@@ -128,6 +134,14 @@ public class KoperLib implements ModInitializer {
         net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
             com.koper.koper_lib.loader.DevPackWatcher.stop();
             com.koper.koper_lib.bedrock.BedrockSkrypciarz.serverStopping();
+        });
+        // the packs' vms stay (they load once per game), but nothing may still point at the closed world:
+        // a command left in the backlog ran in the next one
+        net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STOPPED.register(server -> {
+            com.koper.koper_lib.scripting.ScriptCommandDispatcher.clearBacklog();
+            com.koper.koper_lib.scripting.UniversalScriptEngine.setServer(null);
+            com.koper.koper_lib.kui.KuiPoke.clear();
+            com.koper.koper_lib.quest.DialogRunner.clear();
         });
 
         net.minecraft.core.Registry.register(

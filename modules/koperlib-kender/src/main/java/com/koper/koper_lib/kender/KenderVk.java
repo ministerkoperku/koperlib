@@ -125,13 +125,96 @@ public final class KenderVk {
     public static boolean onVulkan() { return device() != null; }
 
     // raw VkImageView of an MC texture (by id), for the geo shader to sample. 0 = not loaded / not on Vulkan
-    public static long textureImageView(net.minecraft.resources.Identifier id) {
-        try {
-            var tex = net.minecraft.client.Minecraft.getInstance().getTextureManager().getTexture(id);
-            if (tex == null) return 0L;
-            var view = tex.getTextureView();
-            if (view instanceof com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView v) return v.vkImageView();
-        } catch (Throwable ignored) {}
+    // textures are loaded between frames, never from here: flush runs inside a render pass and vulkan
+    // refuses the upload there ("close the existing render pass"). the first frame that asks for a
+    // texture that is not loaded yet queues it and draws untextured; the next client tick loads it.
+    // a texture that still fails stays failed until resources reload. vanilla rebuilds a full crash
+    // report (cpu probe and all) on every failed ask, which per mesh per frame took the game to 2 fps
+    private static final java.util.Set<net.minecraft.resources.Identifier> PENDING_TEXTURES =
+        java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private static final java.util.Set<net.minecraft.resources.Identifier> FAILED_TEXTURES =
+        java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    public static void forgetFailedTextures() {
+        FAILED_TEXTURES.clear();
+    }
+
+    /** Client tick, outside any render pass: load what the last frames asked for. */
+    public static void loadPendingTextures() {
+        if (PENDING_TEXTURES.isEmpty()) return;
+        var manager = net.minecraft.client.Minecraft.getInstance().getTextureManager();
+        for (var id : java.util.List.copyOf(PENDING_TEXTURES)) {
+            PENDING_TEXTURES.remove(id);
+            try {
+                manager.getTexture(id);
+            } catch (Throwable failed) {
+                if (FAILED_TEXTURES.add(id))
+                    com.koper.koper_lib.coremod.KoperCore.LOGGER.error(
+                        "[Kender] texture {} cannot be loaded, every model drawn with it stays untextured until resources reload", id,
+                        failed instanceof net.minecraft.ReportedException reported ? reported.getReport().getException() : failed);
+            }
+        }
+    }
+
+    // the views handed out by id. a resource reload closes every texture's view and makes a new one, and a model
+    // that kept the old handle drew with a destroyed VkImageView (device lost). native swaps them all at once:
+    // vulkan reuses handles, so one by one a fresh view could be taken for somebody's old one
+    private record Handed(com.mojang.renderpearl.api.textures.GpuTextureView view, long handle) {}
+    private static final java.util.Map<net.minecraft.resources.Identifier, Handed> HANDED = new java.util.HashMap<>();
+    private static int lostTextures;
+
+    /** Goes up when a texture went away without a successor: whoever holds its view has to ask again. */
+    static int lostTextures() { return lostTextures; }
+
+    /** Before anything of a frame draws: moves every model off the views that MC replaced since the last one. */
+    static synchronized void refreshTextureViews() {
+        long[] swaps = null;
+        int n = 0;
+        var byPath = ((com.koper.koper_lib.mixin.TextureManagerAccessor)
+            net.minecraft.client.Minecraft.getInstance().getTextureManager()).koperlib$byPath();
+        for (var it = HANDED.entrySet().iterator(); it.hasNext();) {
+            var entry = it.next();
+            Handed old = entry.getValue();
+            var texture = byPath.get(entry.getKey());
+            var now = texture == null ? null : ((com.koper.koper_lib.mixin.AbstractTextureViewAccessor) texture).koperlib$textureView();
+            if (now == old.view() && !now.isClosed()) continue;
+            long handle = now instanceof com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView v && !now.isClosed() ? v.vkImageView() : 0L;
+            if (swaps == null) swaps = new long[HANDED.size() * 2];
+            swaps[n++] = old.handle();
+            swaps[n++] = handle;
+            if (handle == 0L) {
+                it.remove();
+                lostTextures++;
+            } else {
+                KenderMaterialMaps.track(handle, entry.getKey(), now);
+                entry.setValue(new Handed(now, handle));
+            }
+        }
+        if (n == 0) return;
+        int refused = KenderBridge.geoSwapTextures(java.util.Arrays.copyOf(swaps, n));
+        if (refused != 0)
+            com.koper.koper_lib.coremod.KoperCore.LOGGER.error("[Kender] MC replaced {} textures and the native refused to move the models off them", n / 2);
+    }
+
+    public static synchronized long textureImageView(net.minecraft.resources.Identifier id) {
+        if (id == null || FAILED_TEXTURES.contains(id)) return 0L;
+        var manager = net.minecraft.client.Minecraft.getInstance().getTextureManager();
+        var tex = ((com.koper.koper_lib.mixin.TextureManagerAccessor)manager).koperlib$byPath().get(id);
+        if (tex == null) {
+            PENDING_TEXTURES.add(id);
+            return 0L;
+        }
+        var view = tex.getTextureView();
+        if (view instanceof com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView v) {
+            var handed = HANDED.get(id);
+            if (handed == null || handed.view() != view) {
+                // the others that hold the old view move before the new one is given out
+                if (handed != null) refreshTextureViews();
+                HANDED.put(id, new Handed(view, v.vkImageView()));
+            }
+            KenderMaterialMaps.track(v.vkImageView(),id,view);
+            return v.vkImageView();
+        }
         return 0L;
     }
 
@@ -141,7 +224,9 @@ public final class KenderVk {
     public static long levelLightmapImageView() {
         try {
             var view = net.minecraft.client.Minecraft.getInstance().gameRenderer.levelLightmap();
-            if (view instanceof com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView v) return v.vkImageView();
+            if (view instanceof com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView v) {
+                return v.vkImageView();
+            }
         } catch (Throwable ignored) {}
         return 0L;
     }
@@ -150,6 +235,11 @@ public final class KenderVk {
     public static long vkDeviceHandle() {
         VulkanDevice vd = device();
         try { return vd == null ? 0L : vd.vkDevice().address(); } catch (Throwable t) { return 0L; }
+    }
+
+    public static long vkPhysicalDeviceHandle() {
+        VulkanDevice vd = device();
+        try { return vd == null ? 0L : vd.vkDevice().getPhysicalDevice().address(); } catch (Throwable t) { return 0L; }
     }
 
     public static long vmaHandle() {
@@ -217,6 +307,7 @@ public final class KenderVk {
         int colorFmt = mainColorFormat(), depthFmt = mainDepthFormat();
         if (colorFmt == 0) { initState = 0; return; } // render target not ready yet — retry next frame, don't burn init
         try {
+            com.koper.koper_lib.kender.KenderBridge.vkSetPhysicalDevice(vkPhysicalDeviceHandle());
             int r = com.koper.koper_lib.kender.KenderBridge.vkInit(inst, dev, q, fam, colorFmt, depthFmt);
             initState = r == 0 ? 1 : -1;
             com.koper.koper_lib.coremod.KoperCore.LOGGER.info("[kender-vk] kender_vk_init -> {} ({}) colorFmt={} depthFmt={}",

@@ -14,7 +14,15 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class KfxFxBook {
     private static final Map<String, KfxFx.Factory> FACTORIES = new ConcurrentHashMap<>();
 
+    // from resource pack files, replaced as a whole on every reload
+    private static volatile Map<String, KfxFx.Factory> assets = Map.of();
+
     private KfxFxBook() {}
+
+    // Swaps in the effects read from resource packs. An id registered from Java keeps the Java effect.
+    public static void assets(Map<String, KfxFx.Factory> effects) {
+        assets = Map.copyOf(effects);
+    }
 
     /** Registers an effect. Ids are namespaced like {@code mymod:laser/frost}. A second id is an error. */
     public static void register(String id, KfxFx.Factory factory) {
@@ -23,17 +31,20 @@ public final class KfxFxBook {
     }
 
     public static KfxFx.Factory get(String id) {
-        return FACTORIES.get(id);
+        KfxFx.Factory java = FACTORIES.get(id);
+        return java != null ? java : assets.get(id);
     }
 
     public static Set<String> ids() {
-        return new TreeSet<>(FACTORIES.keySet());
+        Set<String> out = new TreeSet<>(FACTORIES.keySet());
+        out.addAll(assets.keySet());
+        return out;
     }
 
     /** Registered ids starting with a prefix, for example every {@code koper_lib:laser/} effect. */
     public static Set<String> ids(String prefix) {
         Set<String> out = new TreeSet<>();
-        for (String id : FACTORIES.keySet()) if (id.startsWith(prefix)) out.add(id);
+        for (String id : ids()) if (id.startsWith(prefix)) out.add(id);
         return out;
     }
 }

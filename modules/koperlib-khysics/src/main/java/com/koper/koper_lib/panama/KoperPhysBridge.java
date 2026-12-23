@@ -75,7 +75,10 @@ public final class KoperPhysBridge {
     // ── world lifecycle ───────────────────────────────────────────────────────
     public static long createWorld() { return born(KopererPicker.now()); }
 
-    public static void destroyWorld(long worldId) { OWNER.remove(worldId); of(worldId).destroyWorld(worldId); }
+    public static void destroyWorld(long worldId) {
+        PhysKoperer owner = OWNER.remove(worldId);
+        if (owner != null) owner.destroyWorld(worldId);
+    }
 
     // blockCoords: flat [x,y,z per block], masses: one float per block, lightCount: light tag count
     // spawnX/Y/Z: Java-computed world centroid — body spawns here from tick 1, no setTransform needed
@@ -92,6 +95,7 @@ public final class KoperPhysBridge {
 
     // [total, sections, fluid+aero, solver, joint projection, post] in ms, averaged over 60 steps
     public static float[] profile(long worldId) { return of(worldId).profile(worldId); }
+    public static float[] lag(long worldId) { return of(worldId).lag(worldId); }
 
     public static void applyForce(long worldId, long kontraId, float fx, float fy, float fz) { of(worldId).applyForce(worldId, kontraId, fx, fy, fz); }
 
@@ -103,8 +107,14 @@ public final class KoperPhysBridge {
     public static void applyImpulseGroup(long worldId, long kontraId, float ix, float iy, float iz) { if (TRAIL) koperTrail(kontraId, "applyImpulseGroup" + java.util.Arrays.toString(new Object[]{ix, iy, iz})); of(worldId).applyImpulseGroup(worldId, kontraId, ix, iy, iz); }
 
     public static void applyImpulseAtPoint(long worldId, long kontraId, float ix, float iy, float iz, float px, float py, float pz) { if (TRAIL) koperTrail(kontraId, "applyImpulseAtPoint" + java.util.Arrays.toString(new Object[]{ix, iy, iz})); of(worldId).applyImpulseAtPoint(worldId, kontraId, ix, iy, iz, px, py, pz); }
+    public static boolean applyLocalImpulseAtPoint(long worldId, long kontraId, float ix, float iy, float iz, float px, float py, float pz) {
+        if (TRAIL) koperTrail(kontraId, "applyLocalImpulseAtPoint" + java.util.Arrays.toString(new Object[]{ix, iy, iz}));
+        return of(worldId).applyLocalImpulseAtPoint(worldId, kontraId, ix, iy, iz, px, py, pz);
+    }
 
     public static void setBlockMaterials(long worldId, long kontraId, float[] materials) { of(worldId).setBlockMaterials(worldId, kontraId, materials); }
+    public static void setCellMaterial(long worldId, long kontraId, float[] material, float[] shapes) { of(worldId).setCellMaterial(worldId, kontraId, material, shapes); }
+    public static void setCellBuoyancy(long worldId, long kontraId, float x, float y, float z, float volume) { of(worldId).setCellBuoyancy(worldId, kontraId, x, y, z, volume); }
 
     // [block index, center xyz, half xyz, quaternion xyzw] per Rapier compound child.
     public static void setBlockShapes(long worldId, long kontraId, float[] shapes) { of(worldId).setBlockShapes(worldId, kontraId, shapes); }
@@ -132,12 +142,18 @@ public final class KoperPhysBridge {
     // one world cell flipped — physics updates the bit if it caches that section
     public static void setTerrainBlock(long worldId, int x, int y, int z, boolean solid) { of(worldId).setTerrainBlock(worldId, x, y, z, solid); }
 
+    // slabs, stairs and other partial blocks with their real boxes, see PhysKoperer.uploadSectionShaped
+    public static void uploadSectionShaped(long worldId, int sx, int sy, int sz, long[] bits, long[] partialBits, float[] boxes) { of(worldId).uploadSectionShaped(worldId, sx, sy, sz, bits, partialBits, boxes); }
+
+    public static void setTerrainBlockShaped(long worldId, int x, int y, int z, boolean solid, float[] boxes) { of(worldId).setTerrainBlockShaped(worldId, x, y, z, solid, boxes); }
+
     // returns kontraId on hit, -1 on miss — hitOut[3] populated with world hit pos
     public static long raycast(long worldId, float ox, float oy, float oz, float dx, float dy, float dz, float maxDist, float[] hitOut) { return of(worldId).raycast(worldId, ox, oy, oz, dx, dy, dz, maxDist, hitOut); }
 
     // buf layout: [parent_id_lo, parent_id_hi, comp_count, (block_count, lx,ly,lz...) per comp]
     // returns int values written, 0 if no splits, -1 on error
     public static int[] drainSplits(long worldId, int bufCapacity) { return of(worldId).drainSplits(worldId, bufCapacity); }
+    public static float[] drainImpacts(long worldId, int maxEvents) { return of(worldId).drainImpacts(worldId, maxEvents); }
 
     public static void setGravity(long worldId, float gx, float gy, float gz) { of(worldId).setGravity(worldId, gx, gy, gz); }
 
@@ -182,6 +198,10 @@ public final class KoperPhysBridge {
 
     // anchors in each kontra's local block-offset space, axis shared by both local frames.
     // returns the joint id immediately, the joint itself spawns async on the physics thread
+    public static long createRopeJoint(long worldId, long a, long b, float[] anchorA, float[] anchorB, float length) {
+        return of(worldId).createRopeJoint(worldId, a, b, anchorA, anchorB, length);
+    }
+
     public static long createRevoluteJoint(long worldId, long kontraA, long kontraB, float ax, float ay, float az, float bx, float by, float bz, float axisX, float axisY, float axisZ) { if (TRAIL) { String koperAnchors = " a@" + ax + "," + ay + "," + az + " b@" + bx + "," + by + "," + bz; koperTrail(kontraA, "createRevoluteJoint to " + kontraB + koperAnchors); koperTrail(kontraB, "createRevoluteJoint to " + kontraA + koperAnchors); } return of(worldId).createRevoluteJoint(worldId, kontraA, kontraB, ax, ay, az, bx, by, bz, axisX, axisY, axisZ); }
 
     public static long createPrismaticJoint(long worldId, long kontraA, long kontraB, float ax, float ay, float az, float bx, float by, float bz, float axisX, float axisY, float axisZ) { if (TRAIL) { String koperAnchors = " a@" + ax + "," + ay + "," + az + " b@" + bx + "," + by + "," + bz; koperTrail(kontraA, "createPrismaticJoint to " + kontraB + koperAnchors); koperTrail(kontraB, "createPrismaticJoint to " + kontraA + koperAnchors); } return of(worldId).createPrismaticJoint(worldId, kontraA, kontraB, ax, ay, az, bx, by, bz, axisX, axisY, axisZ); }
@@ -190,6 +210,10 @@ public final class KoperPhysBridge {
     public static void jointSetMotor(long worldId, long jointId, float targetVel, float maxForce) {
         if (TRAIL) koperMotorTrail(jointId, "motor " + targetVel + " rad/s force " + maxForce);
         of(worldId).jointSetMotor(worldId, jointId, targetVel, maxForce);
+    }
+
+    public static boolean jointSetTurn(long worldId, long jointId, float qx, float qy, float qz, float qw) {
+        return of(worldId).jointSetTurn(worldId, jointId, qx, qy, qz, qw);
     }
 
     public static boolean jointSetBladeHandedness(long worldId, long jointId, float hand) {
@@ -226,10 +250,17 @@ public final class KoperPhysBridge {
 
     public static void setFluidBlock(long worldId, int x, int y, int z, boolean fluid) { of(worldId).setFluidBlock(worldId, x, y, z, fluid); }
 
+    // ice, slime and honey in the world: [bit index, friction, restitution] per block, right after the solids
+    public static void uploadSectionMaterials(long worldId, int sx, int sy, int sz, float[] entries) { of(worldId).uploadSectionMaterials(worldId, sx, sy, sz, entries); }
+    public static void setTerrainMaterial(long worldId, int x, int y, int z, float friction, float restitution) { of(worldId).setTerrainMaterial(worldId, x, y, z, friction, restitution); }
+
     // per-block water displacement, 4 floats per entry [lx,ly,lz,volume] — resend like aero
     public static void setBuoyancy(long worldId, long kontraId, float[] entries) { of(worldId).setBuoyancy(worldId, kontraId, entries); }
+    public static void setHullAir(long worldId, long kontraId, float volume, float[] cells, float[] mouths) { of(worldId).setHullAir(worldId, kontraId, volume, cells, mouths); }
 
     public static void setWaterDensity(long worldId, float density) { of(worldId).setWaterDensity(worldId, density); }
+    public static void setHullMinBlocks(long worldId, int blocks) { of(worldId).setHullMinBlocks(worldId, blocks); }
+    public static void setFrozen(long worldId, long kontraId, boolean frozen) { of(worldId).setFrozen(worldId, kontraId, frozen); }
 
     // allowed=true → kontraktion can sleep (unloaded chunks), false → never sleeps (loaded)
     public static void setKontraSleepAllowed(long worldId, long kontraId, boolean allowed) { of(worldId).setKontraSleepAllowed(worldId, kontraId, allowed); }
@@ -242,6 +273,8 @@ public final class KoperPhysBridge {
 
     public static void applyAngularImpulse(long worldId, long kontraId, float ix, float iy, float iz) { if (TRAIL) koperTrail(kontraId, "applyAngularImpulse" + java.util.Arrays.toString(new Object[]{ix, iy, iz})); of(worldId).applyAngularImpulse(worldId, kontraId, ix, iy, iz); }
 
+    public static boolean reserveKontraId(long worldId, long id) { return of(worldId).reserveKontraId(id); }
+
     public static void setGravityScale(long worldId, long kontraId, float scale) { if (TRAIL) koperTrail(kontraId, "setGravityScale" + java.util.Arrays.toString(new Object[]{scale})); of(worldId).setGravityScale(worldId, kontraId, scale); }
 
     public static void setBuoyancyScale(long worldId, long kontraId, float scale) { of(worldId).setBuoyancyScale(worldId, kontraId, scale); }
@@ -250,6 +283,13 @@ public final class KoperPhysBridge {
 
     // false = the engine can't run pushers on its own thread
     public static boolean setPushed(long worldId, long kontraId, boolean pushed) { return of(worldId).setPushed(worldId, kontraId, pushed); }
+    public static boolean setNoContact(long worldId, long a, long b, boolean on) { return of(worldId).setNoContact(worldId, a, b, on); }
+    public static boolean setRailBed(long worldId, long kontraId, long deck, float up, float[] points) { return of(worldId).setRailBed(worldId, kontraId, deck, up, points); }
 
     public static float[] bodyState(long worldId, long kontraId) { return of(worldId).bodyState(worldId, kontraId); }
+
+    public static long spawnRagdoll(long worldId, float[] bones, float[] joints, float[] velocitySpinCenter) { return of(worldId).spawnRagdoll(worldId, bones, joints, velocitySpinCenter); }
+    public static void ragdollImpulse(long worldId, long id, float[] velocitySpinCenter) { of(worldId).ragdollImpulse(worldId, id, velocitySpinCenter); }
+    public static void destroyRagdoll(long worldId, long id) { of(worldId).destroyRagdoll(worldId, id); }
+    public static float[] ragdollState(long worldId, long id, int bones) { return of(worldId).ragdollState(worldId, id, bones); }
 }

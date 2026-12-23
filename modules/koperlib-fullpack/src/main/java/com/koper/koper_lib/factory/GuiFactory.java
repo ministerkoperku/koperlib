@@ -78,7 +78,7 @@ public final class GuiFactory {
         }
 
         KuiBook.put(page);
-        KoperLib.LOGGER.info("[Kui] registered gui {} ({}, {}x{}{})", id, page.mode, page.w, page.h,
+        com.koper.koper_lib.core.KoperLog.detail(KoperLib.LOGGER, "[Kui] registered gui {} ({}, {}x{}{})", id, page.mode, page.w, page.h,
             page.recipes.isEmpty() ? "" : ", " + page.recipes.size() + " recipes");
     }
 }

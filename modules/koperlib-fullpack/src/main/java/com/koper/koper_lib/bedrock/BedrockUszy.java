@@ -594,6 +594,50 @@ public final class BedrockUszy {
         }
     }
 
+    private record Wejscie(boolean jump, boolean sneak, int slot) {}
+    private static final java.util.Map<java.util.UUID, Wejscie> WEJSCIA = new java.util.HashMap<>();
+
+    // held buttons and the selected hotbar slot only exist as state on java; edges become the bedrock events
+    static void inputTick(net.minecraft.server.MinecraftServer s) {
+        boolean buttons = BedrockSkrypciarz.wants("playerButtonInput", false);
+        boolean sneaking = BedrockSkrypciarz.wants("entityStartSneaking", false) || BedrockSkrypciarz.wants("entityStopSneaking", false);
+        boolean hotbar = BedrockSkrypciarz.wants("playerHotbarSelectedSlotChange", false);
+        if (!buttons && !sneaking && !hotbar) { WEJSCIA.clear(); return; }
+        java.util.Set<java.util.UUID> seen = new java.util.HashSet<>();
+        for (ServerPlayer p : s.getPlayerList().getPlayers()) {
+            seen.add(p.getUUID());
+            var in = p.getLastClientInput();
+            Wejscie now = new Wejscie(in.jump(), in.shift(), p.getInventory().getSelectedSlot());
+            Wejscie was = WEJSCIA.put(p.getUUID(), now);
+            if (was == null) continue;
+            if (buttons && was.jump() != now.jump()) button(p, "Jump", now.jump());
+            if (buttons && was.sneak() != now.sneak()) button(p, "Sneak", now.sneak());
+            if (sneaking && was.sneak() != now.sneak()) {
+                JsonObject j = new JsonObject();
+                j.add("entity", BedrockPytajnik.entRef(p));
+                BedrockSkrypciarz.fireAfter(now.sneak() ? "entityStartSneaking" : "entityStopSneaking", j);
+            }
+            if (hotbar && was.slot() != now.slot()) {
+                JsonObject j = new JsonObject();
+                j.add("player", BedrockPytajnik.entRef(p));
+                j.addProperty("previousSlotSelected", was.slot());
+                j.addProperty("newSlotSelected", now.slot());
+                ItemStack held = p.getInventory().getSelectedItem();
+                if (!held.isEmpty()) j.add("itemStack", BedrockPytajnik.itemRef(held));
+                BedrockSkrypciarz.fireAfter("playerHotbarSelectedSlotChange", j);
+            }
+        }
+        WEJSCIA.keySet().retainAll(seen);
+    }
+
+    private static void button(ServerPlayer p, String button, boolean pressed) {
+        JsonObject j = new JsonObject();
+        j.add("player", BedrockPytajnik.entRef(p));
+        j.addProperty("button", button);
+        j.addProperty("newButtonState", pressed ? "Pressed" : "Released");
+        BedrockSkrypciarz.fireAfter("playerButtonInput", j);
+    }
+
     static void inventoryTick(net.minecraft.server.MinecraftServer s) {
         if (!BedrockSkrypciarz.wants("playerInventoryItemChange", false)) { PLECAKI.clear(); return; }
         java.util.Set<java.util.UUID> seen = new java.util.HashSet<>();

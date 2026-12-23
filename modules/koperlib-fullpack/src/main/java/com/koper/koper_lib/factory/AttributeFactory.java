@@ -35,6 +35,6 @@ public class AttributeFactory {
                 FactoryUtils.capitalizeWords(id.getPath());
         KoperLib.VIRTUAL_PACK.addTranslation(translationKey, name);
 
-        KoperLib.LOGGER.info("AttributeFactory: Registered attribute: " + idStr);
+        com.koper.koper_lib.core.KoperLog.detail(KoperLib.LOGGER, "AttributeFactory: Registered attribute: " + idStr);
     }
 }

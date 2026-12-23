@@ -91,6 +91,11 @@ public final class KenderRenderAPI {
     public static synchronized Mesh get(Identifier key) { return MESHES.get(key); }
     public static boolean available() { return com.koper.koper_lib.kender.KenderFrame.vulkanActive(); }
 
+    /** Prepares a scaled block mesh without queuing instances, for all-or-nothing local grids. */
+    public static boolean vanillaScaledReady(BlockState state, byte faceMask, BlockPos worldPos) {
+        return com.koper.koper_lib.kender.VanillaBlockKender.scaledReady(state, faceMask, worldPos);
+    }
+
     public static boolean submitVanillaScaled(BlockState state, byte faceMask,
                                                float bodyX, float bodyY, float bodyZ,
                                                Quaternionf rotation,
@@ -100,6 +105,29 @@ public final class KenderRenderAPI {
         return com.koper.koper_lib.kender.VanillaBlockKender.submitScaled(state, faceMask,
             bodyX, bodyY, bodyZ, rotation, blockX, blockY, blockZ,
             pieceX, pieceY, pieceZ, scale, worldPos, packedLight);
+    }
+
+    // the same, its colour multiplied by paint (ARGB, 0xFFFFFFFF for none): a painted micro piece
+    public static boolean submitVanillaScaled(BlockState state, byte faceMask,
+                                               float bodyX, float bodyY, float bodyZ,
+                                               Quaternionf rotation,
+                                               float blockX, float blockY, float blockZ,
+                                               float pieceX, float pieceY, float pieceZ, float scale,
+                                               BlockPos worldPos, int packedLight, int paint) {
+        return com.koper.koper_lib.kender.VanillaBlockKender.submitScaled(state, faceMask,
+            bodyX, bodyY, bodyZ, rotation, blockX, blockY, blockZ,
+            pieceX, pieceY, pieceZ, scale, worldPos, packedLight, paint);
+    }
+
+    /**
+     * Like {@link #submitVanillaScaled}, for a block model stretched and turned by any affine map of the unit
+     * cube into the cell's space: 12 floats, the images of the x, y and z unit vectors, then the origin.
+     */
+    public static boolean submitVanillaTransformed(BlockState state, float bodyX, float bodyY, float bodyZ,
+                                                   Quaternionf rotation, float blockX, float blockY, float blockZ,
+                                                   float[] transform, BlockPos worldPos, int packedLight) {
+        return com.koper.koper_lib.kender.VanillaBlockKender.submitTransformed(state, bodyX, bodyY, bodyZ, rotation,
+            blockX, blockY, blockZ, transform, worldPos, packedLight);
     }
 
     public static synchronized Stats stats() {
@@ -128,6 +156,10 @@ public final class KenderRenderAPI {
         private boolean spinDeclared;
         private boolean shadowMesh;
         private boolean shadowDeclared;
+        private boolean cullBack;
+        private boolean cullDeclared;
+        private float surfaceClass = 1f, surfaceRoughness = 1f;
+        private boolean surfaceDirty;
         private boolean instanceDirty = true;
         private boolean uploaded;
         private boolean closed;
@@ -159,6 +191,7 @@ public final class KenderRenderAPI {
             uploaded = false;
             spinDeclared = false;
             shadowDeclared = false;
+            cullDeclared = false;
             textureView = 0;
             instanceDirty = true;
         }
@@ -196,6 +229,26 @@ public final class KenderRenderAPI {
         }
 
         public synchronized boolean kinetic() { return spin; }
+
+        /** Draw only front faces, the way vanilla draws block models in chunks. Set before the first flush. */
+        public synchronized void markCullBack() {
+            checkOpen();
+            cullBack = true;
+        }
+
+        /**
+         * How shader mods with a material pass (GreenMarine) treat this mesh: surface class
+         * (1 opaque, 2 metal, 4 water, 5 glass, 6 ice, 7 porous, 8 gem, 9 coated) and roughness 0..1.
+         * Default is rough opaque. May change at any time; takes effect on the next flush.
+         */
+        public synchronized void surface(int surfaceClass, float roughness) {
+            checkOpen();
+            float r = Math.max(0f, Math.min(1f, roughness));
+            if (this.surfaceClass == surfaceClass && this.surfaceRoughness == r) return;
+            this.surfaceClass = surfaceClass;
+            this.surfaceRoughness = r;
+            surfaceDirty = true;
+        }
 
         /** Flywheel entity shadow: UV is derived from world position, so it needs its own shader. */
         public synchronized void markShadow() {
@@ -313,6 +366,14 @@ public final class KenderRenderAPI {
             if (mesh.shadowMesh && !mesh.shadowDeclared && mesh.uploaded) {
                 if (KenderBridge.geoSetShadow(mesh.nativeId) != 0) { mesh.shadowMesh = false; mesh.count = 0; }
                 mesh.shadowDeclared = true;
+            }
+            if (mesh.surfaceDirty && mesh.uploaded) {
+                KenderBridge.geoSetSurface(mesh.nativeId, mesh.surfaceClass, mesh.surfaceRoughness);
+                mesh.surfaceDirty = false;
+            }
+            if (mesh.cullBack && !mesh.cullDeclared && mesh.uploaded) {
+                KenderBridge.geoSetCullBack(mesh.nativeId);
+                mesh.cullDeclared = true;
             }
             if (mesh.spin && !mesh.spinDeclared && mesh.uploaded) {
                 if (KenderBridge.geoSetSpin(mesh.nativeId) != 0) {

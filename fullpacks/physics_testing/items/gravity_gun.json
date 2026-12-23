@@ -1,0 +1,17 @@
+{
+  "id": "physics_testing:gravity_gun",
+  "type": "item",
+  "name": "Gravity Gun",
+  "max_stack": 1,
+  "texture": "minecraft:item/spyglass",
+  "creative_tab": "physics_testing:main",
+  "cooldown_ticks": 4,
+  "lore": [
+    "right-click a body: pick it up",
+    "right-click again: throw it, crouch to drop it",
+    "ctrl + wheel: nearer / further",
+    "alt + wheel: weaker / stronger",
+    "switch items and it drops"
+  ],
+  "scroll": true
+}

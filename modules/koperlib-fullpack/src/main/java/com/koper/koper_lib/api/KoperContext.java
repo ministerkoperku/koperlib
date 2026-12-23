@@ -7,6 +7,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 
 // shoved into every @KoperHook call — one object beats 6 params
+@KoperApi.Level(KoperApi.Tier.STABLE)
 public record KoperContext(
     ServerPlayer player,
     LivingEntity entity,

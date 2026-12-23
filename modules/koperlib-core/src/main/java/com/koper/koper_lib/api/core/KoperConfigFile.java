@@ -67,7 +67,7 @@ public final class KoperConfigFile<T> {
                 GSON.toJson(value, type, writer);
             }
         } catch (Exception error) {
-            KoperCore.LOGGER.warn("[Config] failed to save '{}' to {}", moduleId, path, error);
+            KoperCore.LOGGER.error("[Config] settings of '{}' are not saved, {} cannot be written", moduleId, path, error);
         }
     }
 

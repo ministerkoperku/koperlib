@@ -1,0 +1,13 @@
+{
+  "id": "physics_testing:flight_stick",
+  "type": "khys_flight_stick",
+  "name": "Khys Flight Stick",
+  "max_stack": 1,
+  "texture": "minecraft:item/breeze_rod",
+  "creative_tab": "physics_testing:main",
+  "lore": [
+    "hold on deck = the kontra flies where you LOOK",
+    "WASD in look frame, space/shift = up/down, sprint = boost",
+    "release input = hover brake. swap slot to walk"
+  ]
+}

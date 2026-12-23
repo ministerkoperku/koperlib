@@ -156,6 +156,9 @@ function passesFilter(o, data) {
   }
   if (o.heldItemOption && data.heldItemStack !== undefined && (o.heldItemOption === "NoItem") !== !data.heldItemStack) return false;
   if (o.swingSource && data.swingSource !== undefined && o.swingSource !== data.swingSource) return false;
+  // InputEventOptions (playerButtonInput)
+  if (o.buttons && data.button !== undefined && !o.buttons.includes(data.button)) return false;
+  if (o.state && data.newButtonState !== undefined && o.state !== data.newButtonState) return false;
   // InventoryItemEventOptions (playerInventoryItemChange)
   if (data.slot !== undefined && data.inventoryType !== undefined) {
     const it = data.itemStack || data.beforeItemStack;
@@ -506,7 +509,13 @@ export class BlockPermutation {
   get type() { return new BlockType(this._t); }
   getState(name) { return this._st[name]; }
   getAllStates() { return Object.assign({}, this._st); }
-  withState(name, value) { return BlockPermutation.resolve(this._t, Object.assign({}, this._st, { [name]: value })); }
+  withState(name, value) {
+    const states = Object.assign({}, this._st);
+    // The requested spelling must follow its mirrored aliases when Java applies the properties.
+    delete states[name];
+    states[name] = value;
+    return BlockPermutation.resolve(this._t, states);
+  }
   matches(typeId, states) {
     if (!typeId.includes(":")) typeId = "minecraft:" + typeId;
     if (typeId !== this._t) return false;
@@ -745,7 +754,7 @@ export class Entity {
   get isClimbing() { return this._snap().climb; }
   get isSleeping() { return this._snap().sleep; }
   get isGliding() { return this._snap().glide; }
-  get isJumping() { return false; }
+  get isJumping() { return this._snap().input?.jump === true; }
   get fallDistance() { return this._snap().fd || 0; }
   get localizationKey() { return "entity." + this.typeId.replace("minecraft:", "") + ".name"; }
   get target() { return wrapEntity(this._snap().target); }
@@ -850,7 +859,7 @@ export class Entity {
     return { successCount: r ? r.n : 0 };
   }
   runCommandAsync(cmd) { try { return Promise.resolve(this.runCommand(cmd)); } catch (e) { return Promise.reject(e); } }
-  getDynamicProperty(k) { return K.ask("dyn", { o: this.id, a: "get", k }); }
+  getDynamicProperty(k) { return K.ask("dyn", { o: this.id, a: "get", k }) ?? undefined; }
   setDynamicProperty(k, v) { write("dyn", { o: this.id, a: "set", k, v: v === undefined ? null : v }); }
   getDynamicPropertyIds() { return K.ask("dyn", { o: this.id, a: "ids" }) || []; }
   clearDynamicProperties() { write("dyn", { o: this.id, a: "clear" }); }
@@ -983,7 +992,19 @@ export class Player extends Entity {
     };
   }
   get clientSystemInfo() { return { maxRenderDistance: 32, memoryTier: 4, platformType: "Desktop" }; }
-  get inputInfo() { return { lastInputModeUsed: "KeyboardAndMouse", touchOnlyAffectsHotbar: false, getButtonState: () => "Released", getMovementVector: () => ({ x: 0, y: 0 }) }; }
+  get inputInfo() {
+    return {
+      lastInputModeUsed: "KeyboardAndMouse", touchOnlyAffectsHotbar: false,
+      getButtonState: (button) => {
+        const key = button === InputButton.Jump ? "jump" : button === InputButton.Sneak ? "sneak" : undefined;
+        return key && this._snap().input?.[key] === true ? ButtonState.Pressed : ButtonState.Released;
+      },
+      getMovementVector: () => {
+        const move = this._snap().input?.move;
+        return { x: move?.x ?? 0, y: move?.y ?? 0 };
+      },
+    };
+  }
   get graphicsMode() { return "Fancy"; }
   isOp() { return this._snap().op === true; }
   setOp(v) { write("ent.set", { e: this.id, k: "op", v: !!v }); }
@@ -1170,7 +1191,7 @@ class KoperWorld {
   playMusic() {}
   queueMusic() {}
   stopMusic() {}
-  getDynamicProperty(k) { return K.ask("dyn", { o: "world", a: "get", k }); }
+  getDynamicProperty(k) { return K.ask("dyn", { o: "world", a: "get", k }) ?? undefined; }
   setDynamicProperty(k, v) { write("dyn", { o: "world", a: "set", k, v: v === undefined ? null : v }); }
   getDynamicPropertyIds() { return K.ask("dyn", { o: "world", a: "ids" }) || []; }
   clearDynamicProperties() { write("dyn", { o: "world", a: "clear" }); }

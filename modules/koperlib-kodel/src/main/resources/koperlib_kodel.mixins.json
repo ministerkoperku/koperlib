@@ -8,6 +8,7 @@
   ],
   "client": [
     "KodelModelPartAccessor",
+    "BrFrameMixin",
     "BrStanMixin",
     "BrWyciagMixin",
     "BrDrawDistanceMixin",
@@ -25,7 +26,11 @@
     "KodelArmorVanillaSkipMixin",
     "KodelPlayerHideMixin",
     "KodelItemRendererMixin",
-    "KodelBoneHitMixin"
+    "KodelBoneHitMixin",
+    "KodelPlayerAnimMixin",
+    "KodelPlayerAnimItemMixin",
+    "KodelPlayerAnimFirstPersonMixin",
+    "KodelPlayerAnimFovMixin"
   ],
   "injectors": {
     "defaultRequire": 1

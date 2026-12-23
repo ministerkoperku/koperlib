@@ -3,6 +3,7 @@ package com.koper.koper_lib.kodel;
 import com.koper.koper_lib.kender.KenderBridge;
 import com.koper.koper_lib.kender.KenderFrame;
 import com.koper.koper_lib.kender.KenderVk;
+import com.koper.koper_lib.api.core.KenderModelScene;
 import com.mojang.blaze3d.vertex.PoseStack;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientChunkEvents;
 import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderContext;
@@ -45,7 +46,8 @@ public final class KodelBlockRenderer {
         final boolean animated;    // cached — the per-frame loop must not re-derive this per block
         final boolean gpuEligible; // not translucent -> can ride the raw Vulkan path (tint rides an instance attr now)
         final float tintEnc;       // tint as VALUE r + g*256 + b*65536 — raw rgba8 bits in a float are NaN food
-        final MState mst;          // shared per-model GPU state: 2 field reads instead of map lookups per block per frame
+        final MState mst;          // shared per-variant GPU state: 2 field reads instead of map lookups per block per frame
+        final String gpuKey;       // static: the variant's GPU mesh key (model + visible bones + skin). animated: the model
         int lightCache = -1;       // packed light, refreshed staggered / by the light watchdog
         long trigAt = -1;          // trigger cache — redstone is 6 world reads, NOT per-frame material
         java.util.Set<String> trigSet = java.util.Set.of();
@@ -55,9 +57,13 @@ public final class KodelBlockRenderer {
         Placed(BlockPos pos, KodelBlockBook.Binding bind, BlockState state) {
             this.pos = pos; this.bind = bind; this.state = state;
             this.animated = !bind.anim().isEmpty() || bind.animation() != null || !bind.clips().isEmpty();
-            this.gpuEligible = bind.bones().isEmpty() && bind.boneWhen().isEmpty();
+            // a static block with a bone filter or a state skin gets its own GPU mesh (see Variant), so only
+            // the skinned path still needs one whole mesh per model
+            // skinned: one whole mesh per model, a bone filter rides it as zeroed bones, a state skin cannot
+            this.gpuEligible = bind.renderKind() != 3 && (!animated || bind.textureWhen().isEmpty());
             this.tintEnc = KenderFrame.tintEnc(bind.tint());
-            this.mst = state(bind.model());
+            this.gpuKey = animated ? bind.model() : variant(bind, state).key();
+            this.mst = state(gpuKey);
             if (!this.gpuEligible) this.mst.cpuOnly = true;
             // a stretch/shift op can send a bone far above its own cell (a lift mast climbs 5 blocks),
             // and a model culled by its cell just pops out of view. give those room
@@ -81,7 +87,86 @@ public final class KodelBlockRenderer {
         float[] animInstances = new float[0];
     }
     private record AnimArgs(KodelBlockBook.Binding bind, String target, double clipTime,
-                            java.util.Set<String> active, BlockState state) {}
+                            java.util.Set<String> active, BlockState state, Fade fade) {}
+
+    // a clip change blends from the old clip, still running, into the new one. Placed is rebuilt when
+    // the blockstate changes (that is what switches the clip), so what played last is kept by position
+    static final double FADE_SECONDS = 0.35;
+    record Fade(String from, double fromTime, double start) {}
+    private record Last(String clip, double time) {}
+    private static final Map<Long, Last> LAST_CLIP = new ConcurrentHashMap<>();
+    private static final Map<Long, Fade> FADES = new ConcurrentHashMap<>();
+
+    private record KontraClip(String clip, double start) {}
+    private static final Map<String, KontraClip> KONTRA_CLIPS = new ConcurrentHashMap<>();
+
+    private static double kontraClipTime(long kontraId, BlockPos local, String clip, KodelBlockBook.Binding bind, double now) {
+        if (java.util.Objects.equals(clip, bind.animation())) return now;
+        String key = kontraId + "@" + local.asLong();
+        KontraClip last = KONTRA_CLIPS.get(key);
+        if (last == null || !java.util.Objects.equals(last.clip(), clip)) {
+            last = new KontraClip(clip, now);
+            KONTRA_CLIPS.put(key, last);
+        }
+        return now - last.start();
+    }
+
+    static Fade fadeOf(BlockPos pos, String target, double clipTime, double now) {
+        long key = pos.asLong();
+        Last last = LAST_CLIP.put(key, new Last(target, clipTime));
+        Fade fade = FADES.get(key);
+        if (last != null && !java.util.Objects.equals(last.clip(), target)) {
+            fade = new Fade(last.clip(), last.time(), now);
+            FADES.put(key, fade);
+        }
+        if (fade != null && now - fade.start() >= FADE_SECONDS) {
+            FADES.remove(key);
+            return null;
+        }
+        return fade;
+    }
+
+    // bone world matrices for this frame, mixed with the previous clip while a fade runs
+    private static float[] blended(KodelBook.Entry entry, KodelBlockBook.Binding bind, String clip, double clipTime,
+                                   double now, java.util.Set<String> active, BlockState state, Fade fade) {
+        float[] current = worldOf(entry, buildPoseScratch(bind, clip, clipTime, now, active, state));
+        if (fade == null) return current;
+        current = current.clone();
+        float[] before = worldOf(entry, buildPoseScratch(bind, fade.from(), fade.fromTime() + (now - fade.start()),
+                now, active, state));
+        double x = Math.clamp((now - fade.start()) / FADE_SECONDS, 0.0, 1.0);
+        float f = (float) (x * x * (3 - 2 * x));
+        float[] out = new float[current.length];
+        for (int i = 0; i < out.length; i++) out[i] = before[i] + (current[i] - before[i]) * f;
+        return out;
+    }
+    // one GPU mesh per variant, not per .kodel file. A binding that cuts bones out of its file (bearing
+    // base and rotor share bearing.kodel) or swaps skins by state (lit lamp, powered gate, engine level)
+    // used to fall back to a CPU bake every frame, because the GPU held the whole file once. Now each
+    // (model, visible bones, skin) is its own uploaded mesh and stays instanced in the world and on bodies.
+    record Variant(KodelBlockBook.Binding bind, String key, String model, java.util.Set<String> visible,
+                   net.minecraft.resources.Identifier texture) {}
+    private static final Map<BlockState, Variant> VARIANTS = new ConcurrentHashMap<>();
+
+    static boolean variesMesh(KodelBlockBook.Binding b) {
+        // two blocks may also share a file and only name another skin (drill and drill l2, the scrap crates)
+        return !b.bones().isEmpty() || !b.boneWhen().isEmpty() || !b.textureWhen().isEmpty()
+            || !KodelTextures.ownSkin(b.model(), b.texture());
+    }
+
+    static Variant variant(KodelBlockBook.Binding b, BlockState state) {
+        Variant v = VARIANTS.get(state);
+        if (v != null && v.bind() == b) return v; // a reload hands out new bindings, so identity guards the cache
+        java.util.Set<String> visible = visibleOf(b, state);
+        net.minecraft.resources.Identifier tex = textureAt(b, state);
+        String key = variesMesh(b)
+            ? b.model() + '#' + (visible == null ? "*" : String.join(",", new java.util.TreeSet<>(visible))) + '#' + tex
+            : b.model();
+        v = new Variant(b, key, b.model(), visible == null ? null : java.util.Set.copyOf(visible), tex);
+        VARIANTS.put(state, v);
+        return v;
+    }
+
     private static final Map<String, MState> MODEL_STATE = new ConcurrentHashMap<>();
     static MState state(String model) { return MODEL_STATE.computeIfAbsent(model, k -> new MState()); }
     private static final ThreadLocal<Map<String, float[]>> POSE_SCRATCH =
@@ -110,15 +195,15 @@ public final class KodelBlockRenderer {
     }
 
     private static void staticAdd(Placed p) {
-        STATIC_BY_MODEL.computeIfAbsent(p.bind.model(), k -> new ArrayList<>()).add(p);
+        STATIC_BY_MODEL.computeIfAbsent(p.gpuKey, k -> new ArrayList<>()).add(p);
         STATIC_WATCH.add(p);
     }
 
     private static void staticRemove(Placed p) {
-        List<Placed> l = STATIC_BY_MODEL.get(p.bind.model());
+        List<Placed> l = STATIC_BY_MODEL.get(p.gpuKey);
         if (l != null) {
             l.remove(p);
-            if (l.isEmpty()) STATIC_BY_MODEL.remove(p.bind.model());
+            if (l.isEmpty()) STATIC_BY_MODEL.remove(p.gpuKey);
         }
         int at = STATIC_WATCH.indexOf(p);
         if (at >= 0) {
@@ -143,6 +228,11 @@ public final class KodelBlockRenderer {
             .registerReloadListener(new net.fabricmc.fabric.api.resource.SimpleSynchronousResourceReloadListener() {
                 @Override public net.minecraft.resources.Identifier getFabricId() {
                     return net.minecraft.resources.Identifier.fromNamespaceAndPath("koper_lib", "kender_block_reload");
+                }
+
+                // models and textures are forgotten first, or every block is indexed with the skin it had before
+                @Override public java.util.Collection<net.minecraft.resources.Identifier> getFabricDependencies() {
+                    return List.of(net.minecraft.resources.Identifier.fromNamespaceAndPath(KoperKodelMod.MOD_ID, "kodel_book"));
                 }
 
                 @Override
@@ -170,7 +260,7 @@ public final class KodelBlockRenderer {
         if (old == null) return;
         for (Placed p : old) {
             placedRemove(p);
-            DIRTY.add(p.bind.model());
+            DIRTY.add(p.gpuKey);
         }
     }
 
@@ -183,6 +273,10 @@ public final class KodelBlockRenderer {
         STATIC_BY_MODEL.clear();
         STATIC_WATCH.clear();
         MODEL_STATE.clear();
+        LAST_CLIP.clear();
+        FADES.clear();
+        KONTRA_CLIPS.clear();
+        VARIANTS.clear();
         staticWatchCursor = 0;
         DIRTY.clear();
         ALL_DIRTY = true;
@@ -197,9 +291,10 @@ public final class KodelBlockRenderer {
         LOG_SKIN.clear();
         KodelTriggerBox.clear();
         STATIC_MESH.clear();
+        MOVING_MESH.clear();
         SKIN_MESH.clear();
         KONTRA_MATERIAL.clear();
-        KONTRA_TEXID.clear();
+        KONTRA_VARIANT.clear();
         KONTRA_BATCH.clear();
         KONTRA_LIVE.clear();
         KONTRA_TEX_OK.clear();
@@ -237,13 +332,8 @@ public final class KodelBlockRenderer {
     // already camera-prepared -> isVisible(worldAABB) is the EXACT test MC uses for chunks/entities. zero guessing.
 
     // a clock that FREEZES while the game is paused (singleplayer) so animations stop with the world
-    private static double clockSec;
-    private static long lastNanos;
     private static double clock(Minecraft mc) {
-        long now = System.nanoTime();
-        if (lastNanos != 0 && !mc.isPaused()) clockSec += (now - lastNanos) / 1.0e9;
-        lastNanos = now;
-        return clockSec;
+        return KodelClock.seconds();
     }
 
     // palette check rejects almost every section without touching all its positions; only a section
@@ -277,8 +367,8 @@ public final class KodelBlockRenderer {
 
         List<Placed> old = found.isEmpty() ? INDEX.remove(cp.pack())
                                            : INDEX.put(cp.pack(), new CopyOnWriteArrayList<>(found));
-        if (old != null) for (Placed p : old) { placedRemove(p); DIRTY.add(p.bind.model()); }
-        for (Placed p : found) { placedAdd(p); DIRTY.add(p.bind.model()); }
+        if (old != null) for (Placed p : old) { placedRemove(p); DIRTY.add(p.gpuKey); }
+        for (Placed p : found) { placedAdd(p); DIRTY.add(p.gpuKey); }
     }
 
     // called from KodelBlockUpdateMixin on EVERY client block change — keeps the index live
@@ -293,7 +383,7 @@ public final class KodelBlockRenderer {
                 if (p.pos.equals(ip)) {
                     list.remove(p);
                     placedRemove(p);
-                    DIRTY.add(p.bind.model()); // only THIS model rebuilds, not the whole world
+                    DIRTY.add(p.gpuKey); // only THIS model rebuilds, not the whole world
                     break;
                 }
             }
@@ -304,7 +394,7 @@ public final class KodelBlockRenderer {
             Placed np = new Placed(ip, b, state);
             list.add(np);
             placedAdd(np);
-            DIRTY.add(b.model());
+            DIRTY.add(np.gpuKey);
         }
     }
 
@@ -378,6 +468,7 @@ public final class KodelBlockRenderer {
                     var act = triggers(p, mc.level);
                     String target = selectClip(bind, act);
                     double ct = clipTime(p, target, timeSec);
+                    Fade fade = fadeOf(p.pos, target, ct, timeSec);
                     long frame = Math.round(ct * 60.0); // 60fps anim resolution; synced blocks share the key
                     // shift/stretch read a NUMBER off the blockstate, so two blocks on the same clip and
                     // frame can still be posed differently. without this in the key they all share
@@ -386,13 +477,14 @@ public final class KodelBlockRenderer {
                     String key = bind.model() + '|' + target + '|' + frame + '|' + p.trigKey
                             + stateKey(bind, p.state)
                             + (visible == null ? "" : "|" + new java.util.TreeSet<>(visible));
-                    mesh = bakeCache.get(key);
+                    mesh = fade == null ? bakeCache.get(key) : null;
                     if (mesh == null) {
                         KodelBook.Entry entry = KodelBook.get(bind.model());
                         if (entry == null) continue;
-                        var pose = buildPoseScratch(bind, target, ct, timeSec, act, p.state);
-                        mesh = KodelModelRender.bake(entry.model(), worldOf(entry, pose), null, visible);
-                        bakeCache.put(key, mesh);
+                        // a fading block is posed on its own: two clips mixed, shared by nobody
+                        float[] world = blended(entry, bind, target, ct, timeSec, act, p.state, fade);
+                        mesh = KodelModelRender.bake(entry.model(), world, null, visible);
+                        if (fade == null) bakeCache.put(key, mesh);
                     }
                 } else {
                     java.util.Set<String> visible = visibleOf(bind, p.state);
@@ -400,7 +492,7 @@ public final class KodelBlockRenderer {
                 }
                 if (mesh == null) continue;
 
-                RenderType rt = renderType(bind);
+                RenderType rt = renderType(bind, p.state);
                 int light = KenderFrame.packedLight(mc.level, p.pos); // real world light, not full-bright
                 int tint = bind.tint();                   // procedural color (white = untinted)
                 final float[] fm = mesh;
@@ -430,37 +522,92 @@ public final class KodelBlockRenderer {
         KodelBlockBook.Binding bind = KodelBlockBook.binding(state.getBlock());
         if (bind == null || !bind.onKontra()) return false;
 
-        boolean animated = !bind.anim().isEmpty() || bind.animation() != null || !bind.clips().isEmpty();
-        java.util.Set<String> visible = visibleOf(bind, state);
         KodelBook.Entry entry = KodelBook.get(bind.model());
         if (entry == null) return true; // a model block: suppress vanilla even if the model is missing
-
-        RenderType rt = renderType(bind);
         // no fixed world position on a moving kontra, so no redstone. state triggers ("lit") and
         // code triggers keyed by (kontraId, local) still fire: the engine glows while driving
-        final float[] mesh;
-        if (animated) {
-            double now = System.nanoTime() / 1_000_000_000.0;
-            var act = stateTriggers(bind, state, kontraId, local);
-            // baked now, not inside the lambda: the pose scratch map is reused by the next block
-            mesh = KodelModelRender.bake(entry.model(),
-                worldOf(entry, buildPoseScratch(bind, selectClip(bind, act), now, now, act, state)), null, visible);
-        } else {
-            mesh = staticMesh(bind.model(), visible);
-        }
+        double now = KodelClock.seconds();
+        var active = stateTriggers(bind, state, kontraId, local);
+        float[] mesh;
+        LIVE.set(local == null ? null : liveValues(bind, kontraId, local, state));
+        try {
+            mesh = movingMesh(entry, bind, state, active, now,
+                clip -> kontraClipTime(kontraId, local, clip, bind, now));
+        } finally { LIVE.remove(); }
         if (mesh == null) return true;
-
-        poseStack.pushPose();
-        poseStack.translate(0.5, 0, 0.5); // corner -> center-bottom (same as the static path)
-        applyFacing(poseStack, bind, state);
-        applyBaseTransform(poseStack, bind);
-        collector.submitCustomGeometry(poseStack, rt, (snap, consumer) -> {
-            try {
-                renderStatic(mesh, snap, consumer, 0x00F000F0, OverlayTexture.NO_OVERLAY, 0xFFFFFFFF);
-            } catch (Throwable ignored) {}
-        });
-        poseStack.popPose();
+        submitMovingGeometry(collector, poseStack, state, bind, mesh, 0x00F000F0, 0xFFFFFFFF);
         return true;
+    }
+
+    static KenderModelScene.Result submitForeignModel(OrderedSubmitNodeCollector collector,
+            KenderModelScene.Context context, KodelSceneClocks clocks) {
+        BlockState state = context.state();
+        if (state == null) return KenderModelScene.Result.UNHANDLED;
+        KodelBlockBook.Binding bind = KodelBlockBook.binding(state.getBlock());
+        if (bind == null || !bind.onKontra()) return KenderModelScene.Result.UNHANDLED;
+        KodelBook.Entry entry = KodelBook.get(bind.model());
+        if (entry == null || collector == null) return KenderModelScene.Result.UNAVAILABLE;
+        double now = KodelClock.seconds();
+        var active = stateTriggers(bind, state, ignored -> false);
+        float[] mesh = movingMesh(entry, bind, state, active, now,
+            clip -> clocks.time(context.owner(), context.localPos(), clip, bind.animation(), now));
+        if (mesh == null || mesh.length == 0) return KenderModelScene.Result.UNAVAILABLE;
+        var pose = new PoseStack();
+        PoseStack.Pose corner = context.cornerToCamera();
+        pose.last().set(corner);
+        submitMovingGeometry(collector, pose, state, bind, mesh, context.packedLight(),
+            net.minecraft.util.ARGB.multiply(bind.tint(), context.tint()));
+        return KenderModelScene.Result.SUBMITTED_CPU;
+    }
+
+    private static float[] movingMesh(KodelBook.Entry entry, KodelBlockBook.Binding bind,
+            BlockState state, java.util.Set<String> active, double now,
+            java.util.function.ToDoubleFunction<String> clipClock) {
+        var visible = visibleOf(bind, state);
+        boolean animated = !bind.anim().isEmpty() || bind.animation() != null || !bind.clips().isEmpty();
+        if (!animated) return staticMesh(bind.model(), visible);
+        String clip = selectClip(bind, active);
+        double clipTime = clipClock.applyAsDouble(clip);
+        // Capture the mesh now: the shared pose scratch is overwritten by the next block.
+        float[] world = worldOf(entry, buildPoseScratch(bind, clip, clipTime, now, active, state));
+        // most animated parts stand still most of the time (a burner out, an engine idle): the same
+        // bone pose bakes the same mesh, and baking every one of them every frame took a fifth of the
+        // render thread near a ship (owner 2026-11-20)
+        MovingKey key = new MovingKey(bind.model(), visible, world);
+        float[] cached = MOVING_MESH.get(key);
+        if (cached != null) return cached;
+        float[] mesh = KodelModelRender.bake(entry.model(), world, null, visible);
+        if (MOVING_MESH.size() > MOVING_MESH_MAX) MOVING_MESH.clear();
+        MOVING_MESH.put(new MovingKey(bind.model(), visible == null ? null : java.util.Set.copyOf(visible), world.clone()), mesh);
+        return mesh;
+    }
+
+    private record MovingKey(String model, java.util.Set<String> visible, float[] world) {
+        @Override public boolean equals(Object o) {
+            return o instanceof MovingKey k && model.equals(k.model) && java.util.Objects.equals(visible, k.visible)
+                && java.util.Arrays.equals(world, k.world);
+        }
+        @Override public int hashCode() {
+            return (model.hashCode() * 31 + java.util.Objects.hashCode(visible)) * 31 + java.util.Arrays.hashCode(world);
+        }
+    }
+
+    // a running animation makes a new pose every frame; past this many meshes the cache starts over
+    private static final int MOVING_MESH_MAX = 2048;
+    private static final Map<MovingKey, float[]> MOVING_MESH = new ConcurrentHashMap<>();
+
+    private static void submitMovingGeometry(OrderedSubmitNodeCollector collector, PoseStack poseStack,
+            BlockState state, KodelBlockBook.Binding bind, float[] mesh, int light, int tint) {
+        poseStack.pushPose();
+        try {
+            poseStack.translate(0.5, 0, 0.5);
+            applyFacing(poseStack, bind, state);
+            applyBaseTransform(poseStack, bind);
+            RenderType type = (tint >>> 24) < 255
+                ? RenderTypes.entityTranslucent(textureAt(bind, state)) : renderType(bind, state);
+            collector.submitCustomGeometry(poseStack, type, (snap, consumer) ->
+                renderStatic(mesh, snap, consumer, light, OverlayTexture.NO_OVERLAY, tint));
+        } finally { poseStack.popPose(); }
     }
 
     // ── 2b: direct Vulkan instancing (static + GPU-skinned animated) ──────────
@@ -535,11 +682,16 @@ public final class KodelBlockRenderer {
     // state-only trigger scan for kontra blocks (no world pos → no redstone). code triggers keyed
     // by (kontraId, local) still count when the caller knows them
     private static java.util.Set<String> stateTriggers(KodelBlockBook.Binding b, BlockState state, long kontraId, BlockPos local) {
+        return stateTriggers(b, state, trigger -> local != null && KodelTriggerBox.hasKontra(kontraId, local, trigger));
+    }
+
+    private static java.util.Set<String> stateTriggers(KodelBlockBook.Binding b, BlockState state,
+            java.util.function.Predicate<String> manualTrigger) {
         if (b.triggers().isEmpty()) return java.util.Set.of();
         java.util.Set<String> act = null;
         for (String t : b.triggers()) {
             boolean on = stateTrigger(state, t)
-                || (local != null && KodelTriggerBox.hasKontra(kontraId, local, t));
+                || manualTrigger.test(t);
             if (on) { if (act == null) act = new java.util.HashSet<>(4); act.add(t); }
         }
         return act == null ? java.util.Set.of() : act;
@@ -588,8 +740,15 @@ public final class KodelBlockRenderer {
     // world-static path stays untouched; Rust marks them dynamic so the GPU cull never eats them.
     // render thread only — plain collections + reused temps are fine here.
     private static final Map<String, it.unimi.dsi.fastutil.floats.FloatArrayList> KONTRA_BATCH = new HashMap<>();
-    private static final Map<String, net.minecraft.resources.Identifier> KONTRA_TEXID = new HashMap<>();
+    private static final Map<String, Variant> KONTRA_VARIANT = new HashMap<>();
     private static final Map<String, Integer> KONTRA_MATERIAL = new HashMap<>();
+
+    // render kind plus the pack's "surface" for shader mods with a material pass (GreenMarine)
+    private static void setMaterial(long id, String model, int renderKind) {
+        KenderBridge.geoSetMaterial(id, renderKind);
+        float[] surface = KodelBlockBook.surface(model);
+        if (surface != null) KenderBridge.geoSetSurface(id, surface[0], surface[1]);
+    }
     private static final java.util.Set<String> KONTRA_TEX_OK = new java.util.HashSet<>();
     private static final java.util.Set<String> KONTRA_LIVE = new java.util.HashSet<>();
     private static final Map<String, KodelBlockBook.Binding> KONTRA_SKIN_BIND = new HashMap<>();
@@ -603,7 +762,66 @@ public final class KodelBlockRenderer {
     public static void kontraBegin() {
         for (var l : KONTRA_BATCH.values()) l.clear(); // keep the lists, drop the data — no per-frame alloc churn
         for (var l : KONTRA_SKIN_BATCH.values()) l.clear();
+        for (var g : KONTRA_SKIN_GROUPS.values()) g.clear();
+        for (var k : KONTRA_SKIN_KEYS.values()) k.clear();
+        Minecraft mc = Minecraft.getInstance();
+        kontraNow = mc.level == null ? 0.0 : clock(mc);
     }
+
+    // one bone set per distinct pose of a skinned model on the moving grids this frame. a bone filter
+    // rides it as zeroed matrices for the hidden bones, triggers and live values as their own pose
+    private record SkinGroup(KodelBlockBook.Binding bind, String clip, double clipTime, java.util.Set<String> active,
+                             BlockState state, float[] live, java.util.Set<String> visible) {}
+    private static final Map<String, List<SkinGroup>> KONTRA_SKIN_GROUPS = new HashMap<>();
+    private static final Map<String, Map<String, Integer>> KONTRA_SKIN_KEYS = new HashMap<>();
+    private static double kontraNow;
+
+    // bone base of this block's pose in the model's bone buffer, -1 = the model is not loaded
+    private static int kontraSkinGroup(KodelBlockBook.Binding b, BlockState bs, long gridId, BlockPos local) {
+        KodelBook.Entry entry = KodelBook.get(b.model());
+        if (entry == null) return -1;
+        int boneCount = KodelModelRender.boneCount(entry.model());
+        double now = kontraNow;
+        java.util.Set<String> active = local == null ? java.util.Set.of() : stateTriggers(b, bs, gridId, local);
+        String clip = selectClip(b, active);
+        double clipTime = local == null ? now : kontraClipTime(gridId, local, clip, b, now);
+        float[] live = local == null ? null : liveValues(b, gridId, local, bs);
+        java.util.Set<String> visible = visibleOf(b, bs);
+        StringBuilder key = new StringBuilder(64).append(clip).append('|').append(Math.round(clipTime * 60.0))
+            .append(stateKey(b, bs)).append('|').append(variant(b, bs).key());
+        if (!active.isEmpty()) key.append('|').append(new java.util.TreeSet<>(active));
+        if (live != null) for (float v : live) key.append('|').append(Float.isNaN(v) ? "-" : Integer.toString(Math.round(v * 256f)));
+        var keys = KONTRA_SKIN_KEYS.computeIfAbsent(b.model(), k -> new HashMap<>());
+        var groups = KONTRA_SKIN_GROUPS.computeIfAbsent(b.model(), k -> new ArrayList<>());
+        Integer at = keys.get(key.toString());
+        if (at == null) {
+            at = groups.size();
+            keys.put(key.toString(), at);
+            groups.add(new SkinGroup(b, clip, clipTime, active, bs, live, visible));
+        }
+        return at * boneCount;
+    }
+
+    // the live numbers for each "by" op of this binding, NaN where the blockstate stays in charge
+    private static float[] liveValues(KodelBlockBook.Binding b, long gridId, BlockPos local, BlockState state) {
+        if (!KodelLiveValues.any() || b.anim().isEmpty()) return null;
+        float[] out = null;
+        int i = 0;
+        for (KodelBlockBook.AnimOp op : b.anim()) {
+            if (op.by() != null && !op.by().isEmpty()) {
+                float v = KodelLiveValues.get(op.by(), gridId, local, state);
+                if (!Float.isNaN(v)) {
+                    if (out == null) { out = new float[b.anim().size()]; java.util.Arrays.fill(out, Float.NaN); }
+                    out[i] = v;
+                }
+            }
+            i++;
+        }
+        return out;
+    }
+
+    // live numbers for the pose being built on this thread, indexed like the binding's anim ops
+    private static final ThreadLocal<float[]> LIVE = new ThreadLocal<>();
 
     // true = the GPU path owns this block (skip the CPU submit). false = let the CPU draw it
     // (not geo / animated / translucent / texture not on the Vulkan path yet).
@@ -618,18 +836,32 @@ public final class KodelBlockRenderer {
     public static boolean kontraSubmit(Level level, KodelBlockBook.Binding b, BlockState bs, float kx, float ky, float kz,
                                        org.joml.Quaternionf rot, float ox, float oy, float oz,
                                        BlockPos worldBlockPos, int light) {
-        if (b == null || !b.onKontra() || !KenderFrame.vulkanActive()) return false;
-        // the GPU feeder uploads ONE mesh per model name, so a bone-filtered binding ("bones": [...])
-        // would draw the whole file — a lift platform showing the foot and mast too. same rule the
-        // static path already applies through Placed.gpuEligible: filtered bindings take the CPU submit
-        if (!b.bones().isEmpty() || !b.boneWhen().isEmpty()) return false;
-        boolean animated = !b.anim().isEmpty() || b.animation() != null || !b.clips().isEmpty();
-        // instanced kontra anim shares ONE bone set per model — per-block trigger states can't ride
-        // it, so triggered bindings take the CPU submit (counts are small, it's fine)
-        if (animated && !b.triggers().isEmpty()) return false;
+        return kontraSubmit(level, b, bs, kx, ky, kz, rot, ox, oy, oz, worldBlockPos, light, 0L, null);
+    }
 
-        String model = b.model();
-        KONTRA_TEXID.putIfAbsent(model, b.texture());
+    // with the grid and local cell: per block poses (triggers, live values) can ride the GPU too
+    public static boolean kontraSubmit(Level level, KodelBlockBook.Binding b, BlockState bs, float kx, float ky, float kz,
+                                       org.joml.Quaternionf rot, float ox, float oy, float oz,
+                                       BlockPos worldBlockPos, int light, long gridId, BlockPos local) {
+        if (b == null || !b.onKontra() || !KenderFrame.vulkanActive()) return false;
+        if (b.renderKind() == 3) return false;
+        boolean animated = !b.anim().isEmpty() || b.animation() != null || !b.clips().isEmpty();
+        // the skinned feeder holds ONE whole mesh per model, so a state skin cannot ride it. a bone
+        // filter rides it as zeroed bones, triggers need the local cell to pick each block's pose.
+        // static blocks get a mesh per variant (bearing base and rotor, lit lamp, engine level)
+        if (animated && (!b.textureWhen().isEmpty() || (!b.triggers().isEmpty() && local == null))) return false;
+
+        String model;
+        int boneBase = 0;
+        if (animated) {
+            model = b.model();
+            boneBase = kontraSkinGroup(b, bs, gridId, local);
+            if (boneBase < 0) return false;
+        } else {
+            Variant v = variant(b, bs);
+            model = v.key();
+            KONTRA_VARIANT.putIfAbsent(model, v);
+        }
         KONTRA_MATERIAL.putIfAbsent(model, b.renderKind());
         var l = (animated ? KONTRA_SKIN_BATCH : KONTRA_BATCH)
             .computeIfAbsent(model, k -> new it.unimi.dsi.fastutil.floats.FloatArrayList());
@@ -648,8 +880,10 @@ public final class KodelBlockRenderer {
         t[17] = ((light >> 20) & 0xF) / 15f;
         if (animated) {
             l.addElements(l.size(), t, 0, 18);
-            l.add(0.0f); // shared bone set for this model/frame
+            l.add((float) boneBase); // this block's pose in the model's bone buffer
             l.add(KenderFrame.tintEnc(b.tint()));
+            l.add(0.0f); // u offset: the skinned stride is 22 floats, a short record shifts every instance after it
+            l.add(0.0f); // v offset
         } else {
             t[18] = KenderFrame.tintEnc(b.tint());
             l.addElements(l.size(), t, 0, 19);
@@ -669,19 +903,21 @@ public final class KodelBlockRenderer {
             String model = e.getKey();
             var data = e.getValue();
             if (data.isEmpty()) continue;
+            Variant variant = KONTRA_VARIANT.get(model); // `model` is the variant key here
+            if (variant == null) continue;
             long id = MODEL_IDS.computeIfAbsent(model + "|kontra", k -> NEXT_MODEL_ID.getAndIncrement());
             if (UPLOADED.add(id)) {
-                float[] mesh = staticMesh(model, null);
+                float[] mesh = staticMesh(variant.model(), variant.visible());
                 if (mesh == null) { UPLOADED.remove(id); continue; }
                 if (KenderBridge.geoUploadModel(id, mesh) != 0) {
                     UPLOADED.remove(id);
                     continue;
                 }
                 KenderBridge.geoSetDynamic(id); // moves every frame -> never GPU-culled
-                KenderBridge.geoSetMaterial(id, KONTRA_MATERIAL.getOrDefault(model, 0));
+                setMaterial(id, variant.model(), KONTRA_MATERIAL.getOrDefault(model, 0));
             }
             if (!KONTRA_TEX_OK.contains(model)) {
-                long texView = KenderVk.textureImageView(KodelTextures.of(model, KONTRA_TEXID.get(model)));
+                long texView = KenderVk.textureImageView(variant.texture());
                 if (texView != 0L) {
                     KenderBridge.geoSetTexture(id, texView);
                     KONTRA_TEX_OK.add(model);
@@ -689,6 +925,7 @@ public final class KodelBlockRenderer {
                 }
             }
             KenderBridge.geoSetInstances(id, data.elements(), data.size());
+            KodelRayFeed.put(model + "|kontra", variant.model(), data.elements(), data.size(), 19);
             com.koper.koper_lib.kender.KontraLagSniffer.uploaded(data.size());
             KONTRA_LIVE.add(model);
         }
@@ -699,6 +936,7 @@ public final class KodelBlockRenderer {
             if (data != null && !data.isEmpty()) return false;
             Long id = MODEL_IDS.get(m + "|kontra");
             if (id != null) KenderBridge.geoSetInstances(id, null);
+            KodelRayFeed.clear(m + "|kontra");
             return true;
         });
     }
@@ -706,7 +944,7 @@ public final class KodelBlockRenderer {
     private static void flushKontraSkinned() {
         Minecraft mc = Minecraft.getInstance();
         if (mc.level == null) return;
-        double now = clock(mc);
+        double now = kontraNow;
         for (var e : KONTRA_SKIN_BATCH.entrySet()) {
             String model = e.getKey();
             var data = e.getValue();
@@ -725,7 +963,7 @@ public final class KodelBlockRenderer {
                 }
                 SKIN_UPLOADED.add(id);
                 KenderBridge.geoSetDynamic(id);
-                KenderBridge.geoSetMaterial(id, bind.renderKind());
+                setMaterial(id, model, bind.renderKind());
             }
 
             long texView = KenderVk.textureImageView(texture(bind));
@@ -735,15 +973,29 @@ public final class KodelBlockRenderer {
             var bones = KONTRA_SKIN_BONES.computeIfAbsent(model,
                 k -> new it.unimi.dsi.fastutil.floats.FloatArrayList());
             bones.clear();
-            // triggered bindings never reach this feeder (kontraSubmit bails them to CPU) — default clip only
-            var pose = buildPoseScratch(bind, bind.animation(), now, now, java.util.Set.of(), null);
-            appendBones(entry, pose, bones);
+            List<SkinGroup> groups = KONTRA_SKIN_GROUPS.get(model);
+            if (groups == null || groups.isEmpty()) { KONTRA_SKIN_OK.remove(model); continue; }
+            var modelBones = entry.model().bones;
+            for (SkinGroup g : groups) {
+                LIVE.set(g.live());
+                float[] matrices;
+                try {
+                    matrices = KodelModelRender.boneMatricesForKender(worldOf(entry,
+                        buildPoseScratch(g.bind(), g.clip(), g.clipTime(), now, g.active(), g.state())), null);
+                } finally { LIVE.remove(); }
+                if (g.visible() != null) // a hidden bone's own cubes collapse to a point, its children keep theirs
+                    for (int bi = 0; bi < modelBones.size(); bi++)
+                        if (!g.visible().contains(modelBones.get(bi).name))
+                            java.util.Arrays.fill(matrices, bi * 16, bi * 16 + 16, 0f);
+                bones.addElements(bones.size(), matrices);
+            }
             if (bones.isEmpty()
                     || KenderBridge.geoSetBones(id, bones.elements(), bones.size()) != 0
                     || KenderBridge.geoSetInstancesSkinned(id, data.elements(), data.size()) != 0) {
                 KONTRA_SKIN_OK.remove(model);
                 continue;
             }
+            KodelRayFeed.put(model + "|kontra|skin", model, data.elements(), data.size(), 22);
             if (KONTRA_SKIN_OK.add(model))
                 com.koper.koper_lib.coremod.KoperCore.LOGGER.info("[kodel-blocks] {} -> Vulkan (animated kontra feeder)", model);
             KONTRA_SKIN_LIVE.add(model);
@@ -753,6 +1005,7 @@ public final class KodelBlockRenderer {
             if (data != null && !data.isEmpty()) return false;
             Long id = MODEL_IDS.get(model + "|kontra|skin");
             if (id != null) KenderBridge.geoSetInstancesSkinned(id, null);
+            KodelRayFeed.clear(model + "|kontra|skin");
             return true;
         });
     }
@@ -775,7 +1028,7 @@ public final class KodelBlockRenderer {
             Placed p = STATIC_WATCH.get(staticWatchCursor++);
             if (!p.gpuEligible || !p.mst.texReady) continue;
             int l = KenderFrame.packedLight(mc.level, p.pos);
-            if (l != p.lightCache) { p.lightCache = l; DIRTY.add(p.bind.model()); }
+            if (l != p.lightCache) { p.lightCache = l; DIRTY.add(p.gpuKey); }
         }
 
         boolean all = ALL_DIRTY;
@@ -803,8 +1056,8 @@ public final class KodelBlockRenderer {
             if (byModel.containsKey(m)) continue;
             Long id = MODEL_IDS.get(m);
             if (id == null) continue;
-            if (m.endsWith("|skin")) { if (all) KenderBridge.geoSetInstancesSkinned(id, null); }
-            else if (UPLOADED.contains(id)) KenderBridge.geoSetInstances(id, null);
+            if (m.endsWith("|skin")) { if (all) { KenderBridge.geoSetInstancesSkinned(id, null); KodelRayFeed.clear(m.substring(0, m.length() - 5) + "|world|skin"); } }
+            else if (UPLOADED.contains(id)) { KenderBridge.geoSetInstances(id, null); KodelRayFeed.clear(m + "|world"); }
         }
 
         org.joml.Matrix4f im = new org.joml.Matrix4f();
@@ -812,16 +1065,18 @@ public final class KodelBlockRenderer {
             String model = e.getKey();
             long id = MODEL_IDS.computeIfAbsent(model, k -> NEXT_MODEL_ID.getAndIncrement());
             List<Placed> blocks = e.getValue();
+            Placed first = blocks.get(0);
+            Variant variant = variant(first.bind, first.state); // `model` is the variant key here
             if (UPLOADED.add(id)) {
-                float[] mesh = staticMesh(model, null);
+                float[] mesh = staticMesh(variant.model(), variant.visible());
                 if (mesh != null) {
                     KenderBridge.geoUploadModel(id, mesh);
-                    KenderBridge.geoSetMaterial(id, blocks.get(0).bind.renderKind());
-                }
+                    setMaterial(id, variant.model(), first.bind.renderKind());
+                } else UPLOADED.remove(id);
             }
-            // bind the model's texture (may not be loaded yet -> heartbeat retries until it is)
+            // bind the variant's texture (may not be loaded yet -> heartbeat retries until it is)
             MState st = state(model);
-            long texView = KenderVk.textureImageView(texture(blocks.get(0).bind));
+            long texView = KenderVk.textureImageView(variant.texture());
             if (texView != 0L) {
                 KenderBridge.geoSetTexture(id, texView);
                 TEX_WAIT.remove(model);
@@ -847,6 +1102,7 @@ public final class KodelBlockRenderer {
                 o += 19;
             }
             KenderBridge.geoSetInstances(id, inst);
+            KodelRayFeed.put(model + "|world", variant.model(), inst, inst.length, 19);
             if (texView != 0L) st.texReady = true; // flip AFTER instances exist so MC never drops a block early
         }
     }
@@ -854,6 +1110,10 @@ public final class KodelBlockRenderer {
     // GPU skinning feeder — runs every frame for animated blocks. per UNIQUE anim state: one bone-tree
     // walk -> bone matrices into the SSBO. per block: 20 floats. no mesh bake, no per-block submit.
     // the same-state sharing means 100 synced kapokas = 1 walk + 100 cheap instances.
+    // floats per skinned instance, matching KenderBridge.geoSetInstancesSkinned and SKIN_INST_STRIDE in
+    // geo.rs: mat4, block and sky light, bone base, tint, u and v offset
+    private static final int SKIN_STRIDE = 22;
+
     private static void prepAnimated() {
         if (ANIM_BY_MODEL.isEmpty()) return;
         Minecraft mc = Minecraft.getInstance();
@@ -888,7 +1148,7 @@ public final class KodelBlockRenderer {
                     continue;
                 }
                 SKIN_UPLOADED.add(id);
-                KenderBridge.geoSetMaterial(id, list.get(0).bind.renderKind());
+                setMaterial(id, model, list.get(0).bind.renderKind());
             }
             KodelBlockBook.Binding bind0 = list.get(0).bind;
             long texView = KenderVk.textureImageView(texture(bind0));
@@ -909,7 +1169,7 @@ public final class KodelBlockRenderer {
             List<String> order = st.groupOrder;
             List<AnimArgs> groupArgs = st.groupArgs;
             groupIdx.clear(); order.clear(); groupArgs.clear();
-            int needed = list.size() * 20;
+            int needed = list.size() * SKIN_STRIDE;
             if (st.animInstances.length < needed)
                 st.animInstances = new float[Math.max(needed, Math.max(64, st.animInstances.length * 2))];
             float[] inst = st.animInstances;
@@ -922,40 +1182,53 @@ public final class KodelBlockRenderer {
                 var act = triggers(p, mc.level);
                 String target = selectClip(p.bind, act);
                 double ct = clipTime(p, target, timeSec); // default clips share the clock -> whole model = ONE walk
+                Fade fade = fadeOf(p.pos, target, ct, timeSec);
                 long frame = Math.round(ct * 60.0);
                 // + the state numbers, same as the cpu bake cache. without them every suspension on
-                // screen shared the first one's compression
-                String key = target + '|' + frame + '|' + p.trigKey + stateKey(p.bind, p.state);
+                // screen shared the first one's compression. a fading block gets a group of its own
+                // the variant too: two bindings of one file (lift foot and top) show different bones
+                String key = target + '|' + frame + '|' + p.trigKey + stateKey(p.bind, p.state)
+                        + '|' + variant(p.bind, p.state).key()
+                        + (fade == null ? "" : "|fade@" + p.pos.asLong());
                 Integer gi = groupIdx.get(key);
                 if (gi == null) {
                     gi = order.size();
                     groupIdx.put(key, gi);
                     order.add(key);
-                    groupArgs.add(new AnimArgs(p.bind, target, ct, act, p.state));
+                    groupArgs.add(new AnimArgs(p.bind, target, ct, act, p.state, fade));
                 }
                 // light: cached + staggered refresh, NOT a light-engine query per block per frame
                 if (p.lightCache < 0 || ((KenderFrame.frameNo() + (p.pos.hashCode() & 15)) & 15) == 0)
                     p.lightCache = KenderFrame.packedLight(mc.level, p.pos);
-                int o = n * 20;
+                int o = n * SKIN_STRIDE;
                 instMatrix(im, p, p.bind);
                 im.get(inst, o);
                 inst[o+16] = ((p.lightCache >> 4)  & 0xF) / 15f;
                 inst[o+17] = ((p.lightCache >> 20) & 0xF) / 15f;
                 inst[o+18] = gi * boneCount;
-                inst[o+19] = p.tintEnc; // the old pad float — tint rides here, stride unchanged
+                inst[o+19] = p.tintEnc;
+                inst[o+20] = 0f; // u offset
+                inst[o+21] = 0f; // v offset
                 n++;
             }
-            if (n == 0) { KenderBridge.geoSetInstancesSkinned(id, null); st.gpuAnim = true; continue; }
+            if (n == 0) { KenderBridge.geoSetInstancesSkinned(id, null); KodelRayFeed.clear(model + "|world|skin"); st.gpuAnim = true; continue; }
 
             // pass 2: bone walks + SSBO upload — ONLY when the state set actually moved. a 60fps-bucketed
             // clip at 300fps = ~80% skips. procedural ops (spin/sway) use continuous time -> never skip.
-            boolean procedural = !bind0.anim().isEmpty();
+            boolean procedural = !bind0.anim().isEmpty() || groupArgs.stream().anyMatch(a -> a.fade() != null);
             if (procedural || !order.equals(BONE_ORDER.get(model))) {
                 var bones = st.bones;
                 bones.clear();
+                var modelBones = entry.model().bones;
                 for (AnimArgs ga : groupArgs) {
-                    var pose = buildPoseScratch(ga.bind, ga.target, ga.clipTime, timeSec, ga.active, ga.state());
-                    appendBones(entry, pose, bones);
+                    float[] world = blended(entry, ga.bind, ga.target, ga.clipTime, timeSec, ga.active, ga.state(), ga.fade());
+                    float[] matrices = KodelModelRender.boneMatricesForKender(world, null);
+                    java.util.Set<String> visible = visibleOf(ga.bind, ga.state());
+                    if (visible != null) // a hidden bone's own cubes collapse to a point, its children keep theirs
+                        for (int bi = 0; bi < modelBones.size(); bi++)
+                            if (!visible.contains(modelBones.get(bi).name))
+                                java.util.Arrays.fill(matrices, bi * 16, bi * 16 + 16, 0f);
+                    bones.addElements(bones.size(), matrices);
                 }
                 if (KenderBridge.geoSetBones(id, bones.elements(), bones.size()) != 0) {
                     SKIN_FALLBACK.add(model); st.gpuAnim = false;
@@ -964,7 +1237,8 @@ public final class KodelBlockRenderer {
                 }
                 BONE_ORDER.put(model, List.copyOf(order));
             }
-            if (KenderBridge.geoSetInstancesSkinned(id, inst, n * 20) != 0) {
+            KodelRayFeed.put(model + "|world|skin", model, inst, n * SKIN_STRIDE, SKIN_STRIDE);
+            if (KenderBridge.geoSetInstancesSkinned(id, inst, n * SKIN_STRIDE) != 0) {
                 SKIN_FALLBACK.add(model); st.gpuAnim = false;
                 continue;
             }
@@ -977,11 +1251,29 @@ public final class KodelBlockRenderer {
 
 
     private static RenderType renderType(KodelBlockBook.Binding b) {
+        return renderType(b, null);
+    }
+
+    private static RenderType renderType(KodelBlockBook.Binding b, BlockState state) {
+        net.minecraft.resources.Identifier texture = textureAt(b, state);
         return switch (b.renderKind()) {
-            case 1 -> RenderTypes.entityTranslucent(texture(b));
-            case 2 -> RenderTypes.entitySolid(texture(b));
-            default -> RenderTypes.entityCutout(texture(b));
+            case 1 -> RenderTypes.entityTranslucent(texture);
+            case 2 -> RenderTypes.entitySolid(texture);
+            case 3 -> RenderTypes.entityCutoutCull(texture);
+            default -> RenderTypes.entityCutout(texture);
         };
+    }
+
+    /** The skin a binding draws with in this state: the first texture_when that holds, else its texture. */
+    public static net.minecraft.resources.Identifier textureAt(KodelBlockBook.Binding b, BlockState state) {
+        if (state != null)
+            for (KodelBlockBook.Skin skin : b.textureWhen()) {
+                if (!holds(state, skin.condition())) continue;
+                net.minecraft.resources.Identifier id = KodelTextures.variant(b.model(), skin.name(), skin.texture());
+                if (id != null) return id;
+                break;
+            }
+        return texture(b);
     }
 
     // rotate_by: spin the model to the blockstate's facing (models are authored facing NORTH).
@@ -1077,6 +1369,8 @@ public final class KodelBlockRenderer {
         return mesh;
     }
 
+    static float[] restMesh(String model) { return staticMesh(model, null); }
+
     // stride 9 with a bone id per vertex, for GPU skinning
     private static float[] skinnedMesh(String model) {
         float[] cached = SKIN_MESH.get(model);
@@ -1093,7 +1387,7 @@ public final class KodelBlockRenderer {
     }
 
     // a model-space mesh (stride 8: x y z u v nx ny nz) drawn through the pose it was submitted with
-    private static void renderStatic(float[] mesh, PoseStack.Pose pose, com.mojang.blaze3d.vertex.VertexConsumer vc,
+    static void renderStatic(float[] mesh, PoseStack.Pose pose, com.mojang.blaze3d.vertex.VertexConsumer vc,
                                      int light, int overlay, int tint) {
         org.joml.Matrix4f m = pose.pose();
         org.joml.Vector3f p = new org.joml.Vector3f();
@@ -1115,8 +1409,13 @@ public final class KodelBlockRenderer {
     private static void fillPose(Map<String, float[]> map, KodelBlockBook.Binding b, double t,
                                  java.util.Set<String> active, BlockState state) {
         // procedural ops, additive on top of whatever the clip does to the bone
+        float[] live = LIVE.get();
+        int opAt = -1;
         for (KodelBlockBook.AnimOp op : b.anim()) {
-            if (!op.when().isEmpty() && !active.contains(op.when())) continue;
+            opAt++;
+            float by = live != null && opAt < live.length && !Float.isNaN(live[opAt]) ? live[opAt] : stateNumber(state, op.by());
+            if (!op.when().isEmpty() && (op.when().startsWith("!")
+                    ? active.contains(op.when().substring(1)) : !active.contains(op.when()))) continue;
             float[] v = map.computeIfAbsent(op.bone(), k -> new float[9]);
             if (v.length < 9) { // a clip got here first and sized it for rot+translation only
                 v = java.util.Arrays.copyOf(v, 9);
@@ -1124,12 +1423,14 @@ public final class KodelBlockRenderer {
             }
             float ph = (float) Math.toRadians(op.phase());
             switch (op.kind()) {
-                case KodelBlockBook.SHIFT -> v[3 + op.axis()] += (op.amp() / 16f) * stateNumber(state, op.by());
-                case KodelBlockBook.STRETCH -> v[6 + op.axis()] = 1f + op.amp() * stateNumber(state, op.by());
+                case KodelBlockBook.SHIFT -> v[3 + op.axis()] += (op.amp() / 16f) * by;
+                case KodelBlockBook.STRETCH -> v[6 + op.axis()] = 1f + op.amp() * by;
                 // "by" makes the speed a blockstate number: a bearing plate turns as fast as its engine
                 case KodelBlockBook.SPIN -> v[op.axis()] += (float) Math.toRadians((op.speed()
-                        * (op.by() == null || op.by().isEmpty() ? 1f : stateNumber(state, op.by())) * t) % 360.0);
-                case KodelBlockBook.HOLD -> v[op.axis()] += (float) Math.toRadians(op.amp());
+                        * (op.by() == null || op.by().isEmpty() ? 1f : by) * t) % 360.0);
+                // with "by" the angle is per unit of a blockstate number: a helm's wheel turned as far as its steer
+                case KodelBlockBook.HOLD -> v[op.axis()] += (float) Math.toRadians(op.amp())
+                        * (op.by() == null || op.by().isEmpty() ? 1f : by);
                 case KodelBlockBook.SWAY -> v[op.axis()] += (float) Math.toRadians(op.amp())
                         * (float) Math.sin(2 * Math.PI * op.speed() * t + ph);
                 case KodelBlockBook.BOB  -> v[3 + op.axis()] += (op.amp() / 16f)
@@ -1138,13 +1439,43 @@ public final class KodelBlockRenderer {
         }
     }
 
+    /** The bones a binding shows for a state; null = every bone. Item icons ask with the default state. */
+    public static java.util.Set<String> visibleAt(KodelBlockBook.Binding bind, BlockState state) {
+        return visibleOf(bind, state);
+    }
+
     private static java.util.Set<String> visibleOf(KodelBlockBook.Binding bind, BlockState state) {
         if (bind.bones().isEmpty()) return null;
         if (bind.boneWhen().isEmpty()) return bind.bones();
         java.util.Set<String> visible = new java.util.HashSet<>(bind.bones());
         for (var condition : bind.boneWhen().entrySet())
-            if (!stateTrigger(state, condition.getValue())) visible.remove(condition.getKey());
+            if (!holds(state, condition.getValue())) visible.remove(condition.getKey());
         return visible;
+    }
+
+    // a bone_when condition: a boolean property's name, or a number property compared,
+    // "level>=3", "level<=2", "level=4"
+    static boolean holds(BlockState state, String condition) {
+        condition = condition.trim();
+        if (condition.startsWith("!")) return !holds(state, condition.substring(1));
+        // "powered=true" / "powered=false" on a boolean property
+        int eq = condition.indexOf('=');
+        if (eq > 0 && condition.indexOf('<') < 0 && condition.indexOf('>') < 0) {
+            String value = condition.substring(eq + 1).trim();
+            if (value.equals("true") || value.equals("false"))
+                return stateTrigger(state, condition.substring(0, eq).trim()) == value.equals("true");
+        }
+        for (String op : new String[] {">=", "<=", "="}) {
+            int at = condition.indexOf(op);
+            if (at <= 0) continue;
+            String name = condition.substring(0, at).trim();
+            int want;
+            try { want = Integer.parseInt(condition.substring(at + op.length()).trim()); }
+            catch (NumberFormatException bad) { return false; }
+            int have = (int) stateNumber(state, name);
+            return switch (op) { case ">=" -> have >= want; case "<=" -> have <= want; default -> have == want; };
+        }
+        return stateTrigger(state, condition);
     }
 
     // every state-driven number this binding poses with, so bake caches can tell two heights apart
@@ -1158,7 +1489,7 @@ public final class KodelBlockRenderer {
         }
         for (String property : new java.util.TreeSet<>(bind.boneWhen().values())) {
             if (out == null) out = new StringBuilder();
-            out.append('|').append(property).append('=').append(stateTrigger(state, property));
+            out.append('|').append(property).append('=').append(holds(state, property));
         }
         return out == null ? "" : out.toString();
     }

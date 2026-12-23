@@ -7,6 +7,7 @@ pub mod pipeline;
 pub mod pass;
 pub mod buffer;
 pub mod geo;
+pub mod hull;
 pub mod particles;
 #[cfg_attr(not(feature = "vk"), allow(dead_code))]
 pub mod meshes;
@@ -49,6 +50,8 @@ static CTX: OnceLock<KenderVkCtx> = OnceLock::new();
 
 pub fn ctx() -> Option<&'static KenderVkCtx> { CTX.get() }
 
+pub static PREFERRED_PHYS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
 // ── init ──────────────────────────────────────────────────────────────────────
 
 pub unsafe fn init_from_handles(
@@ -82,7 +85,17 @@ pub unsafe fn init_from_handles(
         // pick first physical device — single-GPU machines only have one
         // multi-GPU: take the one MC's device was created on (heuristic: first = discrete)
         let phys_devs = instance.enumerate_physical_devices().map_err(|_| -3i32)?;
-        let phys_dev  = phys_devs.into_iter().next().ok_or(-4i32)?;
+        let wanted = PREFERRED_PHYS.load(std::sync::atomic::Ordering::Relaxed);
+        let phys_dev = match phys_devs.iter().copied().find(|d| wanted != 0 && d.as_raw() as i64 == wanted) {
+            Some(d) => d,
+            None => {
+                if phys_devs.len() > 1 {
+                    crate::klog(&format!("[Kender] {} GPUs and MC's own is unknown (0x{:x}), taking the first; buffers fail if it is the wrong one",
+                        phys_devs.len(), wanted));
+                }
+                phys_devs.into_iter().next().ok_or(-4i32)?
+            }
+        };
         let mem_props = instance.get_physical_device_memory_properties(phys_dev);
 
         let raw_dev = vk::Device::from_raw(vk_device as u64);

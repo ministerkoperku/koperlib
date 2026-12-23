@@ -73,7 +73,7 @@ public final class KodelModelRender {
                 if (Math.abs(normalMat.determinant()) > 1e-9f) normalMat.invert().transpose();
                 for (int f = 0; f < 6; f++) {
                     KodelModel.KodelFace face = cube.faces[f];
-                    if (face == null) continue;
+                    if (noFace(face) || sliver(cube, f)) continue;
                     float[][] quad = faceQuad(cube, f);
                     normal.set(NORMAL[f]);
                     flipInwardFlatNormal(cube, normal);
@@ -242,7 +242,7 @@ public final class KodelModelRender {
                 if (Math.abs(normalMat.determinant()) > 1e-9f) normalMat.invert().transpose();
                 for (int f = 0; f < 6; f++) {
                     KodelModel.KodelFace face = cube.faces[f];
-                    if (face == null) continue;
+                    if (noFace(face) || sliver(cube, f)) continue;
                     float[][] quad = faceQuad(cube, f);
                     normal.set(NORMAL[f]);
                     flipInwardFlatNormal(cube, normal);
@@ -404,6 +404,22 @@ public final class KodelModelRender {
         if (normal.x < 0 && (c.size[1] == 0f || c.size[2] == 0f)) normal.mul(-1, 1, 1);
         if (normal.y < 0 && (c.size[0] == 0f || c.size[2] == 0f)) normal.mul(1, -1, 1);
         if (normal.z < 0 && (c.size[0] == 0f || c.size[1] == 0f)) normal.mul(1, 1, -1);
+    }
+
+    // an editor leaves a face out by giving it no uv rect. drawn anyway it paints the whole side with
+    // the texture's top left pixel, which turned a torch's one-sided glow planes into a solid grey box
+    private static boolean noFace(KodelModel.KodelFace face) {
+        return face == null || face.uw == 0f && face.vh == 0f;
+    }
+
+    // a flat cube's side along its zero axis: no area in Blockbench, so never seen there. here the cube gets
+    // FLAT_THICKNESS so its two faces do not fight, which gave these sides a sliver of width, textured by a
+    // line of texels wherever their uv pointed: a dark line along every flat plane seen edge on (owner
+    // 2026-11-20, burner flames; "anything without one of X, Y or Z has one now and takes some colour")
+    private static boolean sliver(KodelModel.KodelCube c, int face) {
+        for (int ax = 0; ax < 3; ax++)
+            if (c.size[ax] == 0f && (U_AXIS[face][ax] != 0f || V_AXIS[face][ax] != 0f)) return true;
+        return false;
     }
 
     private static float[] faceUv(KodelModel.KodelFace face, int f, int k) {

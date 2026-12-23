@@ -94,6 +94,8 @@ public final class RapierKoperer implements PhysKoperer {
                 JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT));
         if (h == null || worldId == 0) return 0L;
         int count = blockCoords.length / 3;
+        // rust reads count masses straight off the pointer, a short array is a read past the end
+        if (masses.length < count) { err("spawn_kontraktion", new IllegalArgumentException(masses.length + " masses for " + count + " blocks")); return 0L; }
         try (Arena a = Arena.ofConfined()) {
             MemorySegment blockSeg = a.allocateFrom(JAVA_INT, blockCoords);
             MemorySegment massSeg  = a.allocateFrom(JAVA_FLOAT, masses);
@@ -110,6 +112,7 @@ public final class RapierKoperer implements PhysKoperer {
                 JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT));
         if (h == null || worldId == 0) return 0L;
         int blockCount = offsets.length / 3;
+        if (masses.length < blockCount) { err("spawn_kontraktion_offsets", new IllegalArgumentException(masses.length + " masses for " + blockCount + " blocks")); return 0L; }
         try (Arena a = Arena.ofConfined()) {
             MemorySegment offSeg  = a.allocateFrom(JAVA_FLOAT, offsets);
             MemorySegment massSeg = a.allocateFrom(JAVA_FLOAT, masses);
@@ -122,13 +125,13 @@ public final class RapierKoperer implements PhysKoperer {
     @Override
     public int getAllTransforms(long worldId, float[] outBuf, int capacity) {
         var h = fn("koper_khysics_get_all_transforms", INT_LONG_PTR_INT);
-        if (h == null || worldId == 0) return 0;
-        try (Arena a = Arena.ofConfined()) {
-            MemorySegment buf = a.allocate(JAVA_FLOAT, capacity * (long) TRANSFORM_STRIDE);
+        if (h == null || worldId == 0 || capacity <= 0) return 0;
+        try {
+            MemorySegment buf = scratch(capacity * (long) TRANSFORM_STRIDE * 4L);
             int count = (int) h.invoke(worldId, buf, capacity);
             if (count > 0) {
                 int floats = Math.min(count * TRANSFORM_STRIDE, outBuf.length);
-                for (int i = 0; i < floats; i++) outBuf[i] = buf.getAtIndex(JAVA_FLOAT, i);
+                MemorySegment.copy(buf, JAVA_FLOAT, 0, outBuf, 0, floats);
             }
             return count;
         } catch (Throwable e) { err("get_all_transforms", e); return 0; }
@@ -147,6 +150,20 @@ public final class RapierKoperer implements PhysKoperer {
             for (int i = 0; i < 6; i++) out[i] = buf.getAtIndex(JAVA_FLOAT, i);
             return out;
         } catch (Throwable e) { err("profile", e); return null; }
+    }
+
+    @Override
+    public float[] lag(long worldId) {
+        var h = fn("koper_khysics_lag", INT_LONG_PTR_INT);
+        if (h == null || worldId == 0) return null;
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment buf = a.allocate(JAVA_FLOAT, 16);
+            int count = (int) h.invoke(worldId, buf, 16);
+            if (count < 16) return null;
+            float[] out = new float[16];
+            for (int i = 0; i < 16; i++) out[i] = buf.getAtIndex(JAVA_FLOAT, i);
+            return out;
+        } catch (Throwable e) { err("lag", e); return null; }
     }
 
     @Override
@@ -196,6 +213,19 @@ public final class RapierKoperer implements PhysKoperer {
     }
 
     @Override
+    public boolean applyLocalImpulseAtPoint(long worldId, long kontraId,
+                                            float ix, float iy, float iz,
+                                            float px, float py, float pz) {
+        var h = fn("koper_khysics_apply_local_impulse_at_point",
+            FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_LONG,
+                JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT,
+                JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT));
+        if (h == null || worldId == 0) return false;
+        try { h.invoke(worldId, kontraId, ix, iy, iz, px, py, pz); return true; }
+        catch (Throwable e) { err("apply_local_impulse_at_point", e); return false; }
+    }
+
+    @Override
     public void setBlockMaterials(long worldId, long kontraId, float[] materials) {
         var h = fn("koper_khysics_set_block_materials",
             FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_LONG, ADDRESS, JAVA_INT));
@@ -203,6 +233,26 @@ public final class RapierKoperer implements PhysKoperer {
         try (Arena a = Arena.ofConfined()) {
             h.invoke(worldId, kontraId, a.allocateFrom(JAVA_FLOAT, materials), materials.length / 15);
         } catch (Throwable e) { err("set_block_materials", e); }
+    }
+
+    @Override
+    public void setCellMaterial(long worldId, long kontraId, float[] material, float[] shapes) {
+        var h = fn("koper_khysics_set_cell_material",
+            FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_LONG, ADDRESS, ADDRESS, JAVA_INT));
+        if (h == null || worldId == 0 || material.length < 15) return; // rust copies 15 floats, always
+        try (Arena a = Arena.ofConfined()) {
+            h.invoke(worldId, kontraId, a.allocateFrom(JAVA_FLOAT, material),
+                shapes.length == 0 ? MemorySegment.NULL : a.allocateFrom(JAVA_FLOAT, shapes), shapes.length / 11);
+        } catch (Throwable e) { err("set_cell_material", e); }
+    }
+
+    @Override
+    public void setCellBuoyancy(long worldId, long kontraId, float x, float y, float z, float volume) {
+        var h = fn("koper_khysics_set_cell_buoyancy",
+            FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_LONG, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT));
+        if (h == null || worldId == 0) return;
+        try { h.invoke(worldId, kontraId, x, y, z, volume); }
+        catch (Throwable e) { err("set_cell_buoyancy", e); }
     }
 
     // [block index, center xyz, half xyz, quaternion xyzw] per Rapier compound child.
@@ -273,12 +323,12 @@ public final class RapierKoperer implements PhysKoperer {
     @Override
     public int wantedSections(long worldId, int[] outBuf, int maxSections) {
         var h = fn("koper_khysics_wanted_sections", INT_LONG_PTR_INT);
-        if (h == null || worldId == 0) return 0;
-        try (Arena a = Arena.ofConfined()) {
-            MemorySegment seg = a.allocate(JAVA_INT, maxSections * 3L);
+        if (h == null || worldId == 0 || maxSections <= 0) return 0;
+        try {
+            MemorySegment seg = scratch(maxSections * 3L * 4L);
             int count = (int) h.invoke(worldId, seg, maxSections);
             int ints = Math.min(count * 3, outBuf.length);
-            for (int i = 0; i < ints; i++) outBuf[i] = seg.getAtIndex(JAVA_INT, i);
+            if (ints > 0) MemorySegment.copy(seg, JAVA_INT, 0, outBuf, 0, ints);
             return count;
         } catch (Throwable e) { err("wanted_sections", e); return 0; }
     }
@@ -303,6 +353,41 @@ public final class RapierKoperer implements PhysKoperer {
         if (h == null || worldId == 0) return;
         try { h.invoke(worldId, x, y, z, solid ? 1 : 0); }
         catch (Throwable e) { err("set_terrain_block", e); }
+    }
+
+    private static volatile boolean SHAPED_TERRAIN_MISSING_LOGGED;
+
+    @Override
+    public void uploadSectionShaped(long worldId, int sx, int sy, int sz, long[] bits, long[] partialBits, float[] boxes) {
+        var h = fn("koper_khysics_upload_section_shaped",
+            FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, ADDRESS, ADDRESS, JAVA_INT));
+        if (h == null) {
+            // an old native without shaped terrain: fail loud, then fall back to whole cubes
+            if (!SHAPED_TERRAIN_MISSING_LOGGED) {
+                SHAPED_TERRAIN_MISSING_LOGGED = true;
+                KoperCore.LOGGER.error("[Khysics] shaped terrain does not work: the native library has no koper_khysics_upload_section_shaped, slabs and stairs collide as whole blocks. Rebuild the engine");
+            }
+            PhysKoperer.super.uploadSectionShaped(worldId, sx, sy, sz, bits, partialBits, boxes);
+            return;
+        }
+        if (worldId == 0 || bits == null || bits.length != 64) return;
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment seg = a.allocateFrom(JAVA_LONG, bits);
+            MemorySegment shapes = boxes.length == 0 ? MemorySegment.NULL : a.allocateFrom(JAVA_FLOAT, boxes);
+            h.invoke(worldId, sx, sy, sz, seg, shapes, boxes.length / 7);
+        } catch (Throwable e) { err("upload_section_shaped", e); }
+    }
+
+    @Override
+    public void setTerrainBlockShaped(long worldId, int x, int y, int z, boolean solid, float[] boxes) {
+        var h = fn("koper_khysics_set_terrain_block_shaped",
+            FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, ADDRESS, JAVA_INT));
+        if (h == null) { setTerrainBlock(worldId, x, y, z, solid); return; }
+        if (worldId == 0) return;
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment shapes = boxes.length == 0 ? MemorySegment.NULL : a.allocateFrom(JAVA_FLOAT, boxes);
+            h.invoke(worldId, x, y, z, solid ? 1 : 0, shapes, boxes.length / 7);
+        } catch (Throwable e) { err("set_terrain_block_shaped", e); }
     }
 
     // returns kontraId on hit, -1 on miss — hitOut[3] populated with world hit pos
@@ -337,15 +422,46 @@ public final class RapierKoperer implements PhysKoperer {
     public int[] drainSplits(long worldId, int bufCapacity) {
         var h = fn("koper_khysics_drain_splits",
             FunctionDescriptor.of(JAVA_INT, JAVA_LONG, ADDRESS, JAVA_INT));
-        if (h == null || worldId == 0) return null;
-        try (Arena a = Arena.ofConfined()) {
-            MemorySegment seg = a.allocate(JAVA_INT, bufCapacity);
+        if (h == null || worldId == 0 || bufCapacity <= 0) return null;
+        try {
+            MemorySegment seg = scratch(bufCapacity * 4L);
             int written = (int) h.invoke(worldId, seg, bufCapacity);
+            if (written < -1) {
+                // one split bigger than the buffer: the engine said how much it needs, ask once more
+                int needed = -written;
+                seg = scratch(needed * 4L);
+                written = (int) h.invoke(worldId, seg, needed);
+            }
             if (written <= 0) return null;
-            int[] out = new int[written];
-            for (int i = 0; i < written; i++) out[i] = seg.getAtIndex(JAVA_INT, i);
-            return out;
+            return seg.asSlice(0, written * 4L).toArray(JAVA_INT);
         } catch (Throwable e) { err("drain_splits", e); return null; }
+    }
+
+    @Override
+    public float[] drainImpacts(long worldId, int maxEvents) {
+        var h = fn("koper_khysics_drain_impacts", INT_LONG_PTR_INT);
+        if (h == null || worldId == 0 || maxEvents <= 0) return null;
+        int cap = maxEvents * IMPACT_STRIDE;
+        try {
+            MemorySegment seg = scratch(cap * 4L);
+            int written = (int) h.invoke(worldId, seg, cap);
+            if (written <= 0) return null;
+            return seg.asSlice(0, written * 4L).toArray(JAVA_FLOAT);
+        } catch (Throwable e) { err("drain_impacts", e); return null; }
+    }
+
+    // per-thread native scratch for the every-tick reads, so a quiet tick doesn't malloc+zero+free
+    // kilobytes it then throws away. only for calls that copy out before returning
+    private static final ThreadLocal<MemorySegment[]> SCRATCH = ThreadLocal.withInitial(() -> new MemorySegment[1]);
+
+    private static MemorySegment scratch(long bytes) {
+        MemorySegment[] slot = SCRATCH.get();
+        MemorySegment seg = slot[0];
+        if (seg == null || seg.byteSize() < bytes) {
+            seg = Arena.ofAuto().allocate(Math.max(bytes, 4096), 8);
+            slot[0] = seg;
+        }
+        return seg;
     }
 
     @Override
@@ -465,6 +581,21 @@ public final class RapierKoperer implements PhysKoperer {
         JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT,
         JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT);
 
+    @Override
+    public long createRopeJoint(long worldId, long a, long b, float[] anchorA, float[] anchorB, float length) {
+        var handle = fn("koper_khysics_create_rope_joint", FunctionDescriptor.of(JAVA_LONG,
+            JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT,
+            JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT));
+        if (handle == null || worldId == 0) return -1L;
+        try {
+            return (long) handle.invoke(worldId, a, b, anchorA[0], anchorA[1], anchorA[2],
+                anchorB[0], anchorB[1], anchorB[2], length);
+        } catch (Throwable e) {
+            err("create_rope_joint", e);
+            return -1L;
+        }
+    }
+
     // anchors in each kontra's local block-offset space, axis shared by both local frames.
     // returns the joint id immediately, the joint itself spawns async on the physics thread
     @Override
@@ -489,10 +620,21 @@ public final class RapierKoperer implements PhysKoperer {
         catch (Throwable e) { err("create_prismatic_joint", e); return -1L; }
     }
 
+    @Override
+    public boolean jointSetTurn(long worldId, long jointId, float qx, float qy, float qz, float qw) {
+        if (worldId == 0) return false;
+        var h = fn("koper_khysics_joint_set_turn",
+            FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_LONG, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT));
+        if (h == null) return false;
+        try { h.invoke(worldId, jointId, qx, qy, qz, qw); return true; }
+        catch (Throwable e) { err("joint_set_turn", e); return false; }
+    }
+
     // revolute: rad/s + max torque. prismatic: blocks/s + max force. vel 0 + big force = brake
     @Override
     public boolean jointSetBladeHandedness(long worldId, long jointId, float hand) {
-        if (worldId == 0 || (hand != 1f && hand != -1f)) return false;
+        // +-1 air blades, +-2 water blades (KoperPhys.setJointBladeCode)
+        if (worldId == 0 || (hand != 1f && hand != -1f && hand != 2f && hand != -2f)) return false;
         var h = fn("koper_khysics_joint_set_blade_handedness",
             FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_LONG, JAVA_FLOAT));
         if (h == null) return false;
@@ -593,6 +735,27 @@ public final class RapierKoperer implements PhysKoperer {
         catch (Throwable e) { err("set_fluid_block", e); }
     }
 
+    @Override
+    public void uploadSectionMaterials(long worldId, int sx, int sy, int sz, float[] entries) {
+        var h = fn("koper_khysics_upload_section_materials",
+            FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, ADDRESS, JAVA_INT));
+        if (h == null || worldId == 0 || entries == null) return;
+        try (Arena a = Arena.ofConfined()) {
+            int count = entries.length / 3;
+            MemorySegment seg = count == 0 ? MemorySegment.NULL : a.allocateFrom(JAVA_FLOAT, entries);
+            h.invoke(worldId, sx, sy, sz, seg, count);
+        } catch (Throwable e) { err("upload_section_materials", e); }
+    }
+
+    @Override
+    public void setTerrainMaterial(long worldId, int x, int y, int z, float friction, float restitution) {
+        var h = fn("koper_khysics_set_terrain_material",
+            FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_FLOAT, JAVA_FLOAT));
+        if (h == null || worldId == 0) return;
+        try { h.invoke(worldId, x, y, z, friction, restitution); }
+        catch (Throwable e) { err("set_terrain_material", e); }
+    }
+
     // per-block water displacement, 4 floats per entry [lx,ly,lz,volume] — resend like aero
     @Override
     public void setBuoyancy(long worldId, long kontraId, float[] entries) {
@@ -604,6 +767,34 @@ public final class RapierKoperer implements PhysKoperer {
             MemorySegment seg = count > 0 ? a.allocateFrom(JAVA_FLOAT, entries) : MemorySegment.NULL;
             h.invoke(worldId, kontraId, seg, count);
         } catch (Throwable e) { err("set_buoyancy", e); }
+    }
+
+    @Override
+    public void setHullAir(long worldId, long kontraId, float volume, float[] cells, float[] mouths) {
+        var h = fn("koper_khysics_set_hull_air",
+            FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_LONG, JAVA_FLOAT, ADDRESS, JAVA_INT, ADDRESS, JAVA_INT));
+        if (h == null || worldId == 0) return;
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment c = cells.length > 0 ? a.allocateFrom(JAVA_FLOAT, cells) : MemorySegment.NULL;
+            MemorySegment m = mouths.length > 0 ? a.allocateFrom(JAVA_FLOAT, mouths) : MemorySegment.NULL;
+            h.invoke(worldId, kontraId, volume, c, cells.length / 3, m, mouths.length / 3);
+        } catch (Throwable e) { err("set_hull_air", e); }
+    }
+
+    @Override
+    public void setHullMinBlocks(long worldId, int blocks) {
+        var h = fn("koper_khysics_set_hull_min_blocks", FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT));
+        if (h == null || worldId == 0) return;
+        try { h.invoke(worldId, blocks); }
+        catch (Throwable e) { err("set_hull_min_blocks", e); }
+    }
+
+    @Override
+    public void setFrozen(long worldId, long kontraId, boolean frozen) {
+        var h = fn("koper_khysics_set_frozen", FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_LONG, JAVA_INT));
+        if (h == null || worldId == 0) return;
+        try { h.invoke(worldId, kontraId, frozen ? 1 : 0); }
+        catch (Throwable e) { err("set_frozen", e); }
     }
 
     @Override
@@ -655,6 +846,14 @@ public final class RapierKoperer implements PhysKoperer {
     }
 
     @Override
+    public boolean reserveKontraId(long id) {
+        var h = fn("koper_khysics_reserve_kontra_id", VOID_LONG);
+        if (h == null) return false;
+        try { h.invoke(id); return true; }
+        catch (Throwable e) { err("reserve_kontra_id", e); return false; }
+    }
+
+    @Override
     public void setGravityScale(long worldId, long kontraId, float scale) {
         var h = fn("koper_khysics_set_gravity_scale", VOID_LONG_LONG_F);
         if (h == null || worldId == 0) return;
@@ -686,6 +885,65 @@ public final class RapierKoperer implements PhysKoperer {
         if (h == null || worldId == 0) return false;
         try { h.invoke(worldId, kontraId, pushed ? 1 : 0); return true; }
         catch (Throwable e) { err("set_pushed", e); return false; }
+    }
+
+    @Override
+    public boolean setNoContact(long worldId, long a, long b, boolean on) {
+        var h = fn("koper_khysics_set_no_contact", FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT));
+        if (h == null || worldId == 0) return false;
+        try { h.invoke(worldId, a, b, on ? 1 : 0); return true; }
+        catch (Throwable e) { err("set_no_contact", e); return false; }
+    }
+
+    @Override
+    public boolean setRailBed(long worldId, long kontraId, long deck, float up, float[] points) {
+        var h = fn("koper_khysics_set_rail_bed",
+            FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_FLOAT, ADDRESS, JAVA_INT));
+        if (h == null || worldId == 0) return false;
+        try (Arena a = Arena.ofConfined()) {
+            h.invoke(worldId, kontraId, deck, up, points.length == 0 ? MemorySegment.NULL : a.allocateFrom(JAVA_FLOAT, points), points.length / 3);
+            return true;
+        } catch (Throwable e) { err("set_rail_bed", e); return false; }
+    }
+
+    @Override
+    public long spawnRagdoll(long worldId, float[] bones, float[] joints, float[] vsc) {
+        var h = fn("koper_khysics_spawn_ragdoll", FunctionDescriptor.of(JAVA_LONG, JAVA_LONG, ADDRESS, JAVA_INT, ADDRESS, JAVA_INT,
+            JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT));
+        if (h == null || worldId == 0 || bones.length < 11 || vsc.length < 9) return -1;
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment jointSeg = joints.length == 0 ? MemorySegment.NULL : a.allocateFrom(JAVA_FLOAT, joints);
+            return (long) h.invoke(worldId, a.allocateFrom(JAVA_FLOAT, bones), bones.length / 11, jointSeg, joints.length / 9,
+                vsc[0], vsc[1], vsc[2], vsc[3], vsc[4], vsc[5], vsc[6], vsc[7], vsc[8]);
+        } catch (Throwable e) { err("spawn_ragdoll", e); return -1; }
+    }
+
+    @Override
+    public void ragdollImpulse(long worldId, long id, float[] vsc) {
+        var h = fn("koper_khysics_ragdoll_impulse", FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_LONG,
+            JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT));
+        if (h == null || worldId == 0 || vsc.length < 9) return;
+        try { h.invoke(worldId, id, vsc[0], vsc[1], vsc[2], vsc[3], vsc[4], vsc[5], vsc[6], vsc[7], vsc[8]); }
+        catch (Throwable e) { err("ragdoll_impulse", e); }
+    }
+
+    @Override
+    public void destroyRagdoll(long worldId, long id) {
+        var h = fn("koper_khysics_destroy_ragdoll", VOID_LONG_LONG);
+        if (h == null || worldId == 0) return;
+        try { h.invoke(worldId, id); } catch (Throwable e) { err("destroy_ragdoll", e); }
+    }
+
+    @Override
+    public float[] ragdollState(long worldId, long id, int bones) {
+        var h = fn("koper_khysics_ragdoll_state", FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG, ADDRESS, JAVA_INT));
+        if (h == null || worldId == 0) return null;
+        int len = bones * 13 + 1;
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment buf = a.allocate(JAVA_FLOAT, len);
+            int n = (int) h.invoke(worldId, id, buf, len);
+            return n == len ? buf.toArray(JAVA_FLOAT) : null;
+        } catch (Throwable e) { err("ragdoll_state", e); return null; }
     }
 
     @Override

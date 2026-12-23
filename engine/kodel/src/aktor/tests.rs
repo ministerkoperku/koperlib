@@ -7,6 +7,49 @@ fn def(j: J) -> Arc<Def> {
     Arc::new(d)
 }
 
+#[test]
+fn animation_zero_time_timeline_runs_once_on_start() {
+    let d = def(json!({
+        "bones": [{"name": "arm", "parent": -1, "pivot": [0,0,0], "rot": [0,0,0], "pos": [0,0,0]}],
+        "animations": {"wave": {"loop": true, "animation_length": 1.0,
+            "timeline": {"0.0": ["v.starts = (v.starts ?? 0) + 1;"]},
+            "sound_effects": {"0.0": {"effect": "start"}},
+            "bones": {"arm": {"rotation": ["v.starts * 10",0,0]}}
+        }},
+        "short": {"wave": "wave"}, "scripts": {"animate": ["wave"]}
+    }));
+    let starts = d.book.var_id("starts").unwrap() as usize;
+    let mut i = Inst::new(d, 7);
+    let (_, local, _, info) = tick(&mut i, &[], 0.0, 1);
+    assert_eq!(i.vars[starts].num(), 1.0, "time-zero timeline must initialize the animation");
+    assert_eq!(local[0], 10.0);
+    assert_eq!(info[3], 1, "time-zero sound must fire");
+    let (_, _, _, info) = tick(&mut i, &[], 0.0, 1);
+    assert_eq!(i.vars[starts].num(), 1.0, "another zero-delta render must not replay the timeline");
+    assert_eq!(info[3], 0);
+    tick(&mut i, &[], 0.5, 1);
+    tick(&mut i, &[], 0.51, 1);
+    assert_eq!(i.vars[starts].num(), 2.0, "looping must run time-zero events again");
+}
+
+#[test]
+fn holding_an_animation_does_not_replay_its_timeline() {
+    let d = def(json!({
+        "bones": [],
+        "animations": {"hold": {"loop": "hold_on_last_frame", "animation_length": 0.25,
+            "timeline": {"0.0": ["v.events = (v.events ?? 0) + 1;"], "0.25": ["v.events = v.events + 1;"]}
+        }},
+        "short": {"hold": "hold"}, "scripts": {"animate": ["hold"]}
+    }));
+    let events = d.book.var_id("events").unwrap() as usize;
+    let mut i = Inst::new(d, 7);
+    tick(&mut i, &[], 0.1, 0);
+    tick(&mut i, &[], 0.2, 0);
+    assert_eq!(i.vars[events].num(), 2.0);
+    for _ in 0..30 { tick(&mut i, &[], 0.05, 0); }
+    assert_eq!(i.vars[events].num(), 2.0, "holding a pose must not restart timeline effects");
+}
+
 fn tick(i: &mut Inst, q: &[f32], dt: f32, bones: usize) -> (Vec<f32>, Vec<f32>, Vec<u8>, [i32; 8]) {
     let mut mats = vec![0f32; bones * 16];
     let mut local = vec![0f32; bones * 9];

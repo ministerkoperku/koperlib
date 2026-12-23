@@ -28,7 +28,7 @@ public class QuestFactory {
         }
 
         QuestBook.put(quest);
-        KoperLib.LOGGER.info("QuestFactory: Registered quest: {}", quest.id);
+        com.koper.koper_lib.core.KoperLog.detail(KoperLib.LOGGER, "QuestFactory: Registered quest: {}", quest.id);
     }
 
     // keep this honest with what QuestChase actually listens to

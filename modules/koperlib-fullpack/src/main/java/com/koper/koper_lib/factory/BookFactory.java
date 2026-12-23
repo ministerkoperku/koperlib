@@ -16,6 +16,6 @@ public class BookFactory {
         KoperBookData book = new KoperBookData();
         book.applyJson(json);
         BookShelf.put(book);
-        KoperLib.LOGGER.info("BookFactory: Registered quest book: {}", book.id);
+        com.koper.koper_lib.core.KoperLog.detail(KoperLib.LOGGER, "BookFactory: Registered quest book: {}", book.id);
     }
 }

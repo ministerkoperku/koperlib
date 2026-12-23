@@ -80,7 +80,7 @@ public final class KontraRideClient {
     private static long lastDebugHudNanos;
     private static final long VISUAL_GRACE_NANOS = 650_000_000L;
     private static final long ROT_SMOOTH_NANOS = 120_000_000L;
-    private static final KeyMapping.Category KOPER_KEYS = KeyMapping.Category
+    static final KeyMapping.Category KOPER_KEYS = KeyMapping.Category
             .register(Identifier.fromNamespaceAndPath("koper_lib", "koperlib"));
     private static final KeyMapping CAMERA_MODE_KEY = new KeyMapping(
             "key.koper_lib.kontra_camera_mode",
@@ -100,6 +100,27 @@ public final class KontraRideClient {
         KontraGlue.CLIENT_FAST = KontraMotionClient::fast;
         KontraGlue.CLIENT_DEPARTURE = KontraMotionClient::departure;
         KontraGlue.CLIENT_VACUUM = KontraMotionClient::vacuum;
+        KontraGlue.CLIENT_ZONE = id -> {
+            KenderClientState.KontraRenderData k = KenderClientState.getById(id);
+            return k == null ? null : com.koper.koper_lib.physics.carry.KhysCarryZone.of(k.offsets);
+        };
+        KontraGlue.CLIENT_FRAMED = KontraRideClient::framed;
+        KontraGlue.CLIENT_BODY_BLOCK = KenderClientState::tickBlockStateAt;
+        KhysDryHullClient.init();
+        com.koper.koper_lib.physics.query.KontraBoxProbe.CLIENT = KontraRideClient::bodyInBox;
+        com.koper.koper_lib.physics.query.KontraBoxProbe.CLIENT_CARRIED = KontraRideClient::bodyInBoxCarried;
+        com.koper.koper_lib.physics.KhysBodyFluids.CLIENT = KenderClientState::bodyFluidNear;
+        com.koper.koper_lib.physics.KhysBodyFluids.CLIENT_POINT = point -> {
+            for (var body : KenderBodyBuckets.withFluid()) {
+                float[] pos = KenderClientState.phasePos(body), rot = KenderClientState.phaseRot(body);
+                if (pos == null || rot == null) continue;
+                var local = KenderClientState.localAtPoint(body, point.x, point.y, point.z, pos, rot);
+                var state = local == null ? null : body.localMap.get(local);
+                if (state != null && !state.getFluidState().isEmpty()) return state.getFluidState();
+            }
+            return net.minecraft.world.level.material.Fluids.EMPTY.defaultFluidState();
+        };
+        KontraGlue.CLIENT_VANILLA_TARGET = (e, at) -> VANILLA_TARGET.put(e.getId(), at);
         KontraGlue.CLIENT_POSE = id -> {
             KenderClientState.KontraRenderData k = KenderClientState.getById(id);
             if (k == null || k.currPos == null || k.currRot == null)
@@ -114,17 +135,27 @@ public final class KontraRideClient {
         // KontraSolidBlocksMixin)
         com.koper.koper_lib.physics.KontraSolidBook.CLIENT =
             new com.koper.koper_lib.physics.KontraSolidBook.ClientLookup() {
+                @Override public boolean any() { return KenderClientState.anyBodies(); }
                 @Override public net.minecraft.world.level.block.state.BlockState at(net.minecraft.core.BlockPos pos) {
                     return KenderClientState.alignedSolidAt(pos);
                 }
                 @Override public java.util.List<net.minecraft.world.phys.AABB> shapeAt(net.minecraft.core.BlockPos pos) {
                     return KenderClientState.alignedShapeAt(pos);
                 }
+                @Override public long ownerAt(net.minecraft.core.BlockPos pos) {
+                    return KenderClientState.alignedOwnerAt(pos);
+                }
             };
         // packet poses go live at tick start, in phase with the player's own lerp
         ClientTickEvents.START_CLIENT_TICK.register(mc -> { KenderClientState.latchTick(); KontraMotionClient.applyPending(); });
+        ClientTickEvents.END_CLIENT_TICK.register(mc -> KenderClientState.tickGridBlockEntities());
+        ClientTickEvents.END_CLIENT_TICK.register(KontraTerrainLight::tick);
+        ClientTickEvents.END_CLIENT_TICK.register(KhysRecClientProbes::tick);
+        ClientTickEvents.END_CLIENT_TICK.register(ChunkViewProbe::tick);
+        KhysRecHitches.register();
         ClientTickEvents.END_CLIENT_TICK.register(mc -> {
             tickCameraKey(mc);
+            KontraMachineCamera.tick(mc);
             tickDebugHud(mc);
         });
     }
@@ -134,6 +165,9 @@ public final class KontraRideClient {
     }
 
     public static void clear() {
+        KontraMachineCamera.clear();
+        STANDERS.clear();
+        VANILLA_TARGET.clear();
         KontraMotionClient.clear();
         Minecraft mc = Minecraft.getInstance();
         if (mc.player != null)
@@ -143,6 +177,7 @@ public final class KontraRideClient {
     public static void onKontraRemoved(long kontraId) {
         if (kontraId == 0L)
             return;
+        STANDERS.removeBody(kontraId, KontraRideClient::unframe);
         Minecraft mc = Minecraft.getInstance();
         LocalPlayer p = mc.player;
         if (p == null)
@@ -220,7 +255,10 @@ public final class KontraRideClient {
         // where the rider belongs: kender's seat this frame plus the seat's fixed riding point. the rider's
         // own x-minus-seat's x was tried first and is one tick off whenever the seat moved and the rider
         // was not yet put back on it, which pushed the camera a tick's travel off the seat (omni's ride csv)
-        Vec3 attach = seat.getPassengerRidingPosition(entity).subtract(seat.position());
+        // minus the rider's own attachment point, as vanilla's positionRider does: without it every rider
+        // on a body was drawn 0.6 above where the server seats them (owner: floating above the chair)
+        Vec3 attach = seat.getPassengerRidingPosition(entity).subtract(seat.position())
+            .subtract(entity.getVehicleAttachmentPoint(seat));
         double riderX = net.minecraft.util.Mth.lerp(tickDelta, entity.xo, entity.getX());
         double riderY = net.minecraft.util.Mth.lerp(tickDelta, entity.yo, entity.getY());
         double riderZ = net.minecraft.util.Mth.lerp(tickDelta, entity.zo, entity.getZ());
@@ -229,56 +267,112 @@ public final class KontraRideClient {
         return com.koper.koper_lib.physics.KontraFrame.finite(off) ? off : Vec3.ZERO;
     }
 
-    // entity id -> {deck id, local x, y, z, received nanos}, from the server's KontraStanders
-    private static final it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<double[]> STANDERS =
-        new it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap<>();
-    private static final long STANDER_STALE_NANOS = 250_000_000L;
+    private static final KenderStanders STANDERS = new KenderStanders();
+    // where vanilla's packets want an entity while a body carries it, for the moment the body lets go
+    // is a body block inside this world box, at the pose of the tick the player moves in
+    private static boolean bodyInBox(net.minecraft.world.phys.AABB box) {
+        return bodyInBoxCarried(box, 0L);
+    }
+
+    // the body carrying the asker at its pose of this tick, the others as every entity read sees them
+    private static boolean bodyInBoxCarried(net.minecraft.world.phys.AABB box, Long carrier) {
+        for (KenderClientState.KontraRenderData k : KenderClientState.all()) {
+            boolean carries = carrier != null && carrier != 0L && k.id == carrier;
+            float[] pos = carries && k.currPos != null ? k.currPos : KenderClientState.phasePos(k);
+            float[] rot = carries && k.currRot != null ? k.currRot : KenderClientState.phaseRot(k);
+            if (pos == null || rot == null || k.states.length == 0) continue;
+            double far = Math.sqrt(k.obbHalfX * k.obbHalfX + k.obbHalfY * k.obbHalfY + k.obbHalfZ * k.obbHalfZ) + 3.0;
+            if (box.getCenter().distanceToSqr(pos[0], pos[1], pos[2]) > far * far) continue;
+            if (com.koper.koper_lib.physics.query.KontraBoxProbe.overlaps(box, pos, rot,
+                    k.offsets[0] - k.locals[0], k.offsets[1] - k.locals[1], k.offsets[2] - k.locals[2], cell -> {
+                        Integer index = k.indicesByLocal.get(cell);
+                        return index == null || k.states[index] == null ? null
+                            : KhysShapeCache.get(k.states[index], k.localData.get(cell));
+                    })) return true;
+        }
+        return false;
+    }
+
+    private static final java.util.Map<Integer, Vec3> VANILLA_TARGET = new java.util.HashMap<>();
 
     public static void standers(com.koper.koper_lib.network.KontraStandersPayload payload) {
+        STANDERS.accept(payload, System.nanoTime(), KontraRideClient::unframe);
+    }
+
+    // anything else a body carries: a mob, an item, another player. the server sends where on the body it
+    // is; the client entity is put exactly there on the body as it is drawn this frame, so hitbox, model
+    // and picking are one place. vanilla's world-space packets for it are held back meanwhile (they lag a
+    // fast body by ticks and fought the old render-only offset, flipping the hitbox between two spots)
+    public static boolean framed(Entity entity) {
+        Minecraft mc = Minecraft.getInstance();
+        if (entity == mc.player || entity.isPassenger() || !entity.level().isClientSide()) return false;
+        KenderStanders.Sample sample = STANDERS.sample(entity.getId(), System.nanoTime());
+        return sample != null && KenderClientState.getById(sample.body()) != null;
+    }
+
+    /** Puts every carried entity on its body as drawn at {@code partialTick}; runs before each pick. */
+    public static void placeFramed(float partialTick) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.level == null) return;
         long now = System.nanoTime();
-        // entities that left or died stop being sent; drop them once they are long stale
-        if (STANDERS.size() > 256)
-            STANDERS.values().removeIf(slot -> now - (long) slot[4] > 5_000_000_000L);
-        int[] ids = payload.entities();
-        float[] l = payload.locals();
-        for (int i = 0; i < ids.length; i++) {
-            double[] slot = STANDERS.get(ids[i]);
-            if (slot == null || slot[0] != payload.body()) {
-                STANDERS.put(ids[i], new double[]{payload.body(), l[i * 3], l[i * 3 + 1], l[i * 3 + 2], now,
-                    l[i * 3], l[i * 3 + 1], l[i * 3 + 2]});
-                continue;
-            }
-            slot[1] = l[i * 3]; slot[2] = l[i * 3 + 1]; slot[3] = l[i * 3 + 2]; slot[4] = now;
+        STANDERS.expire(now, KontraRideClient::unframe);
+        for (int id : STANDERS.ids()) {
+            Entity entity = mc.level.getEntity(id);
+            if (entity == null || entity == mc.player || entity.isPassenger()) continue;
+            KenderStanders.Sample sample = STANDERS.sample(id, now);
+            if (sample == null) continue;
+            var frame = drawnFrame(sample.body(), partialTick);
+            if (frame == null) continue;
+            Vec3 at = frame.toWorld(sample.local());
+            if (!com.koper.koper_lib.physics.KontraFrame.finite(at)) continue;
+            if (entity instanceof net.minecraft.world.entity.decoration.BlockAttachedEntity) {
+                // setPos would snap a painting or frame onto the world block grid
+                var box = entity.getBoundingBox();
+                entity.setPosRaw(at.x, at.y, at.z);
+                entity.setBoundingBox(box.move(at.subtract(box.getCenter())));
+            } else entity.setPos(at);
+            // drawn exactly here whatever the partial tick: the frame's own interpolation already happened
+            entity.xo = entity.xOld = at.x;
+            entity.yo = entity.yOld = at.y;
+            entity.zo = entity.zOld = at.z;
         }
     }
 
-    // anything else standing on a moving deck: a mob, another player. vanilla draws it where its last
-    // packets put it, lerped over a few ticks, while kender draws the ship where it is this frame, so
-    // the faster the ship the further back it stood, and it walked back to its spot when the ship
-    // stopped. the server says where on the deck it stands; draw it there, on the deck kender draws
-    public static Vec3 standingDeckOffset(Entity entity, float tickDelta) {
+    // how far a carried entity walked on its body in the last server tick, for its walk animation.
+    // its world movement is mostly the body's, and a pig riding a car is not running
+    public static double framedStep(Entity entity) {
+        KenderStanders.Sample sample = STANDERS.sample(entity.getId(), System.nanoTime());
+        return sample == null ? -1.0 : sample.stepPerTick();
+    }
+
+    /** Position of a carried entity in its body's frame as the client draws the body, or null. */
+    public static Vec3 drawnLocal(Entity entity, float partialTick) {
+        KenderStanders.Sample sample = STANDERS.sample(entity.getId(), System.nanoTime());
+        if (sample == null) return null;
+        var frame = drawnFrame(sample.body(), partialTick);
+        return frame == null ? null : frame.toLocal(entity.position());
+    }
+
+    // the entity stays where the body last put it, which is where the server has it. the vanilla position
+    // held back while it rode is ticks old and behind a moving body: going there threw a released villager
+    // backwards (owner report). the next vanilla packets take it on from here
+    private static void unframe(int id) {
+        Vec3 stale = VANILLA_TARGET.remove(id);
         Minecraft mc = Minecraft.getInstance();
-        if (entity == mc.player || entity.isPassenger() || STANDERS.isEmpty()) return Vec3.ZERO;
-        double[] s = STANDERS.get(entity.getId());
-        if (s == null) return Vec3.ZERO;
-        long now = System.nanoTime();
-        KenderClientState.KontraRenderData k = KenderClientState.getById((long) s[0]);
-        if (k == null || now - (long) s[4] > STANDER_STALE_NANOS) {
-            STANDERS.remove(entity.getId());
-            return Vec3.ZERO;
-        }
-        float[] rp = KenderClientState.renderPos(k, now), rr = KenderClientState.renderRot(k, now);
-        if (rp == null || rr == null) return Vec3.ZERO;
-        // walking on the deck still eases between the 20 Hz samples instead of stepping
-        s[5] += (s[1] - s[5]) * 0.35; s[6] += (s[2] - s[6]) * 0.35; s[7] += (s[3] - s[7]) * 0.35;
-        var rendered = new com.koper.koper_lib.physics.KontraFrame(new Vec3(rp[0], rp[1], rp[2]),
-            new org.joml.Quaterniond(rr[0], rr[1], rr[2], rr[3]), Vec3.ZERO, Vec3.ZERO, Vec3.ZERO, 0);
-        Vec3 vanilla = new Vec3(net.minecraft.util.Mth.lerp(tickDelta, entity.xo, entity.getX()),
-            net.minecraft.util.Mth.lerp(tickDelta, entity.yo, entity.getY()),
-            net.minecraft.util.Mth.lerp(tickDelta, entity.zo, entity.getZ()));
-        Vec3 off = rendered.toWorld(new Vec3(s[5], s[6], s[7])).subtract(vanilla);
-        // a teleport or a dimension change is not lag to hide
-        return com.koper.koper_lib.physics.KontraFrame.finite(off) && off.lengthSqr() < 64.0 ? off : Vec3.ZERO;
+        Entity entity = mc.level == null ? null : mc.level.getEntity(id);
+        if (entity != null) com.koper.koper_lib.physics.carry.KhysCarryTrace.event(true, "unframe", id, 0,
+            stale == null ? "no held vanilla position" : String.format(java.util.Locale.ROOT, "held vanilla position %.2f away, dropped", entity.position().distanceTo(stale)));
+    }
+
+    private static com.koper.koper_lib.physics.KontraFrame drawnFrame(long body, float partialTick) {
+        KenderClientState.KontraRenderData k = KenderClientState.getById(body);
+        if (k == null || k.currPos == null || k.currRot == null) return null;
+        float[] p0 = k.prevPos != null ? k.prevPos : k.currPos, r0 = k.prevRot != null ? k.prevRot : k.currRot;
+        float t = Math.max(0f, Math.min(1f, partialTick));
+        var q = new org.joml.Quaterniond(r0[0], r0[1], r0[2], r0[3])
+            .slerp(new org.joml.Quaterniond(k.currRot[0], k.currRot[1], k.currRot[2], k.currRot[3]), t);
+        Vec3 o = new Vec3(p0[0] + (k.currPos[0] - p0[0]) * t, p0[1] + (k.currPos[1] - p0[1]) * t, p0[2] + (k.currPos[2] - p0[2]) * t);
+        return new com.koper.koper_lib.physics.KontraFrame(o, q, Vec3.ZERO, Vec3.ZERO, Vec3.ZERO, 0);
     }
 
     public static double renderRideCameraDistance(Entity entity) {
@@ -300,6 +394,10 @@ public final class KontraRideClient {
                 return k;
         }
         return null;
+    }
+
+    public static void cameraMode(String id) {
+        cameraMode = CameraMode.byId(id);
     }
 
     public static CameraMode cameraMode() {
@@ -351,13 +449,17 @@ public final class KontraRideClient {
     // called from inside Entity.move via the collide redirect — delta already
     // carries the inherited platform motion, this only clamps it.
     public static KontraRide.Ride clamp(Entity entity, Vec3 worldDelta) {
-        if (!(entity instanceof LocalPlayer player))
+        // dropped items and orbs are simulated by the client too: without the decks in their move they
+        // fell through the body until the server's next correction lifted them back up
+        LocalPlayer player = entity instanceof LocalPlayer lp ? lp : null;
+        if (player == null && !(entity instanceof net.minecraft.world.entity.item.ItemEntity)
+                && !(entity instanceof net.minecraft.world.entity.ExperienceOrb))
             return null;
         if (KenderClientState.isEmpty())
             return null;
-        KontraGlue.Mind mind = KontraGlue.mind(player);
-        boolean stickFlight = isStickFlying(player);
-        if ((isPilotLocked(player) || stickFlight) && mind.deckId != 0L
+        KontraGlue.Mind mind = KontraGlue.mind(entity);
+        boolean stickFlight = player != null && isStickFlying(player);
+        if (player != null && (isPilotLocked(player) || stickFlight) && mind.deckId != 0L
                 && KontraRide.IGNORE_KONTRA.get() != mind.deckId) {
             // pilot steers, legs stay put: drop the pilot's own HORIZONTAL walk and run the
             // normal solve with carry + gravity. the old frozen-position hack (Ride=ZERO)
@@ -404,17 +506,22 @@ public final class KontraRideClient {
             double[] le = invRot(ex - pos[0], ey - pos[1], ez - pos[2], rot);
 
             List<VoxelShape> shapes = new ArrayList<>();
-            int n = k.offsets.length / 3;
-            for (int i = 0; i < n; i++) {
+            // a titan's blocks around the player, not all of them, every client tick per player
+            int[] near = k.states.length >= 2048 && cullSq < 48 * 48 ? cellsNear(k, le, Math.sqrt(cullSq)) : null;
+            int n = near != null ? near.length : k.offsets.length / 3;
+            for (int walk = 0; walk < n; walk++) {
+                int i = near != null ? near[walk] : walk;
                 float ox = k.offsets[i * 3], oy = k.offsets[i * 3 + 1], oz = k.offsets[i * 3 + 2];
                 double ddx = ox - le[0], ddy = oy - le[1], ddz = oz - le[2];
                 if (ddx * ddx + ddy * ddy + ddz * ddz > cullSq)
                     continue;
                 BlockState bs = k.states != null && i < k.states.length ? k.states[i] : null;
                 var localPos = new net.minecraft.core.BlockPos(
-                    Math.round(ox), Math.round(oy), Math.round(oz));
+                    k.locals[i * 3], k.locals[i * 3 + 1], k.locals[i * 3 + 2]);
                 List<AABB> subs = bs != null
                     ? KhysShapeCache.get(bs, k.localData.get(localPos)) : KhysShapeCache.FULL_CUBE;
+                var dynamic = com.koper.koper_lib.compat.create.KoperCreateCollisionShapes.forBody(entity, k.id, localPos, bs);
+                if (dynamic != null) subs = dynamic;
                 for (AABB s : subs)
                     shapes.add(Shapes.create(s.move(ox - 0.5, oy - 0.5, oz - 0.5)));
             }
@@ -424,6 +531,18 @@ public final class KontraRideClient {
         if (ks.isEmpty())
             return null;
         return KontraRide.resolveWithSideDepen(entity, box, worldDelta, ks, 0.18);
+    }
+
+    private static int[] cellsNear(KenderClientState.KontraRenderData k, double[] at, double reach) {
+        it.unimi.dsi.fastutil.ints.IntArrayList found = new it.unimi.dsi.fastutil.ints.IntArrayList();
+        var cell = new net.minecraft.core.BlockPos.MutableBlockPos();
+        int r = (int)Math.ceil(reach) + 1;
+        int cx = (int)Math.round(at[0]), cy = (int)Math.round(at[1]), cz = (int)Math.round(at[2]);
+        for (int x = cx - r; x <= cx + r; x++) for (int y = cy - r; y <= cy + r; y++) for (int z = cz - r; z <= cz + r; z++) {
+            Integer index = k.indicesByLocal.get(cell.set(x, y, z));
+            if (index != null) found.add((int)index);
+        }
+        return found.toIntArray();
     }
 
     private static boolean isRideLocked(LocalPlayer player) {

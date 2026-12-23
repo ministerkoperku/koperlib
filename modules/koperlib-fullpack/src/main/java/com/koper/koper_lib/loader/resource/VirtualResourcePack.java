@@ -789,10 +789,31 @@ public class VirtualResourcePack implements PackResources {
     // item whose GUI/hand icon is its 3D geo model (armor part etc.) instead of a flat sprite.
     // base carries vanilla item display transforms, the koperlib:kodel special renderer draws the model
     public void addGeoItemModel(Identifier id) {
+        addGeoItemModel(id, null);
+    }
+
+    // base: a model whose display transforms the item is held and shown with ("item_base" in the item
+    // json), so a tool can be held like a tool. without one it is held like a block
+    public void addGeoItemModel(Identifier id, String base) {
+        addGeoItemModel(id, base, null);
+    }
+
+    // display: the item json's own "display" block, vanilla's format. it sits on top of the base's,
+    // per context, so an item can move only its first person hand and keep the rest
+    public void addGeoItemModel(Identifier id, String base, com.google.gson.JsonObject display) {
         String ns = id.getNamespace(), path = id.getPath();
         // base = block/block: gives 3D GUI display transforms with no texture requirement (item/generated needs layer0)
-        addAsset(Identifier.fromNamespaceAndPath(ns, "models/item/" + path + "_base.json"),
-            "{\"parent\":\"minecraft:block/block\"}");
+        String parent = base == null || base.isBlank() ? "minecraft:block/block" : base;
+        com.google.gson.JsonObject model = new com.google.gson.JsonObject();
+        model.addProperty("parent", parent);
+        // the kodel renderer draws the item, but the loader warns about a model without a particle
+        if (parent.equals("minecraft:block/block")) {
+            com.google.gson.JsonObject textures = new com.google.gson.JsonObject();
+            textures.addProperty("particle", "minecraft:block/stone");
+            model.add("textures", textures);
+        }
+        if (display != null && !display.isEmpty()) model.add("display", display);
+        addAsset(Identifier.fromNamespaceAndPath(ns, "models/item/" + path + "_base.json"), model.toString());
         addAsset(Identifier.fromNamespaceAndPath(ns, "items/" + path + ".json"),
             "{\"model\":{\"type\":\"minecraft:special\",\"base\":\"" + ns + ":item/" + path + "_base\","
             + "\"model\":{\"type\":\"koperlib:kodel\"}}}");

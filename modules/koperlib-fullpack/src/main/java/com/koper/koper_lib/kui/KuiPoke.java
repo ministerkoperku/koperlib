@@ -14,6 +14,7 @@ public final class KuiPoke {
 
     public static final String OPTIONS_PREFIX = "\u001eoptions\u001f";
     public static final String TIP_PREFIX = "\u001etip\u001f";
+    public static final String FLUID_PREFIX = "\u001efluid\u001f";
 
     // action is what the client called it: "click" | "slider" | "toggle" | "input" | "select"
     public record Poke(ServerPlayer player, String guiId, String widget, String action,
@@ -44,6 +45,11 @@ public final class KuiPoke {
 
     public static void onAny(Handler handler) {
         ANY.add(handler);
+    }
+
+    /** For editor pages: pokes from a player who is no operator are eaten. */
+    public static Handler adminOnly(Handler handler) {
+        return poke -> !com.koper.koper_lib.api.core.KoperCommands.admin(poke.player()) || handler.poked(poke);
     }
 
     public static boolean fire(ServerPlayer player, String guiId, String widget, String action,
@@ -115,6 +121,12 @@ public final class KuiPoke {
     public static void text(ServerPlayer player, String widget, String shown, String full) {
         ServerPlayNetworking.send(player,
             new com.koper.koper_lib.network.KuiWidgetUpdatePayload(widget, TIP_PREFIX + full + "\u001f" + shown));
+    }
+
+    /** Swaps the texture a {@code style: "fluid"} progress bar is filled with (a block atlas texture id). */
+    public static void fluid(ServerPlayer player, String widget, String texture) {
+        ServerPlayNetworking.send(player,
+            new com.koper.koper_lib.network.KuiWidgetUpdatePayload(widget, FLUID_PREFIX + texture));
     }
 
     public static void options(ServerPlayer player, String widget, java.util.List<String> values) {

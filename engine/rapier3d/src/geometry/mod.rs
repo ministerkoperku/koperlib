@@ -1,32 +1,59 @@
 //! Structures related to geometry: colliders, shapes, etc.
 
+#[cfg(feature = "alloc")]
+pub(crate) use self::broad_phase_bvh::DeferredBvhOptimize;
+#[cfg(feature = "alloc")]
 pub use self::broad_phase_bvh::{BroadPhaseBvh, BvhOptimizationStrategy};
 pub use self::broad_phase_pair_event::{BroadPhasePairEvent, ColliderPair};
+#[cfg(feature = "alloc")]
 pub use self::collider::{Collider, ColliderBuilder};
+#[cfg(feature = "alloc")]
 pub use self::collider_components::*;
+pub use self::collider_handle::ColliderHandle;
+#[cfg(feature = "alloc")]
 pub use self::collider_set::{ColliderSet, ModifiedColliders};
+#[cfg(feature = "alloc")]
+pub(crate) use self::contact_pair::ContactRecycleState;
+#[cfg(feature = "alloc")]
+pub(crate) use self::contact_pair::PairEventStatus;
+#[cfg(feature = "alloc")]
+pub(crate) use self::contact_pair::SOLVER_DYNAMIC_COLOR_COUNT;
+#[cfg(feature = "alloc")]
+pub(crate) use self::contact_pair::relative_pose_drift;
+#[cfg(feature = "alloc")]
 pub use self::contact_pair::{
-    ContactData, ContactManifoldData, ContactPair, IntersectionPair, SimdSolverContact,
-    SolverContact, SolverFlags,
+    ContactData, ContactId, ContactManifoldData, ContactPair, IntersectionPair, NEW_CONTACT_BIT,
+    SimdSolverContact, SolverContact, SolverContactGeneric, SolverContacts, SolverFlags, is_bouncy,
+    is_bouncy_simd,
 };
+#[cfg(feature = "alloc")]
 pub use self::interaction_graph::{
     ColliderGraphIndex, InteractionGraph, RigidBodyGraphIndex, TemporaryInteractionIndex,
 };
 pub use self::interaction_groups::{Group, InteractionGroups, InteractionTestMode};
+#[cfg(feature = "alloc")]
 pub use self::mesh_converter::{MeshConverter, MeshConverterError};
+#[cfg(feature = "alloc")]
 pub use self::narrow_phase::NarrowPhase;
+#[cfg(feature = "alloc")]
 pub use parry::utils::Array2;
 
 pub use parry::bounding_volume::BoundingVolume;
+#[cfg(feature = "alloc")]
 pub use parry::partitioning::{Bvh, BvhBuildStrategy};
+#[cfg(feature = "alloc")]
 pub use parry::query::{PointQuery, PointQueryWithLocation, RayCast, TrackedContact};
+#[cfg(feature = "alloc")]
 pub use parry::shape::{SharedShape, VoxelState, VoxelType, Voxels};
 
+#[cfg(feature = "alloc")]
 use crate::math::{Real, Vector};
 
 /// A contact between two colliders.
+#[cfg(feature = "alloc")]
 pub type Contact = parry::query::TrackedContact<ContactData>;
 /// A contact manifold between two colliders.
+#[cfg(feature = "alloc")]
 pub type ContactManifold = parry::query::ContactManifold<ContactManifoldData, ContactData>;
 /// A segment shape.
 pub type Segment = parry::shape::Segment;
@@ -39,6 +66,7 @@ pub type Ball = parry::shape::Ball;
 /// A capsule shape.
 pub type Capsule = parry::shape::Capsule;
 /// A heightfield shape.
+#[cfg(feature = "alloc")]
 pub type HeightField = parry::shape::HeightField;
 /// A cylindrical shape.
 #[cfg(feature = "dim3")]
@@ -57,6 +85,7 @@ pub type PointProjection = parry::query::PointProjection;
 /// The result of a shape-cast between two shapes.
 pub type ShapeCastHit = parry::query::ShapeCastHit;
 /// The default broad-phase implementation recommended for general-purpose usage.
+#[cfg(feature = "alloc")]
 pub type DefaultBroadPhase = BroadPhaseBvh;
 
 bitflags::bitflags! {
@@ -155,6 +184,7 @@ impl CollisionEvent {
     }
 }
 
+#[cfg(feature = "alloc")]
 #[derive(Copy, Clone, PartialEq, Debug, Default)]
 /// Event occurring when the sum of the magnitudes of the contact forces
 /// between two colliders exceed a threshold.
@@ -175,8 +205,19 @@ pub struct ContactForceEvent {
     pub max_force_direction: Vector,
     /// The magnitude of the largest force at a contact point of this contact pair.
     pub max_force_magnitude: Real,
+    /// Is this the first step the pair's total force exceeded its threshold?
+    ///
+    /// `true` on the step the force crosses the pair's
+    /// [`Collider::contact_force_event_threshold`] coming from below (or from not
+    /// touching), `false` while it stays above on consecutive steps. The status resets
+    /// when the force drops back below the threshold or the colliders separate, so the
+    /// next crossing reports `true` again. Note that this is about the *force*
+    /// threshold, not contact newness: a pair can touch gently for many steps (emitting
+    /// no force event) before its first `started` event.
+    pub started: bool,
 }
 
+#[cfg(feature = "alloc")]
 impl ContactForceEvent {
     /// Init a contact force event from a contact pair.
     pub fn from_contact_pair(dt: Real, pair: &ContactPair, total_force_magnitude: Real) -> Self {
@@ -184,10 +225,15 @@ impl ContactForceEvent {
             collider1: pair.collider1,
             collider2: pair.collider2,
             total_force_magnitude,
+            // The pair's status is updated only after the event handlers ran, so at
+            // this point it still holds the previous step's value.
+            started: !pair
+                .event_status
+                .contains(PairEventStatus::INITIAL_FORCE_THRESHOLD_EVENT_EMITTED),
             ..ContactForceEvent::default()
         };
 
-        for m in &pair.manifolds {
+        for m in pair.solver_manifolds() {
             let mut total_manifold_impulse = 0.0;
             for pt in m.contacts() {
                 total_manifold_impulse += pt.data.impulse;
@@ -212,26 +258,40 @@ impl ContactForceEvent {
     }
 }
 
+#[cfg(feature = "alloc")]
 pub(crate) use self::narrow_phase::ContactManifoldIndex;
+#[cfg(feature = "alloc")]
 pub use parry::shape::*;
 
-#[cfg(feature = "serde-serialize")]
+#[cfg(all(feature = "serde-serialize", feature = "alloc"))]
 pub(crate) fn default_persistent_query_dispatcher()
 -> alloc::sync::Arc<dyn parry::query::PersistentQueryDispatcher<ContactManifoldData, ContactData>> {
     alloc::sync::Arc::new(parry::query::DefaultQueryDispatcher)
 }
 
+#[cfg(feature = "alloc")]
 mod collider_components;
-mod contact_pair;
+mod collider_handle;
+#[cfg(feature = "alloc")]
+pub(crate) mod contact_pair;
+#[cfg(feature = "alloc")]
 mod interaction_graph;
 mod interaction_groups;
+#[cfg(feature = "alloc")]
 mod narrow_phase;
 
+#[cfg(feature = "alloc")]
 mod broad_phase_bvh;
 mod broad_phase_pair_event;
+#[cfg(feature = "alloc")]
 mod collider;
+#[cfg(feature = "alloc")]
 mod collider_set;
+#[cfg(feature = "alloc")]
 mod mesh_converter;
 
-#[cfg(feature = "dim3")]
+#[cfg(all(feature = "dim3", feature = "alloc"))]
 mod manifold_reduction;
+
+#[cfg(all(feature = "dim3", feature = "alloc"))]
+mod contact_clustering;

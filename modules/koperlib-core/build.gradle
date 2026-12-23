@@ -6,5 +6,12 @@ plugins {
 apply from: rootProject.file('gradle/module-common.gradle')
 base { archivesName = 'koperlib-core' }
 
+dependencies {
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+test { useJUnitPlatform() }
+
 // Core ships no native library. The Kender engine moved to :koperlib-kender,
 // which owns both the bridge and the bundled binary.

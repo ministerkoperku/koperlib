@@ -1,33 +1,31 @@
 package com.koper.koper_lib.kender;
 
-// counts what can make a flying build stutter on screen: a client tick with no fresh server pose (the
-// render predicts), a pose that replaced one nobody rendered yet (two packets in one tick), and a step
-// of more than one server tick at once. every 10 s with anything to report it writes one line, so a
-// player's log says whether the network timing or something else is behind the jitter
+// counts what can still make a moving build stutter on screen now that every body runs on one clock:
+// a client tick where the playback buffer ran dry while the server was talking (the build holds still
+// for a tick), a jump of the clock (join, lag spike, long hitch) and a pose that came in for a tick we
+// already had. every 10 s with anything to report it writes one line, so a player's log says whether
+// the network timing or something else is behind the jitter
 final class KontraStutterMeter {
     private KontraStutterMeter() {}
 
-    private static int ticks, predicted, overwritten, jumps, maxJump;
+    private static int ticks, starved, snapped, duplicate;
     private static long lastReport = System.nanoTime();
 
-    static void arrived(boolean replacedUnrendered) {
-        if (replacedUnrendered) overwritten++;
+    static void arrived(boolean staleOrDuplicate) {
+        if (staleOrDuplicate) duplicate++;
     }
 
-    static void latched(boolean fresh, long fromTick, long toTick) {
+    static void clock(boolean ranDry, boolean jumped) {
         ticks++;
-        if (!fresh) predicted++;
-        else if (toTick - fromTick > 1) {
-            jumps++;
-            maxJump = (int) Math.max(maxJump, toTick - fromTick);
-        }
+        if (ranDry) starved++;
+        if (jumped) snapped++;
         long now = System.nanoTime();
         if (now - lastReport < 10_000_000_000L) return;
         lastReport = now;
-        if (predicted + overwritten + jumps > 0)
+        if (starved + snapped + duplicate > 0)
             com.koper.koper_lib.coremod.KoperCore.LOGGER.info(
-                "[KontraStutter] last 10 s over {} build ticks: {} without a fresh pose, {} poses dropped, {} multi tick steps (largest {})",
-                ticks, predicted, overwritten, jumps, maxJump);
-        ticks = predicted = overwritten = jumps = maxJump = 0;
+                "[KontraStutter] last 10 s over {} client ticks: {} with the playback buffer dry, {} clock jumps, {} stale or repeated poses",
+                ticks, starved, snapped, duplicate);
+        ticks = starved = snapped = duplicate = 0;
     }
 }

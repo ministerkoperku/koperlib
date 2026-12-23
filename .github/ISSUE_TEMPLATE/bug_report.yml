@@ -1,0 +1,56 @@
+name: Bug report
+description: Something does not work or crashes
+labels: ["bug", "beta"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, step by step, what you expected and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Minecraft, Fabric Loader and KoperLib versions, which KoperLib jars (Core, Fullpack APIs, Khysics), and the mods that use KoperLib.
+      placeholder: "MC 26.3, Loader 0.19.5, KoperLib 0.2.0 Core + Khysics, Mechanics Dream 0.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where
+      options:
+        - Single player
+        - Dedicated server
+        - LAN / hosted world
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows x86_64
+        - Linux x86_64
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: mods
+    attributes:
+      label: Other mods
+      description: Your mod list, especially shaders (Iris, Sodium), Create, Lithium and render mods.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log
+      description: Drag in `logs/latest.log` and the crash report if the game crashed. You can also paste a link to mclo.gs.
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Video, screenshots, saved build
+      description: For physics bugs a short video helps most. For pack bugs, attach the smallest fullpack that shows it.

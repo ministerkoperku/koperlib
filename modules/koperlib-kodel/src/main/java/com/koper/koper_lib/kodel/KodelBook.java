@@ -31,6 +31,11 @@ public final class KodelBook {
             for (KodelAnimation a : clips) {
                 if (a.name.equals(clipName)) return a;
             }
+            // Blockbench names clips animation.<model>.<clip>; asking for <clip> finds it
+            String tail = "." + clipName;
+            for (KodelAnimation a : clips) {
+                if (a.name.endsWith(tail)) return a;
+            }
             return null;
         }
     }

@@ -21,12 +21,15 @@ public final class KuiElement {
     public String role = "";                // slot/grid role: "" / "input" / "output" (take-only result slot)
 
     public String placeholder = "";         // input
+    public boolean hideEmpty = false;       // button: neither drawn nor clickable while it has no text
     public boolean live = false;            // input: send on every keystroke, not only on enter
     public java.util.List<String> frames = java.util.List.of(); // image: animation frame texture ids
     public java.util.List<String> options = java.util.List.of(); // selector/radio/list/segmented
     public String selected = "";
     public int fps = 0;                     // image frame rate / auto-progress period seconds
     public String anim = "";                // "auto" (progress auto-fill), etc.
+    public String style = "";               // progress: "" plain bar | "fluid" (texture of `fluid`) | "battery"
+    public String fluid = "";               // progress style fluid: a block atlas texture id, its own animation plays
 	public float previewZoom = 1.0f;         // entity preview multiplier after automatic fit
 
     // text/options given as chat component json, the client turns them into strings with its own lang
@@ -44,7 +47,12 @@ public final class KuiElement {
     public transient int absX, absY, absW, absH;
     public transient int scroll;
 
+    public boolean gone() {
+        return hideEmpty && text.isEmpty();
+    }
+
     public boolean hit(double mx, double my) {
+        if (gone()) return false;
         // a label is usually given no height, which left it no area to hover and its tooltip unreachable
         int height = absH > 0 ? absH : type.equals("label") ? 10 : 0;
         return mx >= absX && mx < absX + absW && my >= absY && my < absY + height;

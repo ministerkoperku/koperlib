@@ -1,5 +1,6 @@
 package com.koper.koper_lib.mixin;
 
+import com.koper.koper_lib.physics.scope.KhysScope;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.Level;
@@ -30,18 +31,18 @@ public abstract class ServerLevelBlockChangeMixin {
             cir.setReturnValue(grid.setBlock(level, pos, state, flags, recursionLeft));
             return;
         }
-        // no grid owns this cell out at the anchors and its chunk is not loaded: nothing real lives
-        // there, and letting vanilla write would generate the chunk. returned before worldWriteIn,
+        // no grid owns this cell out at the anchors: the region is reserved, nothing real lives there
+        // even if a chunk does, and letting vanilla write would generate one. returned before worldWriteIn,
         // so the RETURN hook's worldWriteOut is not owed either
-        if (com.koper.koper_lib.physics.KontraGrid.inGridRegion(pos)
-                && !level.getChunkSource().hasChunk(pos.getX() >> 4, pos.getZ() >> 4)) {
+        if (com.koper.koper_lib.physics.KontraGrid.inGridRegion(pos)) {
             cir.setReturnValue(false);
             return;
         }
-        if (KoperPhys.ASSEMBLY_ACTIVE.get()) { KoperPhys.worldWriteIn(); return; }
+        if (KhysScope.ASSEMBLY.active()) { KoperPhys.worldWriteIn(); return; }
         // plate press / arrow-lit target / anything writing at a projection cell → into the grid,
         // never a real world block
-        Boolean routed = KoperPhys.routeProjectionWrite(level, pos, state, flags, recursionLeft);
+        Boolean routed = KhysScope.WORLD_PLACEMENT.active() ? null
+            : KoperPhys.routeProjectionWrite(level, pos, state, flags, recursionLeft);
         if (routed != null) { cir.setReturnValue(routed); return; }
         // vanilla is about to write and then RE-READ this cell: newState == state decides whether
         // clients ever hear about it. that read has to see the WORLD, not our projection, or the
@@ -91,7 +92,7 @@ public abstract class ServerLevelBlockChangeMixin {
                                     BlockState neighborState, int updateFlags, int updateLimit,
                                     org.spongepowered.asm.mixin.injection.callback.CallbackInfo ci) {
         if (!((Object)this instanceof ServerLevel level)) return;
-        if (KoperPhys.REAL_WORLD_LOOKUP.get()) return;
+        if (KhysScope.REAL_WORLD_LOOKUP.active()) return;
         com.koper.koper_lib.physics.KontraGrid grid = KoperPhys.gridAtLogical(level, pos);
         if (grid == null) return;
         grid.routeNeighborUpdate(level, u -> u.shapeUpdate(direction, neighborState, pos, neighborPos, updateFlags, updateLimit));

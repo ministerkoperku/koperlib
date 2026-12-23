@@ -88,6 +88,11 @@ public final class KfxScriptBridge {
                 object.has("normal") ? vector(object.get("normal"), "anchor.normal") : null,
                 missing);
             case "entity", "socket" -> entity(object, missing);
+            // a point on a Khysics body, in the body's own frame (koper.grab.grip gives one)
+            case "body" -> new KfxAnchor.Body(object.get("body").getAsLong(),
+                object.has("local") ? vector(object.get("local"), "anchor.local") : Vec3.ZERO,
+                object.has("normal") ? vector(object.get("normal"), "anchor.normal") : new Vec3(0, 1, 0),
+                missing);
             case "bone" -> {
                 KfxAnchor.Entity fallback = entity(object, missing);
                 yield new KfxAnchor.Bone(entityId(object), object.get("bone").getAsString(), fallback, missing);

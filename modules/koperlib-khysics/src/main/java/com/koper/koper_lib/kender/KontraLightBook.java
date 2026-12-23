@@ -18,6 +18,15 @@ public final class KontraLightBook {
     private static final int MASK = SLICES - 1;
 
     private static int frameSlice;
+    private static final net.minecraft.core.Direction[] DIRS = net.minecraft.core.Direction.values();
+    private static final ThreadLocal<BlockPos.MutableBlockPos> NEIGHBOUR = ThreadLocal.withInitial(BlockPos.MutableBlockPos::new);
+
+    private static boolean opaqueAt(BlockPos pos) {
+        var level = net.minecraft.client.Minecraft.getInstance().level;
+        if (level == null) return false;
+        var state = level.getBlockState(pos);
+        return state.canOcclude() && state.isSolidRender();
+    }
 
     private KontraLightBook() {}
 
@@ -35,8 +44,23 @@ public final class KontraLightBook {
         int cached = cache[index];
         if (cached >= 0 && (index & MASK) != frameSlice) return cached;
 
-        int block = lightEngine.getLayerListener(LightLayer.BLOCK).getLightValue(worldPos);
-        int sky = lightEngine.getLayerListener(LightLayer.SKY).getLightValue(worldPos);
+        var blockLayer = lightEngine.getLayerListener(LightLayer.BLOCK);
+        var skyLayer = lightEngine.getLayerListener(LightLayer.SKY);
+        int block = blockLayer.getLightValue(worldPos);
+        int sky = skyLayer.getLightValue(worldPos);
+        // a body cell whose centre sits inside an opaque world block reads 0/0 there: the light engine
+        // keeps no light inside solid blocks. a Mechanics Dream bearing rotor is centred half a block
+        // into the floor under the bearing, so it was dark by day and did not change at night. vanilla
+        // lights a face from the cell in front of it, so take the brightest open neighbour instead
+        if (opaqueAt(worldPos)) {
+            var n = NEIGHBOUR.get();
+            for (net.minecraft.core.Direction d : DIRS) {
+                n.setWithOffset(worldPos, d);
+                if (opaqueAt(n)) continue;
+                block = Math.max(block, blockLayer.getLightValue(n));
+                sky = Math.max(sky, skyLayer.getLightValue(n));
+            }
+        }
         int emit = KontraLightSpill.ownEmission(k, index);
         if (emit > block) block = emit;
         int packed = (block << 4) | (sky << 20);

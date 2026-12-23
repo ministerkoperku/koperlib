@@ -10,6 +10,22 @@ import static org.junit.jupiter.api.Assertions.*;
 class WorldRoutingTest {
 
     @Test
+    void destroyingAWorldActuallyReleasesTheNativeWorld() {
+        long world = KoperPhysBridge.createWorld();
+        assertNotEquals(0L, world, "Rapier native must be available for the cleanup regression");
+        PhysKoperer owner = KoperPhysBridge.of(world);
+        try {
+            assertNotNull(owner.profile(world), "The native world must exist before destruction");
+            KoperPhysBridge.destroyWorld(world);
+            assertNull(owner.profile(world), "Removing Java routing must also release the native world");
+            KoperPhysBridge.destroyWorld(world);
+            assertSame(PhysKoperer.NOBODY, KoperPhysBridge.of(world));
+        } finally {
+            owner.destroyWorld(world);
+        }
+    }
+
+    @Test
     void aWorldKeepsItsOwnEngineAfterTheBackendFlips() {
         ElpeKoperer elpe = new ElpeKoperer();
         org.junit.jupiter.api.Assumptions.assumeTrue(elpe.isLoaded(), "elpe native not built, skipping");

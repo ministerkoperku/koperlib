@@ -70,7 +70,7 @@ public class EnchantmentFactory {
             KoperLib.VIRTUAL_PACK.addTranslation(translationKey, FactoryUtils.capitalizeWords(path));
         }
 
-        KoperLib.LOGGER.info("EnchantmentFactory: Registered enchantment data: " + data.id);
+        com.koper.koper_lib.core.KoperLog.detail(KoperLib.LOGGER, "EnchantmentFactory: Registered enchantment data: " + data.id);
     }
 
     private static JsonObject cost(int base, int perLevel) {

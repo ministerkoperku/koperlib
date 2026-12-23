@@ -17,8 +17,17 @@ public final class KenderConfig {
     public float kenderBlockCullDistance = 128f;
     public String rendering = "koperlib";
     public boolean kenderEntityRender = true;
-    public boolean kenderShaderCompat = true;
-    public boolean kenderShadowCast = false;
+    // chests and other block entity models on Kender's GPU batches. the owner's GPU reset (2026-12-17) came after
+    // chests on a physics body went through here; bodies now keep theirs on the vanilla path, and the image
+    // layout every Kender draw got wrong is fixed
+    public boolean kenderBlockEntities = true;
+    // true = with a Sulkan pack on, hand body blocks back to MC's own render path. On Sulkan 0.6 that path
+    // got neither its lighting nor its shadows either (night-fog/shader-bodies scenes, 2026-11-13), so the
+    // default keeps kender's fast path and casts into Sulkan's shadow cascades instead
+    public boolean kenderShaderCompat = false;
+    public boolean kenderShadowCast = true;
+    // what draws Create's moving parts: auto (Kender on a shared Vulkan device), kender, flywheel or off
+    public String createRender = "auto";
 
     public enum RenderMode { VANILLA, KOPERLIB }
 

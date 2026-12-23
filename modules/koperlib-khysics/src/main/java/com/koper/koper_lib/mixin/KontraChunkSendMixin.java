@@ -1,12 +1,11 @@
 package com.koper.koper_lib.mixin;
 
-import com.koper.koper_lib.physics.KoperPhys;
+import com.koper.koper_lib.physics.scope.KhysScope;
 import net.minecraft.server.level.ChunkHolder;
 import net.minecraft.world.level.chunk.LevelChunk;
 import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 
 // block-update packets read level.getBlockState — THROUGH the kontra projection overlay. any world
 // change under a resting kontra (grass dying etc.) broadcast the KONTRA's block as the real state,
@@ -15,13 +14,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(ChunkHolder.class)
 public abstract class KontraChunkSendMixin {
 
-    @Inject(method = "broadcastChanges", at = @At("HEAD"))
-    private void koperlib$realIn(LevelChunk chunk, CallbackInfo ci) {
-        KoperPhys.REAL_WORLD_LOOKUP.set(true);
-    }
-
-    @Inject(method = "broadcastChanges", at = @At("RETURN"))
-    private void koperlib$realOut(LevelChunk chunk, CallbackInfo ci) {
-        KoperPhys.REAL_WORLD_LOOKUP.set(false);
+    @WrapMethod(method = "broadcastChanges")
+    private void koperlib$real(LevelChunk chunk, Operation<Void> original) {
+        KhysScope.REAL_WORLD_LOOKUP.run(() -> original.call(chunk));
     }
 }

@@ -6,7 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 
 // what lua actually sends, straight out of koperlib-scripting's format strings. a namespaced id
-// carries its own colon and used to break every one of these (found by omnitest's lua sweep)
+// carries its own colon and used to break every one of these
 class KoperCommandIdsTest {
 
     @Test

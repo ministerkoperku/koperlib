@@ -108,7 +108,7 @@ public class AdvancementFactory {
             advancement.toString()
         );
 
-        KoperLib.LOGGER.info("AdvancementFactory: Registered advancement: {}", idStr);
+        com.koper.koper_lib.core.KoperLog.detail(KoperLib.LOGGER, "AdvancementFactory: Registered advancement: {}", idStr);
     }
 
     private static JsonObject buildConditions(String id, String trigger, JsonObject src) {

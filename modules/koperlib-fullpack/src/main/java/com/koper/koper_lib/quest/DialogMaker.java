@@ -165,6 +165,8 @@ public final class DialogMaker {
     // ── browser ─────────────────────────────────────────────────────────────
 
     public static void open(ServerPlayer player) {
+        // it writes files into the server's packs
+        if (!com.koper.koper_lib.api.core.KoperCommands.admin(player)) return;
         if (KuiBook.get(BROWSER) == null) bakeAndRegister();
         KuiOpen.open(player, BROWSER);
 
@@ -236,8 +238,8 @@ public final class DialogMaker {
     // ── wiring ──────────────────────────────────────────────────────────────
 
     public static void register() {
-        KuiPoke.on(BROWSER, DialogMaker::browser);
-        KuiPoke.on(NODES, DialogMaker::nodes);
+        KuiPoke.on(BROWSER, KuiPoke.adminOnly(DialogMaker::browser));
+        KuiPoke.on(NODES, KuiPoke.adminOnly(DialogMaker::nodes));
         bakeAndRegister();
     }
 
@@ -416,7 +418,8 @@ public final class DialogMaker {
         try {
             Path dir = packDir.resolve("dialogs");
             Files.createDirectories(dir);
-            Path file = dir.resolve(d.id + ".json");
+            Path file = KoperLibDirectories.inside(dir, d.id + ".json");
+            if (file == null) { say(player, "§cthat id can't be a file name"); return; }
             Files.writeString(file, PRETTY.toJson(build(d)) + "\n");
 
             player.sendSystemMessage(Component.literal("§a[Dialog] wrote §f" + file));

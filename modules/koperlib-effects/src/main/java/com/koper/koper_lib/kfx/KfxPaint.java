@@ -17,21 +17,36 @@ import net.minecraft.client.renderer.texture.OverlayTexture;
  */
 public final class KfxPaint {
     public static final int SPARK = 1, STAR = 2, RING = 3, SHARD = 4, CUBE = 5, TETRA = 6, ORB = 7, GEM = 8;
+    /**
+     * Pixel sprites for {@link #sprite}: the eight frames of vanilla's dust and smoke particle, from a
+     * single pixel ({@code DUST_0}) to the full splotch ({@code DUST_7}). A young vanilla dust shows 7.
+     */
+    public static final int DUST_0 = 0, DUST_7 = 7;
 
     private final PoseStack.Pose pose;
     private final VertexConsumer c;
-    private final boolean glowPass, light;
+    private final boolean glowPass, light, sprites;
+    private final int spriteLight;
     private final float lightScale;
     private final KfxFxFrame frame;
     private final float lx, ly, lz, ux, uy, uz;
 
     KfxPaint(PoseStack.Pose base, VertexConsumer consumer, KfxFxFrame frame, boolean glowPass, boolean glowActive) {
+        this(base, consumer, frame, glowPass, glowActive, false, 0);
+    }
+
+    // sprites: the extra pass on the sprite texture, where only sprite() draws
+    KfxPaint(PoseStack.Pose base, VertexConsumer consumer, KfxFxFrame frame, boolean glowPass, boolean glowActive,
+             boolean sprites, int spriteLight) {
+        this.sprites = sprites;
+        this.spriteLight = spriteLight;
+        if (sprites) { glowPass = true; glowActive = true; }
         this.pose = base.copy();
         this.pose.translate(-frame.sx, -frame.sy, -frame.sz);
         this.c = consumer;
         this.frame = frame;
         this.glowPass = glowPass;
-        this.light = glowPass || !glowActive;
+        this.light = !sprites && (glowPass || !glowActive);
         this.lightScale = glowPass ? KfxGlow.ambient : 0.55f;
         lx = KfxGlow.lx; ly = KfxGlow.ly; lz = KfxGlow.lz;
         ux = KfxGlow.ux; uy = KfxGlow.uy; uz = KfxGlow.uz;
@@ -43,6 +58,29 @@ public final class KfxPaint {
     /** True in the call that draws solid meshes. */
     public boolean solidPass() { return !glowPass; }
 
+    /** True in the call that draws {@link #sprite}s; only effects whose usesSprites() is true get it. */
+    public boolean spritePass() { return sprites; }
+
+    /**
+     * One camera-facing pixel sprite, {@code half} blocks from its middle to an edge, tinted
+     * {@code argb} and lit by the world like a vanilla particle. One quad, so thousands stay cheap.
+     * Draws only in the sprite pass.
+     */
+    public void sprite(float x, float y, float z, float half, int argb, int sprite) {
+        if (!sprites || half <= 0) return;
+        float u0 = KfxSprites.u0(sprite), u1 = KfxSprites.u1(sprite);
+        float rx = lx * half, ry = ly * half, rz = lz * half, tx = ux * half, ty = uy * half, tz = uz * half;
+        spriteVertex(x - rx - tx, y - ry - ty, z - rz - tz, argb, u1, 1);
+        spriteVertex(x - rx + tx, y - ry + ty, z - rz + tz, argb, u1, 0);
+        spriteVertex(x + rx + tx, y + ry + ty, z + rz + tz, argb, u0, 0);
+        spriteVertex(x + rx - tx, y + ry - ty, z + rz - tz, argb, u0, 1);
+    }
+
+    private void spriteVertex(float x, float y, float z, int color, float u, float v) {
+        c.addVertex(pose, x, y, z).setColor(color).setUv(u, v).setOverlay(OverlayTexture.NO_OVERLAY)
+            .setLight(spriteLight).setNormal(pose, 0, 1, 0);
+    }
+
     // ---- light ----
 
     /** A soft round glow facing the camera: bright middle, zero at the rim. */
@@ -52,11 +90,18 @@ public final class KfxPaint {
         if (a <= 0) return;
         int col = KfxColors.withAlpha(argb, a), mid = KfxColors.withAlpha(argb, Math.round(a * 0.38f)),
             edge = argb & 0x00FFFFFF;
+        // 12 segments is 96 vertices, that only pays off on a big glow. how big it is on screen picks the
+        // step around the circle: a far one is a hexagon or a diamond, one under a pixel is not drawn at all
+        float cx = frame.camX - x, cy = frame.camY - y, cz = frame.camZ - z;
+        float span = radius * radius * GLOW_PIXELS * GLOW_PIXELS / Math.max(cx * cx + cy * cy + cz * cz, 1.0e-4f);
+        if (span < 0.5f) return;
+        int step = span > 24 * 24 ? 1 : span > 8 * 8 ? 2 : 3;
         float r1 = radius * 0.38f;
-        for (int i = 0; i < SEG; i++) {
+        for (int i = 0; i < SEG; i += step) {
+            int j = i + step;
             float ax0 = lx * COS[i] + ux * SIN[i], ay0 = ly * COS[i] + uy * SIN[i], az0 = lz * COS[i] + uz * SIN[i];
-            float ax1 = lx * COS[i + 1] + ux * SIN[i + 1], ay1 = ly * COS[i + 1] + uy * SIN[i + 1],
-                az1 = lz * COS[i + 1] + uz * SIN[i + 1];
+            float ax1 = lx * COS[j] + ux * SIN[j], ay1 = ly * COS[j] + uy * SIN[j],
+                az1 = lz * COS[j] + uz * SIN[j];
             v(x, y, z, col); v(x + ax0 * r1, y + ay0 * r1, z + az0 * r1, mid);
             v(x + ax1 * r1, y + ay1 * r1, z + az1 * r1, mid); v(x, y, z, col);
             v(x + ax0 * r1, y + ay0 * r1, z + az0 * r1, mid); v(x + ax0 * radius, y + ay0 * radius, z + az0 * radius, edge);
@@ -207,7 +252,7 @@ public final class KfxPaint {
                       boolean capStart, boolean capEnd, float seed, float age, float fade) {
         float dx = x1 - x0, dy = y1 - y0, dz = z1 - z0;
         float len = (float)Math.sqrt(dx * dx + dy * dy + dz * dz);
-        if (len < 1.0e-4f || fade <= 0) return;
+        if (sprites || len < 1.0e-4f || fade <= 0) return;
         PoseStack.Pose at = pose.copy();
         at.translate(x0, y0, z0);
         KfxBeams.Look look = new KfxBeams.Look(KfxBeams.style(style), color, core, radius, 0.4f, glow, flicker,
@@ -221,6 +266,8 @@ public final class KfxPaint {
     // ---- internals ----
 
     private static final int SEG = 12;
+    // pixels a 1 block radius covers at 1 block away, near enough for a 1080p screen at the default fov
+    private static final float GLOW_PIXELS = 900f;
     private static final float[] COS = new float[SEG + 1], SIN = new float[SEG + 1];
     private static float[] SX = new float[64], SY = new float[64], SZ = new float[64];
 

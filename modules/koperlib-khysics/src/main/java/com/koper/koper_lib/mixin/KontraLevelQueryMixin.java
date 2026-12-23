@@ -16,11 +16,11 @@ import com.koper.koper_lib.physics.KoperPhys;
 public abstract class KontraLevelQueryMixin {
     @Inject(method = "isLoaded", at = @At("HEAD"), cancellable = true)
     private void koperlib$gridLoaded(BlockPos pos, CallbackInfoReturnable<Boolean> cir) {
-        if (KontraGridContext.active() != null
+        if (com.koper.koper_lib.physics.KontraGrid.inGridRegion(pos) && (KontraGridContext.active() != null
                 // NOT the exact one: this only answers "that area exists", and narrowing it was
                 // never part of the ghost block fix. the three below are the ones that cancel
                 // vanilla bookkeeping and therefore decide whether the client hears about a change
-                || (Object)this instanceof ServerLevel level && KoperPhys.gridAtLogical(level, pos) != null)
+                || (Object)this instanceof ServerLevel level && KoperPhys.gridAtLogical(level, pos) != null))
             cir.setReturnValue(true);
     }
 
@@ -38,8 +38,7 @@ public abstract class KontraLevelQueryMixin {
             // over from a body that is gone) used to fall through to vanilla, which looks the chunk up
             // and so GENERATES it at the grid anchor. every machine ever built left real chunks out
             // there, saved forever. with the chunk not loaded there is nothing to mark dirty anyway
-            if (com.koper.koper_lib.physics.KontraGrid.inGridRegion(pos)
-                    && !level.getChunkSource().hasChunk(pos.getX() >> 4, pos.getZ() >> 4)) {
+            if (com.koper.koper_lib.physics.KontraGrid.inGridRegion(pos)) {
                 ci.cancel();
                 return;
             }
@@ -53,8 +52,7 @@ public abstract class KontraLevelQueryMixin {
     @Inject(method = "updateNeighbourForOutputSignal", at = @At("HEAD"), cancellable = true)
     private void koperlib$gridOutputSignal(BlockPos pos, net.minecraft.world.level.block.Block block, CallbackInfo ci) {
         if ((Object)this instanceof ServerLevel level
-                && com.koper.koper_lib.physics.KontraGrid.inGridRegion(pos)
-                && !level.getChunkSource().hasChunk(pos.getX() >> 4, pos.getZ() >> 4))
+                && com.koper.koper_lib.physics.KontraGrid.inGridRegion(pos))
             ci.cancel();
     }
 

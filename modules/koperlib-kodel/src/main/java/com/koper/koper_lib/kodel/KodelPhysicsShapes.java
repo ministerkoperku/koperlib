@@ -32,7 +32,9 @@ public final class KodelPhysicsShapes {
     }
 
     public static List<KoperShapeBox> forState(BlockState state) {
-        List<KoperShapeBox> bones = boneBoxes(state);
+        boolean ownShape = state != null && state.getBlock() instanceof com.koper.koper_lib.api.core.KoperStateShape provider
+                && provider.koperShapeWinsOverModel(state);
+        List<KoperShapeBox> bones = ownShape ? List.of() : boneBoxes(state);
         if (!bones.isEmpty()) return bones;
 
         var shape = KodelBlockBook.authoredShape(state);

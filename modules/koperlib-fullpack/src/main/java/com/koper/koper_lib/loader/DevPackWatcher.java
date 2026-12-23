@@ -98,7 +98,7 @@ public class DevPackWatcher {
         // walk all loaded mods — any that have koperlib/fullpack/ in their source tree
         FabricLoader.getInstance().getAllMods().forEach(mod -> {
             // singular koperlib/fullpack/ — one-pack-per-mod convention
-            mod.findPath("koperlib/fullpack").ifPresent(p -> {
+            mod.findPath("koperlib/fullpack").map(FullPackLoader::devSource).ifPresent(p -> {
                 if (Files.isDirectory(p)) {
                     // in dev Loom the path is an actual FS dir, not inside a jar
                     try {
@@ -109,7 +109,7 @@ public class DevPackWatcher {
                 }
             });
             // plural koperlib/fullpacks/ — multi-pack convention
-            mod.findPath("koperlib/fullpacks").ifPresent(p -> {
+            mod.findPath("koperlib/fullpacks").map(FullPackLoader::devSource).ifPresent(p -> {
                 if (Files.isDirectory(p)) {
                     try {
                         if (!p.getFileSystem().equals(FileSystems.getDefault())) return;

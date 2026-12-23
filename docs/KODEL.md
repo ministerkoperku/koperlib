@@ -21,10 +21,38 @@ Bedrock geometry on load (see [Geo files in a pack](#geo-files-in-a-pack)).
 3. [Posing](#posing)
 4. [Entities](#entities) and [choosing a clip](#choosing-a-clip)
 5. [Blocks](#blocks) and [blocks bound from the pack](#blocks-bound-from-the-pack)
-6. [Armour](#armour), [item icons](#item-icons) and [the player model](#the-player-model)
+6. [Armour](#armour), [item icons](#item-icons), [the player model](#the-player-model) and [player animations](#player-animations)
 7. [Bone hitboxes](#bone-hitboxes), [combat](#combat) and [bone anchors](#bone-anchors)
 8. [Converting](#converting), [Kender](#kender), [Native](#native)
 9. [Settings](#settings), [checking a model](#checking-a-model), [limits](#limits)
+
+## Foreign model scenes
+
+CORE's client-only `KenderModelScene` lets a moving assembly draw existing Kodel block
+bindings without acquiring a native physics body or duplicating the model renderer.
+Kodel installs the provider during client initialization; addons use the port rather
+than replacing that provider.
+
+1. Acquire `owner(namespace, identityUuid)` for the assembly. Keep a stable identity
+   within its lifetime; the port also supplies a world/resource session and generation.
+2. Extract a `Context` with that owner, the block's local cell and state, packed light,
+   ARGB tint and a pose mapping the block corner into camera space. Subtract double
+   world coordinates before converting the transform to floats. Apply the parent and
+   child transforms once; Kodel adds the binding's facing and authored base transform.
+3. Submit the context to an `OrderedSubmitNodeCollector` on the client/render thread.
+   `SUBMITTED_CPU` means geometry was queued through Minecraft's render graph, including
+   when Minecraft uses Vulkan. `UNHANDLED` means the state has no suitable binding;
+   `UNAVAILABLE` means its owner/provider or model resources cannot serve the submission.
+4. Call `dispose(owner)` when the assembly unloads. Reacquiring the same identity starts
+   a new generation, so old extracted contexts cannot revive it. World changes and
+   resource reloads clear the session and animation clocks.
+
+Contexts copy positions and poses, including when the pose accessor is called. The
+provider owns animation clocks per owner and local cell. Foreign scenes currently use
+the shared CPU emitter and state-selected clips; native instancing, position-specific
+local data and external manual/redstone animation triggers are not part of this port.
+Create's base contraption renderer uses it for bearing and pulley children, including
+children carried by physical grids. Other machine behavior still needs its own tests.
 
 ## The layout
 
@@ -65,6 +93,33 @@ resolved animation tracks and the bone hitboxes next to the model. A model that 
 parse logs an error naming the file, poisons its own name and nothing else, so one broken
 file cannot take the renderer down with it. `KodelBook.clear()` runs on resource and
 fullpack reload; `KodelBook.forget(name)` drops one model.
+
+## Faces without UV
+
+A face with an empty UV rect (no `uv` entry in a per-face cube) is not drawn. Editors export a one-sided
+plane this way, for example the glow around a redstone torch.
+
+Blocks draw each face from both sides by default. `"render_type": "cutout_cull"` hides a face seen from
+behind, which is what a glow made of inward planes needs. Such a block draws on the custom geometry path.
+
+## Which texture draws
+
+Blocks, items, worn armour and mobs all pick their texture through `KodelTextures.of(model, named)`,
+where `named` is the binding's `texture` or `armor_texture`:
+
+* A texture named after the model is the model's own skin. For model `haybot` that covers
+  `haybot`, `entity/haybot` and `item/haybot_model`. When the `.kodel` carries a png, that png
+  draws, even if the pack also ships a png under that name. A model exported from an editor
+  brings its skin along, and a loose png left over from an older export cannot override it.
+* A texture with a different name is a variant skin on a shared model, for example
+  `"model": "drill", "texture": "drill_l2"`. The pack png draws.
+* A `.kodel` without a png always draws the pack png. If neither exists the log names the model.
+
+A changed `.kodel` shows its new png after a resource reload (F3+T).
+
+To draw the pack png instead whenever the pack ships one, set `"textureSource": "pack"` in `config/koperlib/kodel.json` (default `"kodel"`) and reload resources. A model with only one of the two draws that one either way.
+
+A resource pack replaces the texture of any model with `assets/koperlib/textures/kodel/<model>.png`, which wins over both the png inside the `.kodel` and the one its binding names. Fullpack entries in the resource pack list are always on, but a resource pack can stand above them.
 
 ## Geo files in a pack
 
@@ -160,6 +215,28 @@ last. An unknown `when` behaves like `always`, which makes a typo show as a stuc
 rather than a silently ignored list. `spawn_animation` is a `just_spawned` rule covering
 the first 40 ticks.
 
+### Spring bones
+
+A Java mod can hang springs on bones of a `KodelMobek` with `jiggle(List<KodelJiggle.Spring>)`.
+After the clip is sampled every spring bone is turned toward a damped tail point that lags in
+the world, so an antenna or a tail swings when the mob starts, stops, turns or lands and settles
+while it walks at a steady speed. Each mob keeps its own springs; children of a spring bone ride
+along. `Spring.of(bone)` gives the defaults (stiffness 150, damping 8, gravity 0.3, limit 70°).
+Springs naming a bone the model lacks are skipped. Nothing is sent over the network, every
+client swings what it draws.
+
+`gaitPace(float)` scales how fast the walk clips step against the distance walked; 1 is the
+vanilla limb swing. A mob that moves faster than its clip was made for looks frantic at 1, a lower
+pace calms the legs at the cost of a little foot slide.
+
+`modelScale(scale, lift)` draws the model that many times its size (a baby is half of that) and
+raises it by `lift` blocks before the scale, for a model built round its middle whose bottom hangs
+below its origin. Bone anchors and the culling box grow with it; the hitbox is the entity type's.
+
+`turns((mob, partialTick) -> Map<String, Quaternionfc>)` turns bones from code on top of whatever
+clip plays, asked every frame: each rotation is in the bone's own frame, about its pivot, and
+whatever hangs on the bone turns with it. A scanner aimed at a spot or a turret at its target.
+
 ## Blocks
 
 A block entity implements `KodelKlocowy` and says what it wants drawn:
@@ -224,9 +301,40 @@ registry, so they use the item's real id.
 ```
 
 `item_display: "model"` swaps the flat sprite for the model in the inventory, on the
-ground and in hand; model blocks get the same automatically. The item model type is
+ground and in hand; model blocks get the same automatically. Such an item is shown and held with a block's display
+transforms. `item_base` names a model whose `display` transforms are used instead, so a tool can
+be held like a tool: `"item_base": "mymod:item/scanner_held"` with a
+`models/item/scanner_held.json` of `{"parent": "minecraft:block/block", "display": {...}}`. The item model type is
 `koperlib:kodel` (`koperlib:kgeo` in older item json still works). An armour model is
 fitted to the icon using its `render_bones`, then nudged by `item_scale` and `item_offset`.
+
+An item registered in Java has no pack json to carry `item_display`. Call
+`KodelZbrojaBook.handModel("mymod:my_item", "my_model")` on the client and point its
+`assets/mymod/items/my_item.json` at the model type yourself:
+`{"model": {"type": "minecraft:special", "base": "mymod:item/my_item_base", "model": {"type": "koperlib:kodel"}}}`,
+with the base model holding the `display` transforms as above. Pack item json for the same id wins.
+
+`KodelItemRenderer.fadeInFirstPerson(model, opacity)` makes a model item see-through while the local
+player holds it in first person. The supplier gives the opacity, 0 to 1, for each frame. Other players'
+copies, icons and the item on the ground stay solid.
+
+An item json may carry the `display` block itself, in vanilla's format. It sits on top of the
+base's transforms per context, so an item can move only its first person hand:
+
+```json
+"display": {
+  "thirdperson_righthand": { "rotation": [0, 90, 0], "translation": [0, 2, 1], "scale": [1, 1, 1] },
+  "firstperson_righthand": { "translation": [1, 1, -1] }
+}
+```
+
+The client command `/kodelitem` places the held item live, like Blockbench's display editor
+does for plain models. `/kodelitem display <context> rotation|translation|scale <x> <y> <z>`
+changes one value, `/kodelitem display <context> reset` drops a context, `/kodelitem show`
+prints the current block. Every change reloads the resources and prints the `display` block;
+clicking it copies it for the item json. Contexts: `thirdperson_righthand`,
+`thirdperson_lefthand`, `firstperson_righthand`, `firstperson_lefthand`, `gui`, `ground`,
+`fixed`, `head`.
 
 ## The player model
 
@@ -234,6 +342,96 @@ fitted to the icon using its `render_bones`, then nudged by `item_scale` and `it
 model wearing that player's own skin; `playerModelAnim` loops a clip on it while the body
 drives the limbs the same way it drives armour. `KodelPlayerModel.set` does the same from
 code. A name that no pack provides is logged once and players stay vanilla.
+
+## Player animations
+
+A player animation is a `.kodel` with the humanoid skeleton under Bedrock's bone names, posed
+on the vanilla player model. Nothing replaces the model, so other mods that pose the player
+keep working on every part a clip leaves alone.
+
+| Bone | Parent | Pivot (Bedrock space) | Moves |
+|---|---|---|---|
+| `body` | none | 0, 24, 0 | body |
+| `head` | `body` | 0, 24, 0 | head and hat |
+| `rightArm`, `leftArm` | `body` | -5, 22, 0 and 5, 22, 0 | arms and sleeves |
+| `rightLeg`, `leftLeg` | none | -1.9, 12, 0 and 1.9, 12, 0 | legs and trousers |
+| `rightItem`, `leftItem` | the arm | -6, 12, -2 and 6, 12, -2 | the held item |
+| `camera` | none | 0, 26, 0 | first person field of view |
+
+A clip moves only the bones it keys and their children; the others keep vanilla's walk, look
+and swing. A clip starting from vanilla fades in over 0.12 s, one clip into the next cuts
+over. The pivots are the vanilla parts' own, so a bone keeps its place while it turns.
+
+While a clip plays and the skeleton has an item bone, a held item with a `.kodel` model is
+drawn exactly as the Blockbench preview shows it: its cubes' box centred on the item bone's pivot,
+its biggest side `item_scale` blocks (0.9 when unset), then moved by the deepest bone under the
+item bone (`rightItem_motion`, which the exporter writes with the pivot of the preview group that
+was animated), or by the item bone itself when it has none. Other held
+items keep vanilla's hand and the item's `display` placement and get the bone's motion on top.
+A player clip can move the held item's own parts: a track named `item.<bone>` moves that bone of
+the item's model (its positions are in the player model's pixels, as the preview shows them).
+The exporter writes these from the preview's animated groups. Without such tracks, a held
+`.kodel` item that has a clip under the same name as the player's (`shoot`, `reload`) plays it in
+step.
+
+### Playing a clip
+
+An item json binds clips to holding and using the item:
+
+```json
+"player_animation": { "model": "player_potato_gun", "hold": "hold", "use": "aim",
+                      "follow_look": ["rightArm"], "first_person": true }
+```
+
+`hold` plays while the item is in either hand, `use` while it is being used. Three more keys
+play once on the way: `equip` when the item comes out, `use_start` when a use begins, `use_end`
+when it stops, each before the clip that follows. In the hand on the left (offhand, or a left
+handed player) every clip plays mirrored. Bones in
+`follow_look` and everything under them turn with the head: up and down about their own pivot,
+sideways (the head turned against the body) about the neck, so an arm aims where the player
+looks and two hands stay on one gun. A clip played by the server takes the `follow_look` of the
+held item of the same animation. In first person those bones stay fixed in the view, exactly as
+the Blockbench first person preview shows them, and the body faces where the camera does. `first_person` (default true) lets the clip draw first
+person when it has no first person version.
+
+The server plays a clip on a player for that player and everyone tracking them:
+`KodelPlayerAnims.play(serverPlayer, "player_potato_gun", "shoot", KodelPlayerAnims.ONCE)`.
+`LOOP` repeats, `HOLD` stays on the last frame until `KodelPlayerAnims.stop`. A played clip
+wins over held and used items.
+
+The client command `/kodelanim` tries clips on the local player only:
+`/kodelanim play <model> <clip> [once|loop|hold]`, `/kodelanim stop`,
+`/kodelanim clips <model>`, and `/kodelanim reload`, which reads every `.kodel` again from
+disk so a new export shows without a restart. A development run can read `.kodel` files
+straight from a mod's source checkout: `-Dkoperlib.kodelSources=<dir>` (several joined with the
+path separator) names fullpack roots searched before the installed packs.
+
+### First person
+
+First person comes from the same skeleton, seen from the eyes. The views are told apart by
+the clip's name: `<clip>` plays in both, `<clip>_fp` only in first person, `<clip>_tp` only in
+third person. A bound or played name `aim` picks `aim_fp` in first person and `aim_tp` in third
+when those exist, else `aim`; a view without any of them is left to vanilla. The arms the clip
+moves and the held items are drawn; an arm the clip leaves alone is not. Items are held with
+their third person placement, since a model hand holds them.
+
+The `camera` bone does one thing: in first person its scale multiplies the field of view.
+Keyed to 0.6 the view zooms in (aiming down the sights), 1 or unkeyed changes nothing. Its
+position and rotation are not read.
+
+### Blockbench
+
+`aq/kodel/blockbench/kodel_player.js` adds File > New > Kodel Player Animation (the skeleton
+above with a stand in skin and a stand in stick in the right hand), Tools > Kodel: Hold Item
+(a `.kodel` item centred on the hand and sized like in game, a preview that is never
+exported; the exact placement is the item's `display`), Tools > Kodel: Drop Held Items,
+Animation > Kodel: Clip View (renames the selected clip for both views, first person only or
+third person only) and View > Kodel: First Person View. Export with File > Export > Kodel model from `kodel_exporter.js`,
+which has to be loaded as well.
+
+`KodelPlayerAnim.applyClip(model, animation, clip, seconds)` poses any `HumanoidModel` from a player animation, for a mob that shares a player's clips. It returns false and logs an error once when the clip is missing.
+
+`KodelEntityRender.Poza` has two more fields for code that draws its own entity: `turns` (bone name to rotation, about the bone's pivot and with its children, on top of the clip) and `translucent` (draws blended, the alpha of `tint` counts, skips the GPU path).
 
 ## Bone hitboxes
 
@@ -300,16 +498,57 @@ that rather than asking for a second spelling of the same thing:
 authored for, so a floor mounted part says `"up"` and does not spin like it was drawn
 facing north. Left out, it is `"facing"`, as block json has always meant: a block with a facing state
 turns with it. `"rotate_by": false` keeps the model as authored, and `horizontal_facing`
-reads as `facing`. `bones` limits what draws, which lets two blocks share one model file.
+reads as `facing`. A block with an int state named `roll` (0 to 3) is also turned a quarter per step about the axis it was authored facing, before `rotate_by`, for example a pipe bend turned toward the side it leaves by. The hitbox turns with it. `bones` limits what draws, which lets two blocks share one model file.
+`item_bones` optionally supplies a separate bone list for the inventory and held item.
+For example, a lift foot can draw only its mast in the world while
+`"item_bones": ["vis", "bottom", "mid", "top"]` includes its platform in the item.
 
 `KodelBlockBook` reads the rest of the object as well and `KodelBlockRenderer` draws every
 placed model block from it: the centre-bottom placement, `KoperStateOffset`, `rotate_by`,
 the json `offset`, `scale` and `rotate`, then the bone pose from the clip (`animation`,
-`clips`, triggers) with the procedural `anim` ops stacked on top. `shift`, `stretch`,
-`spin`, `hold`, `sway` and `bob` work on the world and on a moving kontraption alike.
-Static blocks are instanced on the Kender Vulkan path and animated ones skinned on the GPU;
-on OpenGL they go through custom geometry with the same placement. `KodelKlocPozaTest`
-pins the pose stacking.
+`clips`, triggers) with the procedural `anim` ops stacked on top. When a trigger switches the clip, the block
+blends from the old clip, still running, into the new one over 0.35 s. `shift`, `stretch`,
+`spin`, `hold`, `sway` and `bob` work on the world and on a moving kontraption alike. `shift`, `stretch` and `spin` take `by`, a number property of the block that scales them; so does `hold`, whose `angle` is then per unit of that number (a helm wheel turned 9 degrees per step of its `steer` state). An op's `when` names a trigger it runs under, and
+`"when": "!lit"` runs it only while that trigger is off, so an idle motion can stop while a clip plays. `bone_when` hides a bone listed in `bones` unless its condition
+holds: a boolean property's name, or a number property compared, `"level>=3"`, `"level<=2"`,
+`"level=4"`. A boolean can also be written `"powered=true"`, `"powered=false"` or `"!powered"`.
+Without `item_bones`, a block item's icon shows what the block's default state shows.
+
+`texture_when` swaps the skin by state and keeps the model:
+
+```json
+"model": "logic_gate", "texture": "logic_gate",
+"texture_when": { "logic_gate_on": "powered" }
+```
+
+The first entry whose condition holds wins, in JSON order. A skin name works like `texture`: a
+`.kodel` of that name lends its png (only the png is read, so a re-export of the same model with
+another texture is enough), otherwise `textures/<name>.png` in the pack. A skin that exists in
+neither place logs one warning and the block keeps its normal texture.
+Static blocks are instanced on the Kender Vulkan path, in the world and on moving kontraptions.
+Each variant is its own GPU mesh: the model, the bones it shows after `bones` and `bone_when`,
+and the skin `texture_when` picks. Two blocks that cut different bones out of one file, a lit and
+an unlit lamp, or engine levels 2 and 5 all stay instanced. Animated blocks are skinned on the
+GPU with one whole mesh per model and one bone set per distinct pose: a bone the binding hides
+gets an empty matrix, so `bones` and `bone_when` stay on the GPU, and so do triggers and state
+numbers on a moving kontraption. An animated block with `texture_when`, and any `cutout_cull`
+block, goes through custom geometry. On OpenGL every block goes through custom geometry with the
+same placement. `KodelKlocPozaTest` pins the pose stacking.
+
+**Live values.** A `"by"` number comes from the blockstate, which reaches the client once per
+server tick, after the network, in whole steps. A part that follows another body then trails it
+and moves in stairs. `KodelLiveValues.register(name, source)` hands the renderer a number for that
+name instead, read every frame on the client for blocks on a moving kontraption:
+
+```java
+KodelLiveValues.register("compression", (kontraId, local, state) ->
+    state.getBlock() instanceof MySpring ? measureFromRenderPoses(kontraId, local) : Float.NaN);
+```
+
+`NaN` keeps the blockstate number. The source runs on the render thread for every posed block
+using that name, so it has to be cheap. A source that throws logs one error and its parts fall
+back to the blockstate. Mechanics Dream's suspensions measure their joint from the interpolated
+poses of both bodies this way.
 
 The block's collision and outline shape can come from the model: bones named `hitbox`
 (or listed in the json) become the shape, so an overhanging roof gets a matching hitbox.
@@ -382,6 +621,8 @@ live in Kender's `kender.json`, see [KENDER.md](KENDER.md).
 
 Bedrock resource packs render through Kodel: `engine/kodel/src/aktor/` runs client entities, animations, animation controllers and render controllers with compiled MoLang, and `engine/kodel/src/czastki.rs` simulates Bedrock particle effects. The Java side is `kodel/bedrock/`. [BEDROCK.md](BEDROCK.md) has the details. `KodelEntityRender.submitPosed` draws any externally computed pose through the same Kender and custom-geometry lanes as `submit`.
 
+A cube with no size along one axis (a flat plane) draws only its two flat faces. It is given a small thickness so they do not fight, and its sides along the flat axis, which have no area in Blockbench, are skipped rather than drawn as slivers.
+
 Kodel's importer keeps Bedrock's X axis as is; `KodelBook` mirrors it once into render space when a model loads, and so does the Bedrock actor path. A model with asymmetric geometry or texture imported through `KodelConverters` alone shows mirrored. Nothing has been changed here, because existing `.kodel` content depends on it.
 
 ## Limits
@@ -418,3 +659,7 @@ geometry only; cubes are unaffected.
 **Blockbench integration needs separate runtime verification.** Binary round-trip tests cover the codec, not every Blockbench import/export interaction. See the tool README in Kopermod's `kodel/blockbench/`.
 
 *Claude AI used for documentation.*
+
+## Animated models on moving bodies
+
+An animated model on a body is baked on the CPU. The baked mesh is kept per bone pose, so a part whose animation is idle (a burner that is out, an engine standing still) reuses its mesh instead of baking again every frame. A running animation produces a new pose each frame; the cache starts over past 2048 meshes and on reload.

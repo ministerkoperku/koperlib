@@ -605,11 +605,12 @@ struct AnimRun {
     delay: f32,
     finished: bool,
     started: bool,
+    sampled: Option<f32>,
 }
 
 impl AnimRun {
     fn fresh() -> Self {
-        AnimRun { time: 0.0, delay: -1.0, finished: false, started: false }
+        AnimRun { time: 0.0, delay: -1.0, finished: false, started: false, sampled: None }
     }
 }
 
@@ -1174,9 +1175,12 @@ impl Inst {
         cx.anim_time = t;
 
         // timeline and effects: fire everything whose time we just passed
-        let lo = if t < before { -1.0 } else { before };
+        let lo = run.sampled.map(|last| {
+            if anim.looping == LoopMode::Loop && t < last { -1.0 } else { last }
+        }).unwrap_or(-1.0);
+        run.sampled = Some(t);
         for (kt, list) in &anim.timeline {
-            if *kt > lo && *kt <= t || (*kt == 0.0 && before == 0.0 && t >= 0.0 && !run.finished && lo < 0.0) {
+            if *kt > lo && *kt <= t {
                 for p in list {
                     p.eval(cx);
                 }

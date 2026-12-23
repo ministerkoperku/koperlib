@@ -32,7 +32,7 @@ public final class BedrockPaczkomat {
     public static final String SUFFIX = "_bedrock";
     private static final String STAMP = ".bedrock_stamp";
     // bump when BedrockTlumacz output changes, every addon gets converted again on next start
-    private static final int WERSJA = 15; // 6: 26.3 data formats (loot modifier/condition, cooking times). 7: structures copied. 8: data java refuses left out. 9: ~LINEBREAK~ in lang, packs nested in packs skipped. 10: no eggs for is_spawnable false. 11: hud title codes. 12: no .png.png textures. 13: function titles as hud codes. 14: stopsound, pack sounds in functions. 15: no client entity = invisible
+    private static final int WERSJA = 20; // 6: 26.3 data formats (loot modifier/condition, cooking times). 7: structures copied. 8: data java refuses left out. 9: ~LINEBREAK~ in lang, packs nested in packs skipped. 10: no eggs for is_spawnable false. 11: hud title codes. 12: no .png.png textures. 13: function titles as hud codes. 14: stopsound, pack sounds in functions. 15: no client entity = invisible. 16: TGA item and block textures. 17: custom block state aliases. 18: block_placer items show their block. 19: y_rotation_offset. 20: menu_category none hides
 
     private BedrockPaczkomat() {}
 
@@ -63,24 +63,32 @@ public final class BedrockPaczkomat {
                     for (Path p : s.sorted().toList()) {
                         String n = p.getFileName().toString();
                         if (n.startsWith(".") || n.endsWith(SUFFIX)) continue;
-                        if (Files.isDirectory(p)) {
-                            if (!isBedrockDir(p)) continue;
-                            String stamp = stampOfDir(p);
-                            collect(p, n, found, stamp, srcCache);
-                            stamps.put(n, stamp);
-                        } else if (isBedrockArchive(p)) {
-                            String base = n.substring(0, n.lastIndexOf('.'));
-                            String stamp = Files.size(p) + ":" + Files.getLastModifiedTime(p).toMillis();
-                            Path unpacked = srcCache.resolve(safe(base));
-                            if (!stamp.equals(readStamp(unpacked))) {
-                                wipe(unpacked, fullpacks);
-                                rozpakuj(p, unpacked);
-                                Files.writeString(unpacked.resolve(STAMP), stamp);
+                        try {
+                            List<Kawalek> parts = new ArrayList<>();
+                            if (Files.isDirectory(p)) {
+                                if (!isBedrockDir(p)) continue;
+                                String stamp = stampOfDir(p);
+                                collect(p, n, parts, stamp, srcCache);
+                                stamps.put(n, stamp);
+                            } else if (isBedrockArchive(p)) {
+                                String base = n.substring(0, n.lastIndexOf('.'));
+                                String stamp = Files.size(p) + ":" + Files.getLastModifiedTime(p).toMillis();
+                                Path unpacked = srcCache.resolve(safe(base));
+                                if (!stamp.equals(readStamp(unpacked))) {
+                                    wipe(unpacked, fullpacks);
+                                    rozpakuj(p, unpacked);
+                                    Files.writeString(unpacked.resolve(STAMP), stamp);
+                                }
+                                collect(unpacked, base, parts, stamp, srcCache);
+                                stamps.put(base, stamp);
                             }
-                            collect(unpacked, base, found, stamp, srcCache);
-                            stamps.put(base, stamp);
+                            found.addAll(parts);
+                        } catch (IOException | RuntimeException e) {
+                            KoperLib.LOGGER.error("[Bedrock] reading addon {} failed, skipping this source", p, e);
                         }
                     }
+                } catch (IOException e) {
+                    KoperLib.LOGGER.error("[Bedrock] listing addon directory {} failed", root, e);
                 }
             }
         } catch (IOException e) {
@@ -124,12 +132,14 @@ public final class BedrockPaczkomat {
         }
     }
 
-    private static String zrob(Path fullpacks, String name, Path bp, Path rp, String stamp) {
+    static String zrob(Path fullpacks, String name, Path bp, Path rp, String stamp) {
         String outName = safe(name) + SUFFIX;
         Path out = fullpacks.resolve(outName);
         // minecraft version in the stamp: a pack converted for one version is never reused by another
         String full = stamp + "|v" + WERSJA + "|mc=" + mcVersion()
-            + "|kodel=" + com.koper.koper_lib.api.core.KodelBedrockBridge.installed();
+            + "|kodel=" + com.koper.koper_lib.api.core.KodelBedrockBridge.installed()
+            + "|bp=" + (bp == null ? "" : readStamp(bp))
+            + "|rp=" + (rp == null ? "" : readStamp(rp));
         try {
             if (full.equals(readStamp(out)) && Files.isRegularFile(out.resolve("pack.kopermeta"))) return outName;
             wipe(out, fullpacks);

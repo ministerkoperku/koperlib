@@ -17,6 +17,12 @@ public final class KodelConfig {
     public String playerModel = "";
     /** A clip that loops on that model while the body still drives the limbs. */
     public String playerModelAnim = "";
+    // where a model's own skin comes from when both exist: "kodel" (default) the png packed in the .kodel,
+    // "pack" the pack's loose png of the same name. one of them alone draws either way, a resource pack's
+    // textures/kodel/<model>.png still wins. takes effect on the next F3+T
+    public String textureSource = "kodel";
+
+    public boolean texturesFromPack() { return "pack".equalsIgnoreCase(textureSource); }
 
     public static KodelConfig get() {
         if (instance == null) load();

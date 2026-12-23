@@ -27,6 +27,8 @@ public abstract class KontraCreateValueSettingsServerMixin {
     @Inject(method = "onValueSettings", at = @At("HEAD"), cancellable = true)
     private static void koperlib$logicalValueSettings(ServerGamePacketListenerImpl listener,
                                                        ValueSettingsPacket packet, CallbackInfo ci) {
+        // this runs ahead of Create's own hop to the server thread, on the netty thread, where the body index answers nothing
+        net.minecraft.network.protocol.PacketUtils.ensureRunningOnSameThread(packet, listener, listener.player.level().getServer().packetProcessor());
         ServerPlayer player = listener.player;
         ServerLevel level = player.level();
         KontraGrid grid = KoperPhys.gridAtLogical(level, packet.pos());

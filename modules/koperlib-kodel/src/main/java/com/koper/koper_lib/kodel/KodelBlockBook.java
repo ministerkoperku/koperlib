@@ -46,10 +46,18 @@ public final class KodelBlockBook {
                           List<AnimOp> anim, float[] offset, float[] rotate, int renderKind, boolean onKontra,
                           String animation, Map<String, String> clips, int tint,
                           String rotateBy, String rotateBase, List<String> triggers,
-                          java.util.Set<String> bones, Map<String, String> boneWhen) {}
+                          java.util.Set<String> bones, Map<String, String> boneWhen,
+                          List<Skin> textureWhen) {}
+
+    // "texture_when": {"logic_gate_on": "powered"} — the same model drawn with another skin while the
+    // condition holds. first matching entry wins, JSON order. the skin is a name like "texture": a
+    // .kodel of that name lends its png (same geometry is fine, only the png is used), otherwise
+    // textures/<name>.png in the pack
+    public record Skin(String name, Identifier texture, String condition) {}
 
     private static final Map<Identifier, Binding> BY_ID = new ConcurrentHashMap<>();
     private static final Map<Block, Binding> BY_BLOCK = new ConcurrentHashMap<>();
+    private static final Map<Block, Set<String>> ITEM_BONES = new ConcurrentHashMap<>();
 
     // data-driven per-block hitbox (model-like). none = full cube
     private static final Map<Block, VoxelShape> SHAPES = new ConcurrentHashMap<>();
@@ -78,6 +86,8 @@ public final class KodelBlockBook {
 
     public static boolean isEmpty() { return BY_BLOCK.isEmpty(); }
     public static Binding binding(Block block) { return BY_BLOCK.get(block); }
+    // null keeps the default state's visibility; an explicit list selects the complete item.
+    public static Set<String> itemBones(Block block) { return ITEM_BONES.get(block); }
     public static Binding binding(Identifier id) { return BY_ID.get(id); }
     public static Collection<Binding> all() { return BY_ID.values(); }
 
@@ -90,9 +100,30 @@ public final class KodelBlockBook {
         return SHAPES.containsKey(state.getBlock()) ? shape(state) : null;
     }
 
+    // model -> {surface class, roughness} for shader mods with a material pass. per model, like the mesh
+    private static final Map<String, float[]> SURFACES = new java.util.concurrent.ConcurrentHashMap<>();
+
+    public static float[] surface(String model) { return SURFACES.get(model); }
+
+    /** Surface class or opt-in metal_blue_glass texel policy; roughness is the metal body roughness. */
+    static float[] parseSurface(JsonObject k) {
+        if (!k.has("surface") || !k.get("surface").isJsonPrimitive()) return null;
+        var raw = k.get("surface").getAsJsonPrimitive();
+        int cls = raw.isNumber() ? raw.getAsInt() : switch (raw.getAsString().toLowerCase()) {
+            case "metal" -> 2; case "metal_blue_glass" -> 10;
+            case "water" -> 4; case "glass" -> 5; case "ice" -> 6;
+            case "porous" -> 7; case "gem" -> 8; case "coated" -> 9; default -> 1;
+        };
+        float roughness = k.has("roughness") ? Math.max(0f, Math.min(1f, k.get("roughness").getAsFloat()))
+            : cls == 2 ? 0.35f : 1f;
+        return new float[]{cls, roughness};
+    }
+
     public static void bindFromJson(Identifier blockId, JsonObject k) {
         String model = str(k, "model", blockId.getPath());
         if (model.isBlank()) model = blockId.getPath();
+        float[] surface = parseSurface(k);
+        if (surface != null) SURFACES.put(model, surface);
         String texRaw = str(k, "texture", model);
         if (texRaw.isBlank()) texRaw = model;
         String tier = str(k, "tier", "koperblock");
@@ -102,7 +133,7 @@ public final class KodelBlockBook {
         float[] offset = vec3(k.get("offset"));
         float[] rotate = vec3(k.get("rotate"));
         int renderKind = switch (str(k, "render_type", "cutout").toLowerCase()) {
-            case "translucent" -> 1; case "solid" -> 2; default -> 0;
+            case "translucent" -> 1; case "solid" -> 2; case "cutout_cull" -> 3; default -> 0;
         };
         boolean onKontra = !k.has("on_kontraktion") || k.get("on_kontraktion").getAsBoolean(); // default true
         String animation = k.has("animation") && !k.get("animation").isJsonNull() ? k.get("animation").getAsString() : null;
@@ -148,8 +179,11 @@ public final class KodelBlockBook {
 
         // every trigger this binding can react to, JSON order — the renderer evaluates ONLY these
         List<String> triggers = new ArrayList<>(clips.keySet());
-        for (AnimOp op : anim)
-            if (!op.when().isEmpty() && !triggers.contains(op.when())) triggers.add(op.when());
+        for (AnimOp op : anim) {
+            // "!lit" runs while lit is off; the trigger to watch is still lit
+            String name = op.when().startsWith("!") ? op.when().substring(1) : op.when();
+            if (!name.isEmpty() && !triggers.contains(name)) triggers.add(name);
+        }
 
         // "bones": ["top"] — draw only these. lets two blocks share one model file and each show its
         // own piece of it, which is how a lift foot and its platform come out of the same lift.geo.json
@@ -163,14 +197,33 @@ public final class KodelBlockBook {
                 if (e.getValue().isJsonPrimitive())
                     boneWhen.put(e.getKey(), e.getValue().getAsString().toLowerCase());
 
+        List<Skin> skins = new ArrayList<>();
+        if (k.has("texture_when") && k.get("texture_when").isJsonObject())
+            for (var e : k.getAsJsonObject("texture_when").entrySet())
+                if (e.getValue().isJsonPrimitive()) {
+                    String raw = e.getKey();
+                    String bare = raw.substring(raw.indexOf(':') + 1);
+                    bare = bare.substring(bare.lastIndexOf('/') + 1);
+                    if (bare.endsWith(".png")) bare = bare.substring(0, bare.length() - 4);
+                    skins.add(new Skin(bare, resolveTex(blockId.getNamespace(), raw),
+                        e.getValue().getAsString().toLowerCase()));
+                }
+
         Binding b = new Binding(blockId, model, tex, tier, scale, anim, offset, rotate, renderKind, onKontra,
             animation, clips, tint, rotateBy, rotateBase, List.copyOf(triggers),
-            java.util.Set.copyOf(visibleBones), Map.copyOf(boneWhen));
+            java.util.Set.copyOf(visibleBones), Map.copyOf(boneWhen), List.copyOf(skins));
         BY_ID.put(blockId, b);
 
         Block block = BuiltInRegistries.BLOCK.getValue(blockId);
         if (block != null) {
             BY_BLOCK.put(block, b);
+            ITEM_BONES.remove(block);
+            if (k.has("item_bones") && k.get("item_bones").isJsonArray()) {
+                Set<String> itemBones = new java.util.HashSet<>();
+                for (JsonElement e : k.getAsJsonArray("item_bones"))
+                    if (e.isJsonPrimitive()) itemBones.add(e.getAsString());
+                ITEM_BONES.put(block, Set.copyOf(itemBones));
+            }
             if (wholeModelHitbox(k.get("hitbox"))) MODEL_HITBOX.add(block);
             Set<String> boneNames = hitboxBoneNames(k.get("hitbox"));
             if (!boneNames.isEmpty()) HITBOX_BONES.put(block, boneNames);
@@ -180,7 +233,7 @@ public final class KodelBlockBook {
             if (hb != null) SHAPE_BOXES.put(block, hb);
         }
 
-        com.koper.koper_lib.coremod.KoperCore.LOGGER.info("[Kodel] bound block {} -> model '{}' tex {} tier {} anim {}", blockId, model, tex, tier, anim.size());
+        com.koper.koper_lib.core.KoperLog.detail(com.koper.koper_lib.coremod.KoperCore.LOGGER, "[Kodel] bound block {} -> model '{}' tex {} tier {} anim {}", blockId, model, tex, tier, anim.size());
     }
 
     // an array of STRINGS is a bone pick list; an array of numbers is still the old pixel box
@@ -232,14 +285,36 @@ public final class KodelBlockBook {
         VoxelShape cached = BONE_SHAPE.get(state);
         if (cached != null) return cached;
 
-        var boxes = KodelPhysicsShapes.boneBoxes(state);
-        if (boxes.isEmpty()) {
+        java.util.List<net.minecraft.world.phys.AABB> boxes = modelBoxes(state);
+        if (boxes == null) {
             NO_BONES.add(state.getBlock());
             return null;
         }
-        // obb -> enclosing aabb, mc voxel shapes can't tilt. still way tighter than a full cube
-        VoxelShape shape = Shapes.empty();
-        for (var b : boxes) {
+        // joining a big model's cubes one by one walks a grid over all their coordinates; past a
+        // few dozen cubes (a 152 cube craftbot froze the game placing it) the shape goes onto a
+        // 2 px lattice first
+        VoxelShape shape = boxes.size() > LATTICE_PAST
+                ? com.koper.koper_lib.api.core.KoperShapeLattice.union(
+                        com.koper.koper_lib.api.core.KoperShapeLattice.coarse(boxes, 0.125))
+                : com.koper.koper_lib.api.core.KoperShapeLattice.union(boxes);
+        BONE_SHAPE.put(state, shape);
+        return shape;
+    }
+
+    // wheels (33 and 37 cubes) stay exact: their bounds seat them flush on a bearing plate
+    private static final int LATTICE_PAST = 64;
+    private static final Map<net.minecraft.world.level.block.state.BlockState, java.util.List<net.minecraft.world.phys.AABB>> MODEL_BOXES =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    // the hitbox bones of the bound model as block-local aabbs (an oriented box becomes the aabb
+    // around it), unjoined. null when the model has no hitbox bones
+    public static java.util.List<net.minecraft.world.phys.AABB> modelBoxes(net.minecraft.world.level.block.state.BlockState state) {
+        if (state == null) return null;
+        var cached = MODEL_BOXES.get(state);
+        if (cached != null) return cached.isEmpty() ? null : cached;
+        var obbs = KodelPhysicsShapes.boneBoxes(state);
+        java.util.List<net.minecraft.world.phys.AABB> out = new java.util.ArrayList<>(obbs.size());
+        for (var b : obbs) {
             org.joml.Quaternionf q = new org.joml.Quaternionf(b.qx(), b.qy(), b.qz(), b.qw());
             org.joml.Vector3f ax = q.transform(new org.joml.Vector3f(b.hx(), 0, 0));
             org.joml.Vector3f ay = q.transform(new org.joml.Vector3f(0, b.hy(), 0));
@@ -247,13 +322,13 @@ public final class KodelBlockBook {
             float ex = Math.abs(ax.x) + Math.abs(ay.x) + Math.abs(az.x);
             float ey = Math.abs(ax.y) + Math.abs(ay.y) + Math.abs(az.y);
             float ez = Math.abs(ax.z) + Math.abs(ay.z) + Math.abs(az.z);
-            shape = Shapes.joinUnoptimized(shape, Shapes.box(
+            out.add(new net.minecraft.world.phys.AABB(
                 b.cx() + 0.5 - ex, b.cy() + 0.5 - ey, b.cz() + 0.5 - ez,
-                b.cx() + 0.5 + ex, b.cy() + 0.5 + ey, b.cz() + 0.5 + ez), BooleanOp.OR);
+                b.cx() + 0.5 + ex, b.cy() + 0.5 + ey, b.cz() + 0.5 + ez));
         }
-        shape = shape.optimize();
-        BONE_SHAPE.put(state, shape);
-        return shape;
+        out = java.util.List.copyOf(out);
+        MODEL_BOXES.put(state, out);
+        return out.isEmpty() ? null : out;
     }
 
     // state-aware: a boxed hitbox follows rotate_by, so a wall bearing's plate sits ON the wall
@@ -268,7 +343,12 @@ public final class KodelBlockBook {
         VoxelShape base = SHAPES.getOrDefault(block, Shapes.block());
         Binding bind = BY_BLOCK.get(block);
         double[] box = SHAPE_BOXES.get(block);
-        if (bind == null || bind.rotateBy().isEmpty() || box == null) return base;
+        if (bind == null || bind.rotateBy().isEmpty() || box == null) {
+            var offsetRule = com.koper.koper_lib.api.core.KoperPlacedOffset.rule(block);
+            if (offsetRule == null) return base;
+            net.minecraft.world.phys.Vec3 moved = offsetRule.offset(state);
+            return base.move(moved.x, moved.y, moved.z);
+        }
         return SHAPE_BY_STATE.computeIfAbsent(state, s -> {
             org.joml.Quaternionf q = facingQuat(bind, s);
             // spin both corners around the cell centre — 90° steps keep boxes boxes
@@ -297,11 +377,13 @@ public final class KodelBlockBook {
         Object v = state.getValue((net.minecraft.world.level.block.state.properties.Property) prop);
         if (!(v instanceof net.minecraft.core.Direction d)) return null;
         String base = b.rotateBase();
-        if (d.getSerializedName().equals(base)) return null; // already authored this way
+        org.joml.Quaternionf roll = KodelKlocBook.rollQuat(state, baseDir(base));
+        if (d.getSerializedName().equals(base)) return roll; // already authored this way
         // spelled out instead of Direction.byName: that quietly answered null for "up"/"down" here, so
         // every model authored for a floor/ceiling base silently span like it was authored facing north
         org.joml.Quaternionf q = dirQuat(d);
-        return q.mul(dirQuat(baseDir(base)).conjugate());
+        q.mul(dirQuat(baseDir(base)).conjugate());
+        return roll == null ? q : q.mul(roll);
     }
 
     private static net.minecraft.core.Direction baseDir(String name) {
@@ -378,10 +460,12 @@ public final class KodelBlockBook {
     public static void clear() {
         BY_ID.clear();
         BY_BLOCK.clear();
+        ITEM_BONES.clear();
         SHAPES.clear();
         SHAPE_BOXES.clear();
         SHAPE_BY_STATE.clear();
         BONE_SHAPE.clear();
+        MODEL_BOXES.clear();
         NO_BONES.clear();
         MODEL_HITBOX.clear();
         HITBOX_BONES.clear();

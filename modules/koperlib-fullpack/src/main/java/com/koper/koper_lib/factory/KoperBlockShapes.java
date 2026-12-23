@@ -26,6 +26,15 @@ public final class KoperBlockShapes {
         return collision(dataOf(state), state.getBlock(), state);
     }
 
+    // the same, where the block stands: a big block collides with its whole model when its parts
+    // are not around it (on a physics body), and with its own cell when they are
+    public static VoxelShape collisionForState(net.minecraft.world.level.block.state.BlockState state,
+            net.minecraft.world.level.BlockGetter level, net.minecraft.core.BlockPos pos) {
+        if (com.koper.koper_lib.api.bigblock.KoperBigBlocks.isBig(state))
+            return com.koper.koper_lib.api.bigblock.KoperBigBlocks.collision(state, level, pos);
+        return collisionForState(state);
+    }
+
     private static KoperBlockData dataOf(net.minecraft.world.level.block.state.BlockState state) {
         return com.koper.koper_lib.loader.ContentRegistry.getBlockData(
             net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(state.getBlock()));
@@ -33,6 +42,9 @@ public final class KoperBlockShapes {
 
     // state-aware: a kender hitbox follows rotate_by (wall bearing plate sits ON the wall)
     public static VoxelShape visual(KoperBlockData data, Block block, net.minecraft.world.level.block.state.BlockState state) {
+        // a big block outlines and picks with its whole model, parts included
+        if (state != null && com.koper.koper_lib.api.bigblock.KoperBigBlocks.isBig(state))
+            return com.koper.koper_lib.api.bigblock.KoperBigBlocks.layout(state).shape();
         if (data != null && data.hitbox != null) return parse(data.hitbox, data.shape);
         if (data != null && data.shape != null && !"cube".equalsIgnoreCase(data.shape)) return preset(data.shape);
         VoxelShape geo = state != null
@@ -47,6 +59,9 @@ public final class KoperBlockShapes {
 
     public static VoxelShape collision(KoperBlockData data, Block block, net.minecraft.world.level.block.state.BlockState state) {
         if (data != null && Boolean.FALSE.equals(data.collidable)) return Shapes.empty();
+        // collision stays inside the cell; the parts collide with the rest of the model
+        if (state != null && com.koper.koper_lib.api.bigblock.KoperBigBlocks.isBig(state))
+            return com.koper.koper_lib.api.bigblock.KoperBigBlocks.layout(state).own();
         if (data != null && data.collisionBox != null) return parse(data.collisionBox, data.shape);
         return visual(data, block, state);
     }

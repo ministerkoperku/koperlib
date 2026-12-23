@@ -812,9 +812,9 @@ impl KoperKlocWorld {
             out[at + 6] = qy;
             out[at + 7] = qz;
             out[at + 8] = qw;
-            // bit 0 = sitting on the world grid. a sleeping kloc that never turned is exactly that
-            let aligned = k.state == KLOC_ASLEEP || k.state == KLOC_PARKED;
-            out[at + 9] = if aligned { 1.0 } else { 0.0 };
+            let sleeping = k.state == KLOC_ASLEEP;
+            let aligned = sleeping || k.state == KLOC_PARKED;
+            out[at + 9] = ((aligned as u32) | ((sleeping as u32) << 1)) as f32;
             n += 1;
         }
         n

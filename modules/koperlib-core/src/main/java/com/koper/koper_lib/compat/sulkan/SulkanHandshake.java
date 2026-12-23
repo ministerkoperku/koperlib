@@ -28,6 +28,11 @@ public final class SulkanHandshake {
     private static MethodHandle activeCascade;  // DirectionalShadowRenderer.activeCascade()
     private static MethodHandle shadowGet;      // DirectionalShadowRenderer.get()
     private static MethodHandle cascadeMatrix;  // DirectionalShadowRenderer#cascadeMatrix(int)
+    // receiving side (kender bodies darken in the sun's shadow): optional, null when this Sulkan lacks them
+    private static MethodHandle terrainTarget;  // DirectionalShadowRenderer#target(int) -> RenderTarget
+    private static MethodHandle entityTarget;   // DirectionalShadowRenderer#entityTarget(int) -> RenderTarget
+    private static MethodHandle shadowData;     // DirectionalShadowRenderer#shadowDataSlice() -> GpuBufferSlice
+    private static MethodHandle resourcesReady; // DirectionalShadowRenderer#resourcesReady()
 
     private SulkanHandshake() {}
 
@@ -46,18 +51,36 @@ public final class SulkanHandshake {
             var lookup = MethodHandles.lookup();
 
             reloading = lookup.findStatic(runtime, "resourceReloading", MethodType.methodType(boolean.class));
-            pipelineState = lookup.unreflect(runtime.getMethod("pipelineState"));
-            Class<?> state = pipelineState.type().returnType();
-            shadersEnabled = lookup.unreflect(state.getMethod("shadersEnabled"));
-            shadowsEnabled = lookup.unreflect(state.getMethod("shadowsEnabled"));
+            // up to 0.5: ShaderRuntime.pipelineState().shadersEnabled()/shadowsEnabled().
+            // 0.6 dropped pipelineState for a static ShaderRuntime.shadersEnabled(), and its packs
+            // always render shadows when shaders are on, so "shadows" follows "shaders" there
+            try {
+                pipelineState = lookup.unreflect(runtime.getMethod("pipelineState"));
+                Class<?> state = pipelineState.type().returnType();
+                shadersEnabled = lookup.unreflect(state.getMethod("shadersEnabled"));
+                shadowsEnabled = lookup.unreflect(state.getMethod("shadowsEnabled"));
+            } catch (NoSuchMethodException newer) {
+                pipelineState = null;
+                shadersEnabled = lookup.findStatic(runtime, "shadersEnabled", MethodType.methodType(boolean.class));
+                shadowsEnabled = shadersEnabled;
+            }
 
             renderingShadow = lookup.findStatic(shadow, "isRenderingShadowMap", MethodType.methodType(boolean.class));
             activeCascade = lookup.findStatic(shadow, "activeCascade", MethodType.methodType(int.class));
             shadowGet = lookup.unreflect(shadow.getMethod("get"));
             cascadeMatrix = lookup.unreflect(shadow.getMethod("cascadeMatrix", int.class));
 
+            try {
+                terrainTarget = lookup.unreflect(shadow.getMethod("target", int.class));
+                entityTarget = lookup.unreflect(shadow.getMethod("entityTarget", int.class));
+                shadowData = lookup.unreflect(shadow.getMethod("shadowDataSlice"));
+                resourcesReady = lookup.unreflect(shadow.getMethod("resourcesReady"));
+            } catch (NoSuchMethodException older) {
+                terrainTarget = entityTarget = shadowData = resourcesReady = null;
+            }
+
             present = true;
-            KoperCore.LOGGER.info("[Sulkan] detected — kontraktion shadow compat armed");
+            KoperCore.LOGGER.info("[Sulkan] detected — kontraktion shadow compat armed (receiving: {})", shadowData != null);
         } catch (ClassNotFoundException none) {
             // not installed, which is the normal case
         } catch (Throwable t) {
@@ -70,6 +93,7 @@ public final class SulkanHandshake {
         if (!present()) return false;
         try {
             if ((boolean) reloading.invoke()) return false;
+            if (pipelineState == null) return (boolean) shadersEnabled.invoke();
             Object st = pipelineState.invoke();
             return st != null && (boolean) shadersEnabled.invoke(st);
         } catch (Throwable t) { return false; }
@@ -79,6 +103,7 @@ public final class SulkanHandshake {
         if (!present()) return false;
         try {
             if ((boolean) reloading.invoke()) return false;
+            if (pipelineState == null) return (boolean) shadowsEnabled.invoke();
             Object st = pipelineState.invoke();
             return st != null && (boolean) shadowsEnabled.invoke(st);
         } catch (Throwable t) { return false; }
@@ -107,6 +132,29 @@ public final class SulkanHandshake {
             if (!(m instanceof org.joml.Matrix4fc mat)) return null;
             mat.get(out);
             return out;
+        } catch (Throwable t) { return null; }
+    }
+
+    // the sun's shadow maps this frame, for receivers: 4 terrain cascade targets then 2 entity ones (MC
+    // RenderTargets, null where a cascade is off), or null when Sulkan cannot hand them over
+    public static Object[] sunTargets() {
+        if (!present() || terrainTarget == null) return null;
+        try {
+            Object renderer = shadowGet.invoke();
+            if (renderer == null || !(boolean) resourcesReady.invoke(renderer)) return null;
+            Object[] out = new Object[6];
+            for (int i = 0; i < 4; i++) out[i] = terrainTarget.invoke(renderer, i);
+            for (int i = 0; i < 2; i++) out[4 + i] = entityTarget.invoke(renderer, i);
+            return out;
+        } catch (Throwable t) { return null; }
+    }
+
+    // its SulkanShadowData UBO (cascade matrices, ranges, light direction) as a GpuBufferSlice, or null
+    public static Object sunDataSlice() {
+        if (!present() || shadowData == null) return null;
+        try {
+            Object renderer = shadowGet.invoke();
+            return renderer == null ? null : shadowData.invoke(renderer);
         } catch (Throwable t) { return null; }
     }
 }

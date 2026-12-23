@@ -27,6 +27,9 @@ public abstract class KontraMoveValidateMixin {
     private void koper$ignoreWorldPositionDuringRelativeRide(double x,double y,double z,float yaw,float pitch,
                                                             boolean ground,boolean collision,CallbackInfo ci) {
         if (com.koper.koper_lib.network.KontraMotionServer.managed(player)) ci.cancel();
+        // a ragdolled player is moved by its body on the server; the client shows that body a
+        // little late, and judging its reports as moves rubber-banded it back during fast throws
+        else if (com.koper.koper_lib.physics.KontraRagdoll.isRagdolled(player)) ci.cancel();
     }
 
     @ModifyConstant(method = "handlePlayerPositionChange(DDDFFZZ)V",
@@ -43,5 +46,11 @@ public abstract class KontraMoveValidateMixin {
                                             AABB oldAABB, double newX, double newY, double newZ) {
         if (KoperPhys.softMoveValidation(this.player)) return false;
         return ((ServerGamePacketAccessor) self).koper$collidingWithAnythingNew(level, entity, oldAABB, newX, newY, newZ);
+    }
+
+    // hanging on a rope, climbing it or riding it is no floating: no "kicked for floating too long"
+    @Inject(method = "noBlocksAround(Lnet/minecraft/world/entity/Entity;)Z", at = @At("HEAD"), cancellable = true, require = 0)
+    private void koper$ropeIsSomethingAround(Entity entity, org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable<Boolean> cir) {
+        if (entity instanceof ServerPlayer p && com.koper.koper_lib.physics.body.KhysRopes.onRope(p)) cir.setReturnValue(false);
     }
 }

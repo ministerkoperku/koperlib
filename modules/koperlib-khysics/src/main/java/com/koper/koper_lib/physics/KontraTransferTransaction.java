@@ -1,5 +1,6 @@
 package com.koper.koper_lib.physics;
 
+import com.koper.koper_lib.api.core.KoperPerWorld;
 import java.util.*;
 
 public final class KontraTransferTransaction {
@@ -8,7 +9,7 @@ public final class KontraTransferTransaction {
         boolean prepare(); boolean moveOccupants(); void rollback(); void commit();
         default boolean recoveryPending() { return false; }
     }
-    private static final Set<Long> LOCKED=new HashSet<>();
+    private static final Set<Long> LOCKED=KoperPerWorld.all(new HashSet<>());
     static void release(Set<Long> bodies) { synchronized(LOCKED) { LOCKED.removeAll(bodies); } }
     public static boolean run(Set<Long> bodies,Stage stage) {
         synchronized(LOCKED) {

@@ -29,12 +29,15 @@ public final class KhysDimensions {
 
     /**
      * Wind in blocks per second. {@code direction} is where it blows toward, degrees clockwise from north.
-     * Gusts and veer are slow sine mixes; weather multiplies speed, thunder also the gusts. Biome entries
+     * Gusts and veer are slow sine mixes; weather multiplies speed, thunder also the gusts. In a thunderstorm
+     * the heading also swings fast by up to {@code stormVeer} degrees and the air rises and sinks by up to
+     * {@code stormUpdraft}, so a storm throws a craft about instead of pushing it one way. Biome entries
      * are ids or {@code #tags}, the first match wins, everything else is 1.
      */
     public record Wind(float speed, float direction, float vertical, float gust, float gustPeriod,
                        float veer, float veerPeriod, float rain, float thunder, float stormGust,
-                       float heightGain, float maxHeightFactor, Map<String, Float> biomes) {
+                       float heightGain, float maxHeightFactor, Map<String, Float> biomes,
+                       float stormVeer, float stormVeerPeriod, float stormUpdraft) {
         public float biome(net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome> holder) {
             for (var entry : biomes.entrySet()) {
                 String key = entry.getKey();
@@ -143,12 +146,15 @@ public final class KhysDimensions {
         Wind wind = new Wind(getFloat(w, "speed", 0f), getFloat(w, "direction", 0f), getFloat(w, "vertical", 0f),
             getFloat(w, "gust", 0f), getFloat(w, "gust_period", 8f), getFloat(w, "veer", 0f), getFloat(w, "veer_period", 600f),
             getFloat(w, "rain", 1f), getFloat(w, "thunder", 1f), getFloat(w, "storm_gust", 1f),
-            getFloat(w, "height_gain", 0f), getFloat(w, "max_height_factor", 3f), java.util.Collections.unmodifiableMap(biomes));
+            getFloat(w, "height_gain", 0f), getFloat(w, "max_height_factor", 3f), java.util.Collections.unmodifiableMap(biomes),
+            getFloat(w, "storm_veer", 0f), getFloat(w, "storm_veer_period", 10f), getFloat(w, "storm_updraft", 0f));
         float[] check = {wind.speed(), wind.direction(), wind.vertical(), wind.gust(), wind.gustPeriod(), wind.veer(),
-            wind.veerPeriod(), wind.rain(), wind.thunder(), wind.stormGust(), wind.heightGain(), wind.maxHeightFactor()};
+            wind.veerPeriod(), wind.rain(), wind.thunder(), wind.stormGust(), wind.heightGain(), wind.maxHeightFactor(),
+            wind.stormVeer(), wind.stormVeerPeriod(), wind.stormUpdraft()};
         for (float v : check) if (!Float.isFinite(v)) throw new IllegalArgumentException("non-finite wind setting");
         if (wind.speed() < 0 || wind.gust() < 0 || wind.gustPeriod() <= 0 || wind.veerPeriod() <= 0
-                || wind.rain() < 0 || wind.thunder() < 0 || wind.stormGust() < 0 || wind.maxHeightFactor() < 0)
+                || wind.rain() < 0 || wind.thunder() < 0 || wind.stormGust() < 0 || wind.maxHeightFactor() < 0
+                || wind.stormVeer() < 0 || wind.stormVeerPeriod() <= 0 || wind.stormUpdraft() < 0)
             throw new IllegalArgumentException("wind speeds, multipliers and periods must not be negative");
         return wind;
     }

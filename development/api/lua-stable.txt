@@ -1,0 +1,130 @@
+# KoperLib Lua stable API, apiver 1.0.0
+Entity:add_effect (effectId, ticks, amplifier) since 1.0.0
+Entity:add_tag (tag) since 1.0.0
+Entity:damage (amount [, source]) since 1.0.0
+Entity:freeze (ticks) since 1.0.0
+Entity:get_data (key) -> value since 1.0.0
+Entity:get_entity_id () -> integer since 1.0.0
+Entity:get_health () -> number since 1.0.0
+Entity:get_id () -> string since 1.0.0
+Entity:get_inventory () -> {stack...} since 1.0.0
+Entity:get_look_dir () -> {x, y, z} since 1.0.0
+Entity:get_main_hand () -> stack since 1.0.0
+Entity:get_max_health () -> number since 1.0.0
+Entity:get_memory (uuid) -> value since 1.0.0
+Entity:get_name () -> string since 1.0.0
+Entity:get_off_hand () -> stack since 1.0.0
+Entity:get_pos () -> {x, y, z} since 1.0.0
+Entity:get_uuid () -> string since 1.0.0
+Entity:give (itemId [, count]) since 1.0.0
+Entity:has_effect (effectId) -> boolean since 1.0.0
+Entity:has_tag (tag) -> boolean since 1.0.0
+Entity:heal (amount) since 1.0.0
+Entity:ignite (ticks) since 1.0.0
+Entity:is_in_water () -> boolean since 1.0.0
+Entity:is_on_ground () -> boolean since 1.0.0
+Entity:is_player () -> boolean since 1.0.0
+Entity:is_sneaking () -> boolean since 1.0.0
+Entity:is_sprinting () -> boolean since 1.0.0
+Entity:kick (reason) since 1.0.0
+Entity:kill () since 1.0.0
+Entity:remember (uuid, value) since 1.0.0
+Entity:remove_data (key) since 1.0.0
+Entity:remove_effect (effectId) since 1.0.0
+Entity:remove_tag (tag) since 1.0.0
+Entity:say (text [, opts]) since 1.0.0
+Entity:send_message (text) since 1.0.0
+Entity:set_data (key, value) since 1.0.0
+Entity:set_gamemode (mode) since 1.0.0
+Entity:set_health (value) since 1.0.0
+Entity:set_name (name) since 1.0.0
+Entity:show_title (title [, subtitle]) since 1.0.0
+Entity:teleport (x, y, z [, dimension]) since 1.0.0
+Item:get_count () -> integer since 1.0.0
+Item:get_data (key) -> value since 1.0.0
+Item:get_durability () -> integer since 1.0.0
+Item:get_holder () -> entity|nil since 1.0.0
+Item:get_id () -> string since 1.0.0
+Item:set_data (key, value) since 1.0.0
+Item:set_durability (value) since 1.0.0
+koper.Entity.new (entityId) -> entity since 1.0.0
+koper.action (data) -> value since 1.0.0
+koper.blocks.connected ([ctx]) -> {pos...} since 1.0.0
+koper.blocks.connected_count ([ctx]) -> integer since 1.0.0
+koper.blocks.set_state (property, value [, ctx]) since 1.0.0
+koper.blocks.toggle (property [, ctx]) since 1.0.0
+koper.bstate.add (pos, ns, key [, amount]) -> number since 1.0.0
+koper.bstate.all (pos, ns) -> table since 1.0.0
+koper.bstate.get (pos, ns, key [, default]) -> value since 1.0.0
+koper.bstate.has (pos, ns, key) -> boolean since 1.0.0
+koper.bstate.remove (pos, ns, key) since 1.0.0
+koper.bstate.set (pos, ns, key, value) since 1.0.0
+koper.call (id [, data]) -> value since 1.0.0
+koper.calls.action (data, ctx) -> value since 1.0.0
+koper.calls.run (id, data, ctx) -> value since 1.0.0
+koper.commands.declared () -> {id...} since 1.0.0
+koper.commands.register (id, opts) -> live since 1.0.0
+koper.commands.run (command) since 1.0.0
+koper.data.all () -> table since 1.0.0
+koper.data.get (key [, default]) -> value since 1.0.0
+koper.data.has (key) -> boolean since 1.0.0
+koper.data.remove (key) since 1.0.0
+koper.data.set (key, value) since 1.0.0
+koper.events.fire (name, data) -> cancelled since 1.0.0
+koper.events.fire_json (name, json) -> cancelled since 1.0.0
+koper.events.on (name, fn(data) [, {priority}]) since 1.0.0
+koper.gui.clear_all () since 1.0.0
+koper.gui.clear_slot (slot) since 1.0.0
+koper.gui.close (player) since 1.0.0
+koper.gui.consume (slot [, count]) since 1.0.0
+koper.gui.open (player, pageId) since 1.0.0
+koper.gui.set (widgetId, value) since 1.0.0
+koper.gui.set_slot (slot, itemId [, count]) since 1.0.0
+koper.items.state (state [, ctx]) since 1.0.0
+koper.log (level, message) since 1.0.0
+koper.math.distance (ax, ay, az, bx, by, bz) -> number since 1.0.0
+koper.math.lerp (a, b, t) -> number since 1.0.0
+koper.math.normalize (x, y, z) -> {x, y, z} since 1.0.0
+koper.math.raycast (opts) -> {hit, ...} since 1.0.0
+koper.math.vec3 (x, y, z) -> {x, y, z} since 1.0.0
+koper.network.broadcast (message) since 1.0.0
+koper.network.on_receive (channel, fn(data)) since 1.0.0
+koper.network.send_title_all (title [, subtitle]) since 1.0.0
+koper.network.send_to_player (uuid, message) since 1.0.0
+koper.particles.burst (id, x, y, z, count, spread) since 1.0.0
+koper.particles.line (id, x1, y1, z1, x2, y2, z2, steps) since 1.0.0
+koper.particles.spawn (id, x, y, z [, count]) since 1.0.0
+koper.print (message) since 1.0.0
+koper.pstate.add (player, ns, key [, amount]) -> number since 1.0.0
+koper.pstate.all (player [, ns]) -> table since 1.0.0
+koper.pstate.get (player, ns, key [, default]) -> value since 1.0.0
+koper.pstate.has (player, ns, key) -> boolean since 1.0.0
+koper.pstate.remove (player, ns, key) since 1.0.0
+koper.pstate.set (player, ns, key, value) since 1.0.0
+koper.quest.active (player, id) -> boolean since 1.0.0
+koper.quest.bump (player, id, goalId, by) since 1.0.0
+koper.quest.complete (player, id) since 1.0.0
+koper.quest.done (player, id) -> boolean since 1.0.0
+koper.quest.list () -> {id...} since 1.0.0
+koper.quest.progress (player, id, goalId) -> number since 1.0.0
+koper.quest.reset (player, id) since 1.0.0
+koper.quest.start (player, id) -> boolean since 1.0.0
+koper.quest.status (player, id) -> "none"|"active"|"done" since 1.0.0
+koper.world.drop_item (x, y, z, itemId [, count]) since 1.0.0
+koper.world.explosion (x, y, z, power [, fire]) since 1.0.0
+koper.world.get_block (x, y, z) -> {id, air, solid, hardness, light, x, y, z} since 1.0.0
+koper.world.get_block_state (x, y, z) -> table since 1.0.0
+koper.world.get_entities_in_radius (x, y, z, radius) -> {entity...} since 1.0.0
+koper.world.get_time () -> number since 1.0.0
+koper.world.is_air (x, y, z) -> boolean since 1.0.0
+koper.world.is_day () -> boolean since 1.0.0
+koper.world.log (message) since 1.0.0
+koper.world.play_sound (x, y, z, soundId, volume, pitch) since 1.0.0
+koper.world.play_sound_at (x, y, z, soundId, volume, pitch) since 1.0.0
+koper.world.set_block (x, y, z, blockId) since 1.0.0
+koper.world.set_time (ticks) since 1.0.0
+koper.world.set_weather (name) since 1.0.0
+koper.world.spawn_particle (particleId, x, y, z [, count]) since 1.0.0
+koper.world.spawn_particles (particleId, x, y, z [, count]) since 1.0.0
+koper.world.spawn_xp (x, y, z, amount) since 1.0.0
+koper.world.summon (entityId, x, y, z) since 1.0.0

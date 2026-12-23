@@ -34,7 +34,7 @@ public final class KontraGridPerfProbe {
         long t0 = System.nanoTime();
         var first = entry.rebuildLogicCells(new float[]{0.5f, 80.5f, 0.5f}, identity);
         long t1 = System.nanoTime();
-        KoperPhys.PhysicalIndex index = new KoperPhys.PhysicalIndex();
+        com.koper.koper_lib.physics.cell.KhysCellIndex.Physical index = new com.koper.koper_lib.physics.cell.KhysCellIndex.Physical();
         updateIndex(empty,first,index);
         long tIndex1 = System.nanoTime();
         var stable = entry.rebuildLogicCells(new float[]{0.5f, 80.5f, 0.5f}, identity);
@@ -49,7 +49,7 @@ public final class KontraGridPerfProbe {
         long tIndex3 = System.nanoTime();
         if (first.isEmpty() || moved.isEmpty() || spun.isEmpty() || stable != first)
             throw new AssertionError("logic-cell cache invariant failed");
-        if (index.primary.size() != spun.size() || !index.overlaps.isEmpty())
+        if (index.size() != spun.size() || index.hasOverlaps())
             throw new AssertionError("physical index invariant failed");
         System.out.printf("KONTRA_GRID_PERF blocks=%d cells=%d/%d/%d build=%.2fms index=%.2fms stable=%.4fms move=%.2f+%.2fms rotate=%.2f+%.2fms%n",
             count, first.size(), moved.size(), spun.size(), ms(t1-t0), ms(tIndex1-t1), ms(t2-tIndex1),
@@ -60,7 +60,7 @@ public final class KontraGridPerfProbe {
 
     private static void updateIndex(it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<?> oldCells,
                                     it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<?> newCells,
-                                    KoperPhys.PhysicalIndex index) {
+                                    com.koper.koper_lib.physics.cell.KhysCellIndex.Physical index) {
         for (long cell : oldCells.keySet()) if (!newCells.containsKey(cell)) index.remove(cell,1L);
         for (long cell : newCells.keySet()) if (!oldCells.containsKey(cell)) index.add(cell,1L);
     }

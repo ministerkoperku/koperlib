@@ -1,0 +1,5 @@
+{
+  "variants": {
+    "": { "model": "koper_lib:block/big_block_part" }
+  }
+}

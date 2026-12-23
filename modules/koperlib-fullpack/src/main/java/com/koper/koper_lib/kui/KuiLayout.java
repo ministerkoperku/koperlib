@@ -76,6 +76,8 @@ public final class KuiLayout {
         if (o.has("image"))  e.text = str(o, "image", "");  // image widget: texture id in text
         e.tooltip = str(o, "tooltip", "");
         e.anim = str(o, "anim", "").toLowerCase();
+        e.style = str(o, "style", "").toLowerCase();
+        e.fluid = str(o, "fluid", "");
         e.fps  = intOf(o, "fps", 0);
         if (o.has("frames") && o.get("frames").isJsonArray()) {
             java.util.List<String> fr = new ArrayList<>();
@@ -113,6 +115,7 @@ public final class KuiLayout {
         e.checked = boolOf(o, "checked", false);
         e.container = boolOf(o, "container", false);
         e.craft = boolOf(o, "craft", false);
+        e.hideEmpty = boolOf(o, "hide_empty", false);
         e.role = str(o, "role", "").toLowerCase();
         e.placeholder = str(o, "placeholder", "");
         e.live = boolOf(o, "live", false);

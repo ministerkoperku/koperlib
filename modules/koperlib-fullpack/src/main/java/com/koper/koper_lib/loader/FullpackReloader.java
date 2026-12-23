@@ -13,6 +13,7 @@ public final class FullpackReloader {
         DevPackWatcher.beginInternalReload();
         try {
             prepareCaches();
+            ContentRegistry.bindLiveItemComponents(server.registryAccess());
         } catch (Throwable error) {
             FullpackAddons.abortReload();
             DevPackWatcher.endInternalReload();
@@ -42,6 +43,13 @@ public final class FullpackReloader {
     }
 
     public static void prepareCaches() {
+        prepareCaches(true);
+    }
+
+    // bake: KuiBaker writes editable gui textures and regions into the packs' own folders. that is
+    // for a pack's author; a client loading a server's packs would only change their files and hashes
+    public static void prepareCaches(boolean bake) {
+        FullpackDownloads.forgetZips();
         FullpackAddons.prepareReload();
         FullpackTombstones.beginLoad();
         com.koper.koper_lib.scripting.JavaHookRegistry.clearAll();
@@ -72,6 +80,6 @@ public final class FullpackReloader {
         FullpackTombstones.finishLoad();
         CreativeTabRegistry.removeDisabledPackTabs();
         CreativeTabRegistry.processTabs(KoperLib.MOD_ID);
-        com.koper.koper_lib.kui.KuiBaker.syncAll(false);
+        if (bake) com.koper.koper_lib.kui.KuiBaker.syncAll(false);
     }
 }

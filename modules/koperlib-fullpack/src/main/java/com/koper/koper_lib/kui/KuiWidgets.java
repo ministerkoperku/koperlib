@@ -44,7 +44,7 @@ public final class KuiWidgets {
             JsonObject o = new Gson().fromJson(stateJson, JsonObject.class);
             if (o == null) return;
             for (KuiElement e : elements) {
-                if (e.id.isEmpty() || !o.has(e.id)) continue;
+                if (e.id.isEmpty() || !o.has(e.id) || e == draggingSlider) continue;
                 String v = o.get(e.id).getAsString();
                 switch (e.type) {
                     case "slider", "progress" -> { try { e.value = Float.parseFloat(v); } catch (Exception ignored) {} }
@@ -71,13 +71,14 @@ public final class KuiWidgets {
         for (KuiElement e : elements) {
             if (!e.hit(mx, my)) continue;
             switch (e.type) {
-                case "button" -> { status = "clicked " + (e.text.isEmpty() ? label(e) : e.text); send(e.id, "click", 0f, "", false); return true; }
-                case "toggle" -> { e.checked = !e.checked; status = "toggle " + label(e) + " = " + e.checked;
+                case "button" -> { clickSound(); status = "clicked " + (e.text.isEmpty() ? label(e) : e.text); send(e.id, "click", 0f, "", false); return true; }
+                case "toggle" -> { clickSound(); e.checked = !e.checked; status = "toggle " + label(e) + " = " + e.checked;
                                    send(e.id, "toggle", 0f, "", e.checked); return true; }
-                case "slider" -> { draggingSlider = e; setSlider(e, mx); return true; }
+                case "slider" -> { clickSound(); draggingSlider = e; setSlider(e, mx); return true; }
                 case "selector", "segmented", "radio", "list" -> {
                     String picked = pickOption(e, mx, my);
                     if (picked == null) return true;
+                    clickSound();
                     e.selected = picked;
                     status = "selected " + label(e) + " = " + picked;
                     send(e.id, "select", optionIndex(e, picked), picked, false);
@@ -87,6 +88,13 @@ public final class KuiWidgets {
             }
         }
         return false;
+    }
+
+    // the vanilla button click, so a KUI screen sounds like every other screen
+    private static void clickSound() {
+        var mc = net.minecraft.client.Minecraft.getInstance();
+        if (mc == null) return; // unit tests run the widgets without a game
+        net.minecraft.client.gui.components.AbstractWidget.playButtonClickSound(mc.getSoundManager());
     }
 
     public boolean mouseDragged(double mx) {
@@ -160,6 +168,12 @@ public final class KuiWidgets {
                 if (e.id.equals(widget)) e.tooltip = full;
             return found;
         }
+        if (value.startsWith(KuiPoke.FLUID_PREFIX)) {
+            String texture = value.substring(KuiPoke.FLUID_PREFIX.length());
+            for (KuiElement e : elements)
+                if (e.id.equals(widget) && e.type.equals("progress")) { e.fluid = texture; any = true; }
+            return any;
+        }
         for (KuiElement e : elements) {
             if (!e.id.equals(widget)) continue;
             if ((e.type.equals("selector") || e.type.equals("segmented")
@@ -177,12 +191,19 @@ public final class KuiWidgets {
                 continue;
             }
             switch (e.type) {
-                case "slider", "progress" -> { try { e.value = Float.parseFloat(value); } catch (Exception ignored) {} }
+                case "slider", "progress" -> {
+                    // The server still has the old value until release commits this drag.
+                    if (e != draggingSlider)
+                        try { e.value = Float.parseFloat(value); } catch (Exception ignored) {}
+                }
                 case "toggle" -> e.checked = Boolean.parseBoolean(value);
                 case "input"  -> e.inputText = value;
                 case "selector", "segmented", "radio", "list" -> {
+                    // the server repeats the selection with every refresh; scrolling it back into view
+                    // each time snapped the list back to it and nothing below it could be reached
+                    boolean changed = !value.equals(e.selected);
                     e.selected = value;
-                    if (e.type.equals("list")) {
+                    if (e.type.equals("list") && changed) {
                         int index = e.options.indexOf(value);
                         int visible = Math.max(1, e.absH / 14);
                         if (index >= 0 && index < e.scroll) e.scroll = index;

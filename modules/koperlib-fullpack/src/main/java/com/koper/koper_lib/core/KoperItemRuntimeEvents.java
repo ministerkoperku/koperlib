@@ -30,6 +30,10 @@ public final class KoperItemRuntimeEvents {
         if (registered) return;
         registered = true;
         ServerTickEvents.END_SERVER_TICK.register(server -> {
+            refreshInterest();
+            // most packs have no item with these events: then there is nothing to look up at all.
+            // it was every slot of every player, every tick, a registry key and a map lookup each
+            if (!anyHeld && !anyOnTick && !anyEquip) return;
             int tick = server.getTickCount();
             for (ServerPlayer player : server.getPlayerList().getPlayers()) {
                 tickPlayer(player, tick);
@@ -37,11 +41,32 @@ public final class KoperItemRuntimeEvents {
         });
     }
 
+    private static int interestVersion = -1;
+    private static boolean anyHeld, anyOnTick, anyEquip;
+
+    private static void refreshInterest() {
+        int version = ContentRegistry.itemDataVersion();
+        if (version == interestVersion) return;
+        interestVersion = version;
+        boolean held = false, onTick = false, equip = false;
+        for (KoperItemData data : ContentRegistry.allItemData()) {
+            if (data == null || data.events == null) continue;
+            held |= data.events.has("while_held_tick") || data.events.has("while_held_mainhand") || data.events.has("while_held_offhand");
+            onTick |= data.events.has("on_tick");
+            equip |= data.events.has("on_equip") || data.events.has("on_unequip");
+        }
+        anyHeld = held;
+        anyOnTick = onTick;
+        anyEquip = equip;
+    }
+
     private static void tickPlayer(ServerPlayer player, int tick) {
-        tickHeld(player, player.getMainHandItem(), "mainhand");
-        tickHeld(player, player.getOffhandItem(), "offhand");
-        tickInventory(player, tick);
-        tickEquip(player);
+        if (anyHeld) {
+            tickHeld(player, player.getMainHandItem(), "mainhand");
+            tickHeld(player, player.getOffhandItem(), "offhand");
+        }
+        if (anyOnTick) tickInventory(player, tick);
+        if (anyEquip) tickEquip(player);
     }
 
     private static void tickHeld(ServerPlayer player, ItemStack stack, String hand) {

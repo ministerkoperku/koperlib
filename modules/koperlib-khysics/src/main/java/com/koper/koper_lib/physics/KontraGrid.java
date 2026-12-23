@@ -1,5 +1,6 @@
 package com.koper.koper_lib.physics;
 
+import com.koper.koper_lib.physics.scope.KhysScope;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.block.Blocks;
@@ -55,18 +56,38 @@ public final class KontraGrid {
     KontraGrid(long kontraId, KontraEntry entry) {
         this.kontraId = kontraId;
         this.entry = entry;
+        this.anchor = anchorOf(kontraId);
+    }
+
+    // the grid address follows from the id alone, so it still answers after the body is gone
+    public static BlockPos anchorOf(long kontraId) {
         long slot = Math.floorMod(kontraId, 1_600_000_000L);
         int sx = (int)(slot % 40_000L);
         int sz = (int)(slot / 40_000L);
-        this.anchor = new BlockPos(-20_000_000 + sx * 1000, 0, -20_000_000 + sz * 1000);
+        return new BlockPos(-20_000_000 + sx * 1000, 0, -20_000_000 + sz * 1000);
     }
 
     // every anchor sits at z = -20,000,000 + slot / 40,000 * 1000, so all the grids of any real game
     // live beyond z = -19,000,000. nothing there is a real chunk anybody should be generating
     public static final int REGION_MAX_Z = -19_000_000;
 
+    // grids sit 1000 blocks apart, so no block of a body can be further than this from its origin
+    // without landing in another body's grid
+    public static final int MAX_LOCAL_EXTENT = 1000;
+    private static final java.util.concurrent.atomic.AtomicInteger OUTSIDE_SLOT_REPORTS = new java.util.concurrent.atomic.AtomicInteger();
+
     public static boolean inGridRegion(BlockPos pos) {
         return pos.getZ() <= REGION_MAX_Z;
+    }
+
+    // where a grid cell is in the host world right now, for the questions only the world can answer:
+    // light, biome, weather. null outside the anchors, or when the body has no pose yet
+    public static BlockPos hostCell(ServerLevel level, BlockPos pos) {
+        if (!inGridRegion(pos)) return null;
+        KontraGrid grid = KontraGridContext.active();
+        if (grid == null) grid = KoperPhys.gridAtLogical(level, pos);
+        BlockPos world = grid != null ? grid.toWorldPos(pos) : null;
+        return world != null && !inGridRegion(world) ? world : null;
     }
 
     public long kontraId() { return kontraId; }
@@ -74,6 +95,17 @@ public final class KontraGrid {
     public BlockPos anchor() { return anchor; }
     public BlockPos toGrid(BlockPos local) { return anchor.offset(local); }
     public BlockPos toLocal(BlockPos gridPos) { return gridPos.subtract(anchor); }
+
+    // a giant's edit keeps its section list unless the new block needs a section the list lacks
+    void noteRandomTicking(BlockPos local, BlockState state) {
+        java.util.List<GridSection> known = randomTickSections;
+        if (known == null || !state.isRandomlyTicking() && !state.getFluidState().isRandomlyTicking()) return;
+        GridSection section = new GridSection(local.getX() >> 4, local.getY() >> 4, local.getZ() >> 4);
+        if (known.contains(section)) return;
+        var grown = new java.util.ArrayList<>(known);
+        grown.add(section);
+        randomTickSections = java.util.List.copyOf(grown);
+    }
 
     public boolean ownsGridPos(BlockPos pos) {
         BlockPos local = toLocal(pos);
@@ -122,7 +154,7 @@ public final class KontraGrid {
         BlockState own = entry.blocks.get(local);
         if (own != null) return own;
         // building on the grid: an unowned cell IS air in grid space — world litter must not veto canBeReplaced
-        if (KoperPhys.GRID_PLACEMENT.get()) return Blocks.AIR.defaultBlockState();
+        if (KhysScope.GRID_PLACEMENT.active()) return Blocks.AIR.defaultBlockState();
         return externalLookup(level, local).primary().state();
     }
 
@@ -138,12 +170,28 @@ public final class KontraGrid {
         return external.state().isAir() ? null : KoperPhys.realBlockEntity(level, external.pos());
     }
 
+    /**
+     * The real world cell an unowned grid cell sits in right now, by the body's current pose. Null
+     * when the cell belongs to this body or the body has no pose yet. For machine parts that reach
+     * out of the body on purpose (a pipe end in a lake); ordinary grid reads stay canonical.
+     */
+    public BlockPos physicalCellOf(ServerLevel level, BlockPos gridPos) {
+        BlockPos local = toLocal(gridPos);
+        if (entry.blocks.containsKey(local)) return null;
+        if (KoperPhys.cachedPos(kontraId) == null || KoperPhys.cachedRot(kontraId) == null) return null;
+        return externalLookup(level, local, false).primary().pos().immutable();
+    }
+
     private record ExternalCell(BlockPos pos, BlockState state) {}
     private record ExternalLookup(ExternalCell primary, BlockState actualPrimary,
                                   java.util.List<ExternalCell> contacts) {}
 
     private ExternalLookup externalLookup(ServerLevel level, BlockPos local) {
-        ExternalLookup cached=externalCache.get(local.asLong());
+        return externalLookup(level, local, true);
+    }
+
+    private ExternalLookup externalLookup(ServerLevel level, BlockPos local, boolean cachedRead) {
+        ExternalLookup cached=cachedRead ? externalCache.get(local.asLong()) : null;
         if(cached!=null)return cached;
         float[] bodyPos=KoperPhys.cachedPos(kontraId), rot=KoperPhys.cachedRot(kontraId);
         if(bodyPos==null||rot==null) {
@@ -153,20 +201,35 @@ public final class KontraGrid {
         float[] off=offsetFor(local);
         float[] center=KoperPhys.localToWorld(off[0],off[1],off[2],bodyPos,rot);
         float[][] axes=KoperPhys.quaternionAxes(rot);
-        var cellTest=KoperPhys.obbCellTest(axes);
         float ex=.5f*(Math.abs(axes[0][0])+Math.abs(axes[1][0])+Math.abs(axes[2][0]));
         float ey=.5f*(Math.abs(axes[0][1])+Math.abs(axes[1][1])+Math.abs(axes[2][1]));
         float ez=.5f*(Math.abs(axes[0][2])+Math.abs(axes[1][2])+Math.abs(axes[2][2]));
         BlockPos bestPos=BlockPos.containing(center[0],center[1],center[2]);
         BlockState best=Blocks.AIR.defaultBlockState();
+        int minY = (int)Math.floor(center[1] - ey);
+        int maxY = (int)Math.floor(center[1] + ey);
+        int minZ = (int)Math.floor(center[2] - ez);
+        if (minZ > REGION_MAX_Z) {
+            minY = Math.max(minY, level.getMinY());
+            maxY = Math.min(maxY, level.getMaxY());
+            if (minY > maxY) {
+                ExternalLookup empty = new ExternalLookup(new ExternalCell(bestPos, best), best, java.util.List.of());
+                if (cachedRead) externalCache.put(local.asLong(), empty);
+                return empty;
+            }
+        }
+        var cellTest=KoperPhys.obbCellTest(axes);
         double bestDist=Double.POSITIVE_INFINITY;
         java.util.ArrayList<ExternalCell> contacts = new java.util.ArrayList<>(4);
         for(int x=(int)Math.floor(center[0]-ex);x<=(int)Math.floor(center[0]+ex);x++)
-            for(int y=(int)Math.floor(center[1]-ey);y<=(int)Math.floor(center[1]+ey);y++)
-                for(int z=(int)Math.floor(center[2]-ez);z<=(int)Math.floor(center[2]+ez);z++) {
+            for(int y=minY;y<=maxY;y++)
+                for(int z=minZ;z<=(int)Math.floor(center[2]+ez);z++) {
                     if(!cellTest.touches(center,x,y,z)) continue;
                     BlockPos candidate=new BlockPos(x,y,z);
-                    BlockState state=KoperPhys.realBlockState(level,candidate);
+                    if (inGridRegion(candidate)) continue;
+                    var chunk = level.getChunkSource().getChunkNow(x >> 4, z >> 4);
+                    if (chunk == null) continue;
+                    BlockState state = chunk.getBlockState(candidate);
                     if(state.isAir()) continue;
                     contacts.add(new ExternalCell(candidate, state));
                     double dx=x+.5-center[0],dy=y+.5-center[1],dz=z+.5-center[2];
@@ -174,8 +237,15 @@ public final class KontraGrid {
                     if(dist<bestDist){bestDist=dist;bestPos=candidate;best=state;}
                 }
         ExternalLookup result=new ExternalLookup(new ExternalCell(bestPos,KoperPhys.stateToGrid(best,rot)), best, contacts);
-        externalCache.put(local.asLong(),result);
+        if (cachedRead) externalCache.put(local.asLong(),result);
         return result;
+    }
+
+    /** Explicit physical-neighbor read; canonical reserved-region reads intentionally return air. */
+    public BlockState environmentState(ServerLevel level, BlockPos gridPos) {
+        BlockPos local = toLocal(gridPos);
+        BlockState own = entry.blocks.get(local);
+        return own != null ? own : externalLookup(level, local, false).primary().state();
     }
 
     public void invalidateExternalCache() { externalCache.clear(); }
@@ -186,11 +256,30 @@ public final class KontraGrid {
         randomTickSections = null;
     }
 
+    /**
+     * A body in motion: nothing acts on its boundary until it rests, so the scan is not run. The neighbour
+     * reads it cached are for the old pose and go; the next refresh at rest scans and compares against the
+     * contacts from before the move, which is what tells the edge blocks their neighbours changed.
+     */
+    public void deferBoundaryContacts() {
+        externalCache.clear();
+        boundaryPoseValid = false;
+    }
+
+    /** Full boundary rescans since the profile line last read it. Server thread only. */
+    public static int boundaryScans;
+
     public java.util.Set<BlockPos> refreshBoundaryContacts(ServerLevel level, float[] pos, float[] rot) {
+        // no block of an inert body reacts to what touches it, the scan would only feed no-op updates
+        if (entry.inert()) {
+            externalCache.clear();
+            return java.util.Set.of();
+        }
         float[] stamp = boundaryPose;
         if (boundaryPoseValid && stamp[0]==pos[0] && stamp[1]==pos[1] && stamp[2]==pos[2]
                 && stamp[3]==rot[0] && stamp[4]==rot[1] && stamp[5]==rot[2] && stamp[6]==rot[3])
             return java.util.Set.of();
+        boundaryScans++;
         externalCache.clear();
         java.util.List<BoundaryKey> faces = boundaryFaces;
         if (faces == null) {
@@ -279,6 +368,11 @@ public final class KontraGrid {
     }
 
     private float[] offsetFor(double x, double y, double z) {
+        if (entry.isGiant()) {
+            BlockPos cell = new BlockPos((int)Math.round(x), (int)Math.round(y), (int)Math.round(z));
+            float[] here = entry.blockOffsets.get(cell);
+            if (here != null) return new float[]{here[0]+(float)x-cell.getX(), here[1]+(float)y-cell.getY(), here[2]+(float)z-cell.getZ()};
+        }
         float best = Float.MAX_VALUE;
         BlockPos nearest = null;
         float[] nearestOffset = null;
@@ -298,8 +392,17 @@ public final class KontraGrid {
         double lx = x - anchor.getX() - 0.5;
         double ly = y - anchor.getY() - 0.5;
         double lz = z - anchor.getZ() - 0.5;
+        // the cell itself answers on a giant, the nearest-block walk below is for the loose gaps of small builds
+        if (entry.isGiant()) {
+            BlockPos cell = new BlockPos((int)Math.round(lx), (int)Math.round(ly), (int)Math.round(lz));
+            float[] here = entry.blockOffsets.get(cell);
+            if (here != null) return new float[]{here[0] + (float)(lx - cell.getX()), here[1] + (float)(ly - cell.getY()),
+                here[2] + (float)(lz - cell.getZ())};
+        }
         double nearest = Double.POSITIVE_INFINITY;
-        for (BlockPos local : entry.blocks.keySet()) {
+        // a body's last block leaves the block map before its loot falls. measured against nothing, the
+        // drop of every last block stayed at the raw grid anchor and was gone (owner 2026-11-25)
+        for (BlockPos local : entry.blocks.isEmpty() ? entry.blockOffsets.keySet() : entry.blocks.keySet()) {
             double dx=lx-local.getX(), dy=ly-local.getY(), dz=lz-local.getZ();
             nearest = Math.min(nearest, dx*dx+dy*dy+dz*dz);
         }
@@ -351,11 +454,23 @@ public final class KontraGrid {
         return n;
     }
 
-    private boolean touchesHull(BlockPos local) {
+    // a cell that is nothing but fluid: real liquid blocks, and the ones that are water under another
+    // name (a bubble column turns back into plain water when its soul sand goes). waterlogged parts are
+    // hull holding water, never this, so flow can still not eat a stair or a slab
+    private static boolean isFluidBody(BlockState state) {
+        if (state.getBlock() instanceof net.minecraft.world.level.block.LiquidBlock) return true;
+        return state.getFluidState().isSource()
+            && !state.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED);
+    }
+
+    // a new fluid cell must hold on to the body: a hull block beside it, or for a source (a bucket poured
+    // into a pool) water of this body that already does. hull-only left the middle of any pool wider than
+    // two cells dry (owner: holes in pools); flowing water still needs the hull or it runs off the deck
+    private boolean touchesHull(BlockPos local, boolean source) {
         for (var direction : net.minecraft.core.Direction.values()) {
             BlockState n = entry.blocks.get(local.relative(direction));
-            if (n != null && !n.isAir() && !(n.getBlock() instanceof net.minecraft.world.level.block.LiquidBlock))
-                return true;
+            if (n == null || n.isAir()) continue;
+            if (!(n.getBlock() instanceof net.minecraft.world.level.block.LiquidBlock) || source) return true;
         }
         return false;
     }
@@ -377,6 +492,16 @@ public final class KontraGrid {
     public boolean setBlock(ServerLevel level, BlockPos pos, BlockState state, int flags, int recursionLeft) {
         boolean fluid = !state.isAir() && state.getBlock() instanceof net.minecraft.world.level.block.LiquidBlock;
         BlockPos local = toLocal(pos);
+        // a write from outside this grid's slot is a world position taken for a grid one. it reached a
+        // save once (water from the world stored 20 million blocks off its body) and hung that world's
+        // load; refuse it and say who did it
+        if (Math.abs(local.getX()) > MAX_LOCAL_EXTENT || Math.abs(local.getY()) > MAX_LOCAL_EXTENT
+                || Math.abs(local.getZ()) > MAX_LOCAL_EXTENT) {
+            if (OUTSIDE_SLOT_REPORTS.getAndIncrement() < 20)
+                com.koper.koper_lib.coremod.KoperCore.LOGGER.error("[KontraGrid] body {} refused {} at {}: outside its grid slot "
+                    + "(local {})", kontraId, state, pos.toShortString(), local.toShortString(), new Throwable("write outside grid slot"));
+            return false;
+        }
         // fluids ride the grid. three rules keep them from being the disaster they were before: they
         // never replace a block the kontra owns, they only appear in a cell that already touches the
         // hull (else a bucket on deck grows water into open sky forever), and a new cell is refused
@@ -384,17 +509,16 @@ public final class KontraGrid {
         // world but one bucket cannot flood a whole ship
         if (fluid) {
             BlockState here = entry.blocks.get(local);
-            if (here != null && !(here.getBlock() instanceof net.minecraft.world.level.block.LiquidBlock))
-                return false;
+            if (here != null && !isFluidBody(here)) return false;
             if (here == null) {
-                if (!touchesHull(local)) return false;
+                if (!touchesHull(local, state.getFluidState().isSource())) return false;
                 int limit = KhysicsConfig.get().kontraFluidCellLimit;
                 if (!state.getFluidState().isSource() && (limit <= 0 || fluidCells() >= limit)) return false;
             }
         }
         BlockState old = entry.blocks.get(local);
         if (old == null) {
-            if (!KoperPhys.GRID_PLACEMENT.get()) {
+            if (!KhysScope.GRID_PLACEMENT.active()) {
             ExternalLookup lookup = externalLookup(level, local);
             ExternalCell external = lookup.primary();
             // a fluid must never escape the hull into the world, whatever the projection touches
@@ -437,10 +561,35 @@ public final class KontraGrid {
                 BlockEntity be = entityBlock.newBlockEntity(pos, state);
                 if (be != null) { be.setLevel(level); entry.blockEntities.put(local, be); }
             }
-            finishBlockChange(level, local, Blocks.AIR.defaultBlockState(), state, flags, recursionLeft);
-            KoperPhys.gridBlockChanged(level, kontraId, entry, local, Blocks.AIR.defaultBlockState(), state, flags);
-            KoperPhys.pushMaterials(kontraId, entry);
-            KoperPhys.pushAero(kontraId, entry);
+            // create tanks re-form their multiblock right inside onPlace and reshape this very cell. the add
+            // used to go out after that with the state we were CALLED with, after the reshapes had already
+            // gone out for a cell the client didn't have yet: stale corner + a whole-body resync per tank
+            // (owner log 2026-10-26). hold the cell back, then publish what it actually is now
+            BlockPos held = local.immutable();
+            boolean holding = entry.unpublishedAdds.add(held);
+            try {
+                finishBlockChange(level, local, Blocks.AIR.defaultBlockState(), state, flags, recursionLeft);
+            } finally {
+                if (holding) entry.unpublishedAdds.remove(held);
+            }
+            BlockState placed = entry.blocks.get(local);
+            // a callback that took the cell away again already did its own bookkeeping; the client never
+            // heard of the cell, so there is nothing to tell it
+            boolean deferredSync = holding && entry.deferredBlockEntitySyncs.remove(held);
+            if (placed != null && holding) {
+                KoperPhys.gridBlockChanged(level, kontraId, entry, local, Blocks.AIR.defaultBlockState(), placed, flags);
+                // network-only data the BE sent from inside onPlace, now that the client has the cell
+                if (deferredSync) syncBlockEntity(level, pos);
+                // the add carried the block entity as it was inside setBlock. the placing item fills it only
+                // afterwards (setPlacedBy, item components), and vanilla sends that at the end of the tick.
+                // nothing did for a body: a backpack put on one stayed empty on the client and the 151 slot
+                // menu crashed into a 67 slot one (KL-161). send it once the placement is done
+                if (entry.blockEntities.containsKey(local) && level.getServer() != null) {
+                    BlockPos after = pos.immutable();
+                    level.getServer().execute(() -> syncPlacedBlockEntity(level, after));
+                }
+            }
+            KoperPhys.pushCellChange(kontraId, entry, local, Blocks.AIR.defaultBlockState(), placed);
             return true;
         }
         if (old == state) return false;
@@ -455,9 +604,15 @@ public final class KontraGrid {
                     local, old.getBlock(), flags, via);
             }
             float[] off = entry.blockOffsets.remove(local);
+            entry.lastRemovedOffset = off;
             entry.blocks.remove(local);
             entry.assembledFrom.remove(local);
             entry.localData.remove(local);
+            // Mod removal callbacks can reenter grid edits and publish materials. Queue the
+            // removed collider first so their native slot count matches the canonical map.
+            if (off != null)
+                com.koper.koper_lib.panama.KoperPhysBridge.removeBlockAtExactOffset(entry.worldHandle(), kontraId,
+                    off[0], off[1], off[2]);
             BlockEntity removed = entry.blockEntities.remove(local);
             if (removed != null) {
                 // in ctx: container spill spawns items that remap onto the kontra — not 20M blocks away
@@ -465,15 +620,11 @@ public final class KontraGrid {
                     KontraGridContext.run(this, () -> removed.preRemoveSideEffects(pos, old));
                 removed.setRemoved();
             }
-            if (off != null)
-                com.koper.koper_lib.panama.KoperPhysBridge.removeBlockAtExactOffset(entry.worldHandle(), kontraId,
-                    off[0], off[1], off[2]);
             entry.invalidateSolidCells();
             entry.invalidateLogicCells();
             finishBlockChange(level, local, old, state, flags, recursionLeft);
             KoperPhys.gridBlockChanged(level, kontraId, entry, local, old, state, flags);
-            KoperPhys.pushMaterials(kontraId, entry);
-            KoperPhys.pushAero(kontraId, entry);
+            KoperPhys.pushCellChange(kontraId, entry, local, old, null);
             if (entry.blocks.isEmpty()) KoperPhys.emptied(kontraId);
             return true;
         }
@@ -509,7 +660,8 @@ public final class KontraGrid {
         entry.invalidateLogicCells();
         finishBlockChange(level, local, old, state, flags, recursionLeft);
         KoperPhys.gridBlockChanged(level, kontraId, entry, local, old, state, flags);
-        KoperPhys.pushMaterials(kontraId, entry);
+        if (entry.isGiant()) KoperPhys.pushCellMaterial(kontraId, entry, local);
+        else KoperPhys.pushMaterials(kontraId, entry);
         return true;
     }
 
@@ -680,9 +832,15 @@ public final class KontraGrid {
         if (randomTickSpeed > 0) {
             java.util.List<GridSection> sections = randomTickSections;
             if (sections == null) {
+                // only sections with something that random ticks, like vanilla skips its empty ones. a
+                // titan of concrete drew 3 random cells per section per tick to find nothing
                 var unique = new java.util.LinkedHashSet<GridSection>();
-                for (BlockPos local : entry.blocks.keySet())
+                for (var cell : entry.blocks.entrySet()) {
+                    BlockState cellState = cell.getValue();
+                    if (!cellState.isRandomlyTicking() && !cellState.getFluidState().isRandomlyTicking()) continue;
+                    BlockPos local = cell.getKey();
                     unique.add(new GridSection(local.getX() >> 4, local.getY() >> 4, local.getZ() >> 4));
+                }
                 randomTickSections = sections = java.util.List.copyOf(unique);
             }
             var random = level.getRandom();
@@ -730,13 +888,31 @@ public final class KontraGrid {
         }
     }
 
+    // the client builds this one anew instead of loading it into the instance the add made: a block entity
+    // may size itself on its first load only (a backpack's slots), and the add's copy was the empty one
+    public static final String PLACED_MARK = "koper_lib:placed";
+
+    void syncPlacedBlockEntity(ServerLevel level, BlockPos gridPos) {
+        BlockPos local = toLocal(gridPos);
+        BlockEntity be = entry.blockEntities.get(local);
+        if (be == null || entry.unpublishedAdds.contains(local)) return;
+        var tag = com.koper.koper_lib.api.khysics.blockentity.KhysBlockEntityUpdates.capture(be, level.registryAccess());
+        tag.putBoolean(PLACED_MARK, true);
+        com.koper.koper_lib.network.KoperNetworking.broadcastToLevel(level,
+            new com.koper.koper_lib.network.KenderBlockEntityUpdatePayload(kontraId, KoperPhys.clientLocal(entry, local), tag));
+    }
+
     public void syncBlockEntity(ServerLevel level, BlockPos gridPos) {
         BlockPos local = toLocal(gridPos);
         BlockEntity be = entry.blockEntities.get(local);
         if (be == null) return;
+        if (entry.unpublishedAdds.contains(local)) {
+            entry.deferredBlockEntitySyncs.add(local.immutable());
+            return;
+        }
         com.koper.koper_lib.network.KoperNetworking.broadcastToLevel(level,
             new com.koper.koper_lib.network.KenderBlockEntityUpdatePayload(kontraId,
                 KoperPhys.clientLocal(entry, local),
-                KoperPhys.beSyncTag(be, level)));
+                com.koper.koper_lib.api.khysics.blockentity.KhysBlockEntityUpdates.capture(be, level.registryAccess())));
     }
 }

@@ -119,7 +119,7 @@ public final class FullpackCommands {
                     com.koper.koper_lib.quest.QuestPages.open(player);
                     return 1;
                 }))
-                .then(Commands.literal("dialog")
+                .then(Commands.literal("dialog").requires(KoperCommands::admin)
                     .executes(context -> {
                         var player = context.getSource().getPlayer();
                         if (player == null) return 0;
@@ -147,14 +147,14 @@ public final class FullpackCommands {
                             ids.isEmpty() ? "§e[Dialog] none loaded" : "§6[Dialog] §f" + String.join(", ", ids)));
                         return 1;
                     })))
-                .then(Commands.literal("make").executes(context -> {
+                .then(Commands.literal("make").requires(KoperCommands::admin).executes(context -> {
                     var player = context.getSource().getPlayer();
                     if (player == null) return 0;
                     com.koper.koper_lib.quest.QuestMaker.open(player);
                     return 1;
                 }))
                 .then(Commands.literal("list").executes(context -> questList(context.getSource())))
-                .then(Commands.literal("start")
+                .then(Commands.literal("start").requires(KoperCommands::admin)
                     .then(Commands.argument("id", StringArgumentType.greedyString())
                         .suggests((c, b) -> { com.koper.koper_lib.quest.QuestBook.ids().forEach(b::suggest); return b.buildFuture(); })
                         .executes(context -> {
@@ -172,7 +172,7 @@ public final class FullpackCommands {
                             }
                             return 1;
                         })))
-                .then(Commands.literal("reset")
+                .then(Commands.literal("reset").requires(KoperCommands::admin)
                     .then(Commands.argument("id", StringArgumentType.greedyString())
                         .suggests((c, b) -> { com.koper.koper_lib.quest.QuestBook.ids().forEach(b::suggest); return b.buildFuture(); })
                         .executes(context -> {

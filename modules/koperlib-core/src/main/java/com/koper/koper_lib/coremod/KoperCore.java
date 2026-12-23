@@ -25,6 +25,7 @@ public final class KoperCore implements ModInitializer {
         KoperModules.register("core", VERSION, KoperModules.Environment.COMMON,
             "commands", "config", "network", "native-loader");
         KoperCommands.init();
+        com.koper.koper_lib.api.core.KoperRec.install();
         KoperNetwork.init();
         KoperNetwork.clientbound("core", com.koper.koper_lib.api.core.BedrockCzastkaPayload.TYPE,
             com.koper.koper_lib.api.core.BedrockCzastkaPayload.CODEC);

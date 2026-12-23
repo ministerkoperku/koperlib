@@ -64,7 +64,7 @@ final class KfxShapeSourcesTest {
             KfxGraphJson.parse(graph("sigil", ",\"points\":6,\"skip\":2", 60)), 77L, Map.of());
         float[] properties = KfxNativeProgram.from(compiled).nodes().get(0).properties();
 
-        assertEquals(18, properties.length);
+        assertEquals(20, properties.length);
         assertEquals(6.0f, properties[16]);
         assertEquals(2.0f, properties[17]);
         assertEquals(0x44 / 255.0f, properties[12], 1.0e-4f, "red channel of #ff44ddff");

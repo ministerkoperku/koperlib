@@ -174,22 +174,72 @@ public final class VanillaBlockKender {
         return true;
     }
 
+    public static boolean scaledReady(BlockState block, byte faceMask, net.minecraft.core.BlockPos worldPos) {
+        if (!frameOpen || !KenderFrame.vulkanActive() || block.getRenderShape() != RenderShape.MODEL) return false;
+        Baked baked = cached(block, faceMask, worldPos);
+        if (baked.parts.isEmpty()) return false;
+        for (Part part : baked.parts) if (!part.mesh.gpuReady()) return false;
+        return true;
+    }
+
     public static boolean submitScaled(BlockState block, byte faceMask,
                                        float px, float py, float pz, Quaternionf rotation,
                                        float ox, float oy, float oz,
                                        float pieceX, float pieceY, float pieceZ, float scale,
                                        net.minecraft.core.BlockPos worldPos, int packedLight) {
-        if (!frameOpen || !com.koper.koper_lib.kender.KenderFrame.vulkanActive() || block.getRenderShape() != RenderShape.MODEL)
-            return false;
+        return submitScaled(block, faceMask, px, py, pz, rotation, ox, oy, oz, pieceX, pieceY, pieceZ, scale, worldPos,
+            packedLight, 0xFFFFFFFF);
+    }
+
+    // paint: ARGB every part's colour is multiplied by (a painted micro piece), 0xFFFFFFFF for none
+    public static boolean submitScaled(BlockState block, byte faceMask,
+                                       float px, float py, float pz, Quaternionf rotation,
+                                       float ox, float oy, float oz,
+                                       float pieceX, float pieceY, float pieceZ, float scale,
+                                       net.minecraft.core.BlockPos worldPos, int packedLight, int paint) {
+        if (!scaledReady(block, faceMask, worldPos)) return false;
         Baked baked = cached(block, faceMask, worldPos);
-        if (baked.parts.isEmpty()) return false;
 
         Matrix4f model = MODEL_TMP.translation(px, py, pz).rotate(rotation)
             .translate(ox - 0.5f + pieceX, oy - 0.5f + pieceY, oz - 0.5f + pieceZ)
             .scale(scale);
         int blockLight = (packedLight >> 4) & 15;
         int skyLight = (packedLight >> 20) & 15;
-        boolean ready = true;
+        for (Part part : baked.parts) {
+            if (TOUCHED.add(part)) part.writer = part.mesh.begin(32);
+            int tint = 0xFFFFFFFF;
+            if (part.tintIndex >= 0) {
+                try {
+                    var mc = Minecraft.getInstance();
+                    var tintSource = mc.getBlockColors().getTintSource(block, part.tintIndex);
+                    if (tintSource != null && mc.level != null)
+                        tint = 0xFF000000 | tintSource.colorInWorld(block, mc.level, worldPos);
+                } catch (Throwable ignored) {}
+            }
+            if (paint != 0xFFFFFFFF) {
+                int mixed = 0;
+                for (int shift = 0; shift < 32; shift += 8)
+                    mixed |= ((tint >>> shift & 0xFF) * (paint >>> shift & 0xFF) + 127) / 255 << shift;
+                tint = mixed;
+            }
+            part.writer.instance(model, blockLight, skyLight, tint);
+        }
+        return true;
+    }
+
+    // like submitScaled, with any affine map of the unit cube into the cell's space (12 floats: the images
+    // of x, y, z, then the origin) instead of a position and one scale
+    public static boolean submitTransformed(BlockState block, float px, float py, float pz, Quaternionf rotation,
+                                            float ox, float oy, float oz, float[] m,
+                                            net.minecraft.core.BlockPos worldPos, int packedLight) {
+        byte all = (byte) 63;
+        if (!scaledReady(block, all, worldPos)) return false;
+        Baked baked = cached(block, all, worldPos);
+        Matrix4f local = new Matrix4f(m[0], m[1], m[2], 0f, m[3], m[4], m[5], 0f, m[6], m[7], m[8], 0f, m[9], m[10], m[11], 1f);
+        Matrix4f model = MODEL_TMP.translation(px, py, pz).rotate(rotation)
+            .translate(ox - 0.5f, oy - 0.5f, oz - 0.5f).mul(local);
+        int blockLight = (packedLight >> 4) & 15;
+        int skyLight = (packedLight >> 20) & 15;
         for (Part part : baked.parts) {
             if (TOUCHED.add(part)) part.writer = part.mesh.begin(32);
             int tint = 0xFFFFFFFF;
@@ -202,10 +252,8 @@ public final class VanillaBlockKender {
                 } catch (Throwable ignored) {}
             }
             part.writer.instance(model, blockLight, skyLight, tint);
-            if (!part.mesh.gpuReady()) why(block, "mesh jeszcze nie na gpu");
-            ready &= part.mesh.gpuReady();
         }
-        return ready;
+        return true;
     }
 
     private static Baked bake(BlockState state, byte mask, net.minecraft.core.BlockPos pos,
@@ -224,21 +272,26 @@ public final class VanillaBlockKender {
                     .collectWithContext(model, level, pos, state, rng, modelParts);
             if (!lastBakeUsedContext) model.collectParts(rng, modelParts);
             Map<PartKey, List<BakedQuad>> groups = new HashMap<>();
+            List<BakedQuad> ordered = new ArrayList<>();
             for (BlockStateModelPart modelPart : modelParts) {
-                add(groups, modelPart.getQuads(null));
+                add(groups, ordered, modelPart.getQuads(null));
                 for (Direction direction : Direction.values()) {
-                    if (visible(mask, direction)) add(groups, modelPart.getQuads(direction));
+                    if (visible(mask, direction)) add(groups, ordered, modelPart.getQuads(direction));
                 }
             }
+            var lift = coplanarLift(ordered);
             List<Part> parts = new ArrayList<>();
             for (var entry : groups.entrySet()) {
                 PartKey pk = entry.getKey();
-                float[] verts = quads(entry.getValue());
+                float[] verts = quads(entry.getValue(), lift);
                 if (verts.length == 0) continue;
                 Identifier id = Identifier.fromNamespaceAndPath("koper_lib", "vanilla_block/part_" + IDS.incrementAndGet());
                 var material = pk.layer.translucent() ? KenderRenderAPI.Material.TRANSLUCENT
                     : pk.layer == ChunkSectionLayer.SOLID ? KenderRenderAPI.Material.SOLID : KenderRenderAPI.Material.CUTOUT;
-                parts.add(new Part(KenderRenderAPI.mesh(id, verts, pk.atlas, material, KenderRenderAPI.Usage.DYNAMIC), pk.tintIndex));
+                var mesh = KenderRenderAPI.mesh(id, verts, pk.atlas, material, KenderRenderAPI.Usage.DYNAMIC);
+                mesh.markCullBack();
+                KenderSurfaces.apply(mesh, state);
+                parts.add(new Part(mesh, pk.tintIndex));
             }
             return new Baked(parts);
         } catch (Throwable t) {
@@ -247,23 +300,85 @@ public final class VanillaBlockKender {
         }
     }
 
-    private static void add(Map<PartKey, List<BakedQuad>> groups, List<BakedQuad> quads) {
+    private static void add(Map<PartKey, List<BakedQuad>> groups, List<BakedQuad> ordered, List<BakedQuad> quads) {
         for (BakedQuad quad : quads) {
             var info = quad.materialInfo();
             PartKey key = new PartKey(info.sprite().atlasLocation(), info.layer(), info.tintIndex());
             groups.computeIfAbsent(key, k -> new ArrayList<>()).add(quad);
+            ordered.add(quad);
         }
     }
 
-    private static float[] quads(List<BakedQuad> quads) {
+    private static PartKey keyOf(BakedQuad quad) {
+        var info = quad.materialInfo();
+        return new PartKey(info.sprite().atlasLocation(), info.layer(), info.tintIndex());
+    }
+
+    // vanilla draws a model's quads in order from one buffer, so a decal on the same plane as the
+    // face under it (redstone dust: tinted line + plain overlay) simply lands on top. split into one
+    // mesh per tint/layer, the two have identical depth and whichever mesh native happens to draw
+    // last wins — the dust flickered and its overlay never lit up. a later quad that shares the plane
+    // with an earlier quad of ANOTHER mesh gets lifted 1/1024 block per layer along its normal, so
+    // depth gives the vanilla order no matter what order the meshes are drawn in.
+    private static final float LIFT = 1f / 1024f;
+
+    private static java.util.IdentityHashMap<BakedQuad, Float> coplanarLift(List<BakedQuad> ordered) {
+        java.util.IdentityHashMap<BakedQuad, Float> lift = new java.util.IdentityHashMap<>();
+        for (int i = 1; i < ordered.size(); i++) {
+            BakedQuad quad = ordered.get(i);
+            PartKey key = keyOf(quad);
+            int under = 0;
+            for (int j = 0; j < i; j++) {
+                BakedQuad other = ordered.get(j);
+                if (other.direction() != quad.direction() || keyOf(other).equals(key)) continue;
+                if (samePlane(quad, other) && overlaps(quad, other)) under = Math.max(under, Math.round(lift.getOrDefault(other, 0f) / LIFT) + 1);
+            }
+            if (under > 0) lift.put(quad, under * LIFT);
+        }
+        return lift;
+    }
+
+    private static boolean samePlane(BakedQuad a, BakedQuad b) {
+        Vector3fc n = a.direction().getUnitVec3f();
+        Vector3fc pa = a.position(0), pb = b.position(0);
+        float da = n.x() * pa.x() + n.y() * pa.y() + n.z() * pa.z();
+        float db = n.x() * pb.x() + n.y() * pb.y() + n.z() * pb.z();
+        return Math.abs(da - db) < 1e-4f;
+    }
+
+    // flat quads on one plane: their boxes have zero size along the normal, so the overlap has to
+    // be a real area on the other two axes, not a shared edge
+    private static boolean overlaps(BakedQuad a, BakedQuad b) {
+        float[] ba = bounds(a), bb = bounds(b);
+        int open = 0;
+        for (int axis = 0; axis < 3; axis++) {
+            float shared = Math.min(ba[axis + 3], bb[axis + 3]) - Math.max(ba[axis], bb[axis]);
+            if (shared < -1e-4f) return false;
+            if (shared > 1e-4f) open++;
+        }
+        return open >= 2;
+    }
+
+    private static float[] bounds(BakedQuad quad) {
+        float[] b = {Float.MAX_VALUE, Float.MAX_VALUE, Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE};
+        for (int i = 0; i < 4; i++) {
+            Vector3fc p = quad.position(i);
+            b[0] = Math.min(b[0], p.x()); b[1] = Math.min(b[1], p.y()); b[2] = Math.min(b[2], p.z());
+            b[3] = Math.max(b[3], p.x()); b[4] = Math.max(b[4], p.y()); b[5] = Math.max(b[5], p.z());
+        }
+        return b;
+    }
+
+    private static float[] quads(List<BakedQuad> quads, java.util.IdentityHashMap<BakedQuad, Float> lift) {
         float[] out = new float[quads.size() * 4 * KenderRenderAPI.VERTEX_FLOATS];
         int at = 0;
         for (BakedQuad quad : quads) {
             Vector3fc normal = quad.direction().getUnitVec3f();
+            float up = lift.getOrDefault(quad, 0f);
             for (int i = 0; i < 4; i++) {
                 Vector3fc pos = quad.position(i);
                 long uv = quad.packedUV(i);
-                out[at++] = pos.x(); out[at++] = pos.y(); out[at++] = pos.z();
+                out[at++] = pos.x() + normal.x() * up; out[at++] = pos.y() + normal.y() * up; out[at++] = pos.z() + normal.z() * up;
                 out[at++] = UVPair.unpackU(uv); out[at++] = UVPair.unpackV(uv);
                 out[at++] = normal.x(); out[at++] = normal.y(); out[at++] = normal.z();
             }

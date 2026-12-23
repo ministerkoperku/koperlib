@@ -284,6 +284,15 @@ public final class KenderBridge {
 
     /** Hand MC's live Vulkan handles + real attachment formats to Rust so it shares MC's device. 0 = ok.
      *  colorFmt/depthFmt = MC's main-target VkFormat (VulkanConst.toVk); the pipeline MUST match or nothing draws. */
+    // before vkInit: on two-GPU laptops the first enumerated device is not always MC's
+    public static void vkSetPhysicalDevice(long physical) {
+        if (!isOk() || physical == 0L) return;
+        var h = fn("kender_vk_set_physical_device", FunctionDescriptor.ofVoid(JAVA_LONG));
+        if (h == null) return;
+        try { h.invoke(physical); }
+        catch (Throwable e) { KoperCore.LOGGER.warn("[Kender] vkSetPhysicalDevice fail: {}", e.getMessage()); }
+    }
+
     public static int vkInit(long instance, long device, long queue, int family, int colorFmt, int depthFmt) {
         if (!isOk()) return -1;
         var h = fn("kender_vk_init", DESC_VK_INIT);
@@ -397,6 +406,46 @@ public final class KenderBridge {
         } catch (Throwable e) { return -1; }
     }
 
+    private static final FunctionDescriptor DESC_GEO_GM_MATERIAL =
+        FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT, JAVA_INT);
+    private static final FunctionDescriptor DESC_GEO_SURFACE =
+        FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_FLOAT, JAVA_FLOAT);
+
+    /** Draw kender geometry into GreenMarine's open material capture pass. >=0 = models drawn. */
+    public static int geoDrawMaterial(long cmd, int width, int height, float[] viewProj,
+                                      int color0Format, int color1Format, int depthFormat) {
+        if (!isOk() || viewProj == null || viewProj.length < 16) return -1;
+        var h = fn("kender_geo_draw_material", DESC_GEO_GM_MATERIAL);
+        if (h == null) return -1;
+        try (Arena a = Arena.ofConfined()) {
+            return (int) h.invoke(cmd, width, height, a.allocateFrom(JAVA_FLOAT, viewProj),
+                color0Format, color1Format, depthFormat);
+        } catch (Throwable e) { return -1; }
+    }
+
+    private static final FunctionDescriptor DESC_GEO_RT_OVERLAY =
+        FunctionDescriptor.of(JAVA_INT, JAVA_LONG, ADDRESS, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT, JAVA_LONG, JAVA_LONG, JAVA_LONG);
+
+    /** GreenMarine RT on kender's own pixels, right after the world-pass draw. >=0 = models redrawn. */
+    public static int geoDrawRtOverlay(long cmd, float[] viewProj, float camX, float camY, float camZ,
+                                       long lightingView, long reflectionView, long captureView) {
+        if (!isOk() || viewProj == null || viewProj.length < 16) return -1;
+        var h = fn("kender_geo_draw_rt_overlay", DESC_GEO_RT_OVERLAY);
+        if (h == null) return -1;
+        try (Arena a = Arena.ofConfined()) {
+            return (int) h.invoke(cmd, a.allocateFrom(JAVA_FLOAT, viewProj), camX, camY, camZ,
+                lightingView, reflectionView, captureView);
+        } catch (Throwable e) { return -1; }
+    }
+
+    /** GreenMarine surface class and roughness of one model; an older native ignores it. */
+    public static int geoSetSurface(long id, float surfaceClass, float roughness) {
+        if (!isOk()) return -1;
+        var h = fn("kender_geo_set_surface", DESC_GEO_SURFACE);
+        if (h == null) return -1;
+        try { return (int) h.invoke(id, surfaceClass, roughness); } catch (Throwable e) { return -1; }
+    }
+
     /** Ship pose folded in before every instance, so kontra instances can stay in ship-local space. */
     public static int geoSetParent(long id, float[] m16) {
         if (!isOk()) return -1;
@@ -463,7 +512,7 @@ public final class KenderBridge {
         return ENTITY_PASS_READY;
     }
 
-    /** Bind a model's texture (raw VkImageView from MC). Called once per model (texture doesn't change). 0 = ok. */
+    /** Bind a model's texture (raw VkImageView from MC). A replaced texture is followed by KenderVk.refreshTextureViews. 0 = ok. */
     public static int geoSetTexture(long id, long imageView) {
         if (!isOk() || imageView == 0L) return -1;
         var h = fn("kender_geo_set_texture", DESC_GEO_TEX);
@@ -473,7 +522,33 @@ public final class KenderBridge {
         } catch (Throwable e) { return -1; }
     }
 
+    /** Old view, new view, old, new...: every model on an old one moves to its new one, 0 stops drawing it. */
+    public static int geoSwapTextures(long[] pairs) {
+        if (!isOk()) return -1;
+        var h = fn("kender_geo_swap_textures", DESC_GEO_FOG);
+        if (h == null) return -1;
+        try (Arena a = Arena.ofConfined()) {
+            return (int) h.invoke(a.allocateFrom(JAVA_LONG, pairs), pairs.length);
+        } catch (Throwable e) { return -1; }
+    }
+
+    /** Borrowed addon texture view; zero albedo detaches all associations before resource retirement. */
+    public static int geoSetTextureMaterial(long albedoView,long materialView) {
+        if(!isOk())return -1;
+        var h=fn("kender_geo_set_texture_material",DESC_GEO_TEX);
+        if(h==null)return -1;
+        try {return (int)h.invoke(albedoView,materialView);}catch(Throwable failure){return -1;}
+    }
+
     /** Kinetic model — instances carry axis/speed/offset/pivot, shader spins them. Before first instances. */
+    /** One-sided faces like the chunk renderer; an older native without it just keeps drawing both sides. */
+    public static int geoSetCullBack(long id) {
+        if (!isOk()) return -1;
+        var h = fn("kender_geo_set_cull_back", DESC_GEO_DYN);
+        if (h == null) return -1;
+        try { return (int) h.invoke(id); } catch (Throwable e) { return -1; }
+    }
+
     public static int geoSetSpin(long id) {
         if (!isOk()) return -1;
         var h = fn("kender_geo_set_spin", DESC_GEO_DYN);
@@ -515,6 +590,33 @@ public final class KenderBridge {
 
     private static final FunctionDescriptor DESC_GEO_TIME =
         FunctionDescriptor.of(JAVA_INT, JAVA_FLOAT);
+
+    private static final FunctionDescriptor DESC_GEO_SUN =
+        FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG);
+
+    /** A shader mod's sun shadow maps for this frame: 6 depth image views + its shadow UBO. views null = none. */
+    public static int geoSetSunShadows(long[] views, long buffer, long offset, long range) {
+        if (!isOk()) return -1;
+        var h = fn("kender_geo_set_sun_shadows", DESC_GEO_SUN);
+        if (h == null) return -1;
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment seg = views == null ? MemorySegment.NULL : a.allocateFrom(JAVA_LONG, views);
+            return (int) h.invoke(seg, views == null ? 0 : views.length, buffer, offset, range);
+        } catch (Throwable e) { return -1; }
+    }
+
+    private static final FunctionDescriptor DESC_GEO_FOG =
+        FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT);
+
+    /** This frame's vanilla fog for kender's shaders, 16 floats (see KenderFrame.FOG). */
+    public static int geoSetFog(float[] fog) {
+        if (!isOk() || fog == null || fog.length < 16) return -1;
+        var h = fn("kender_geo_set_fog", DESC_GEO_FOG);
+        if (h == null) return -1;
+        try (Arena a = Arena.ofConfined()) {
+            return (int) h.invoke(a.allocateFrom(JAVA_FLOAT, fog), fog.length);
+        } catch (Throwable e) { return -1; }
+    }
 
     /** Hand the shader MC's level lightmap. Until this lands the frag falls back to the old approximation. */
     public static int geoSetLightmap(long imageView) {
@@ -573,12 +675,24 @@ public final class KenderBridge {
         return geoSetInstancesSkinned(id, data, data == null ? 0 : data.length);
     }
 
+    public static final int SKINNED_INSTANCE_FLOATS = 22;
+    private static final java.util.Set<Long> BAD_SKIN_STRIDE = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
     public static int geoSetInstancesSkinned(long id, float[] data, int floatCount) {
         if (!isOk()) return -1;
         var h = fn("kender_geo_set_instances_skinned", DESC_GEO_INST);
         if (h == null) return -1;
         try {
             int count = data == null ? 0 : Math.min(Math.max(floatCount, 0), data.length);
+            // native divides by 22 and drops the rest, so a caller on an old layout draws nothing
+            // and says nothing. refuse it instead: the caller falls back to the CPU path
+            if (count % SKINNED_INSTANCE_FLOATS != 0) {
+                if (BAD_SKIN_STRIDE.add(id))
+                    com.koper.koper_lib.coremod.KoperCore.LOGGER.error(
+                        "[Kender] skinned instances for model {} are {} floats, not a multiple of {}: GPU skinning does not work for it",
+                        id, count, SKINNED_INSTANCE_FLOATS);
+                return -1;
+            }
             return (int) h.invoke(id, scratch(data, count), count);
         } catch (Throwable e) { return -1; }
     }
@@ -952,6 +1066,137 @@ public final class KenderBridge {
     // ── internal ─────────────────────────────────────────────────────────────
 
     // delegate to RustBridge fn cache — same DLL, no double load
+    // ── baked hull chunks ─────────────────────────────────────────────────────────
+    // the render loop calls these once per body per frame and per chunk per edit, never per block.
+    // a refused native call means missing geometry, so unlike the setters above they say so.
+
+    private static final FunctionDescriptor DESC_HULL_CHUNK =
+        FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_INT, ADDRESS, ADDRESS, JAVA_FLOAT);
+    private static final FunctionDescriptor DESC_HULL_MESH =
+        FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_LONG, ADDRESS, JAVA_LONG);
+    private static final FunctionDescriptor DESC_HULL_LIGHT =
+        FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT, JAVA_FLOAT, JAVA_FLOAT);
+    private static final FunctionDescriptor DESC_HULL_LIGHT_PROBES =
+        FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT, JAVA_FLOAT, JAVA_FLOAT, JAVA_INT, JAVA_INT);
+    private static final FunctionDescriptor DESC_HULL_LOD =
+        FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT, JAVA_INT);
+    private static final FunctionDescriptor DESC_HULL_SLOT =
+        FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT);
+    private static final FunctionDescriptor DESC_HULL_POSE =
+        FunctionDescriptor.ofVoid(JAVA_LONG, ADDRESS, ADDRESS);
+    private static final FunctionDescriptor DESC_HULL_ID = FunctionDescriptor.ofVoid(JAVA_LONG);
+    private static final FunctionDescriptor DESC_HULL_NONE = FunctionDescriptor.ofVoid();
+    private static final FunctionDescriptor DESC_HULL_STATS = FunctionDescriptor.ofVoid(ADDRESS);
+
+    private static final class HullScratch {
+        final Arena arena = Arena.ofConfined();
+        final MemorySegment a = arena.allocate(JAVA_FLOAT, 16);
+        final MemorySegment b = arena.allocate(JAVA_FLOAT, 8);
+        final MemorySegment stats = arena.allocate(JAVA_LONG, 5);
+        Arena meshArena = Arena.ofConfined();
+        MemorySegment mesh = meshArena.allocate(1 << 20, 8);
+        MemorySegment mesh(byte[] data, int length) {
+            if (length > mesh.byteSize()) {
+                meshArena.close();
+                meshArena = Arena.ofConfined();
+                mesh = meshArena.allocate(Long.highestOneBit(length - 1L) << 1, 8);
+            }
+            MemorySegment.copy(data, 0, mesh, JAVA_BYTE, 0, length);
+            return mesh;
+        }
+    }
+    private static final ThreadLocal<HullScratch> HULL_SCRATCH = ThreadLocal.withInitial(HullScratch::new);
+
+    private static void hullFailed(String what, Throwable cause) {
+        com.koper.koper_lib.coremod.KoperCore.LOGGER.error("[Kender] hull native call {} failed, giant bodies draw wrong", what, cause);
+    }
+
+    public static int hullSetChunk(long id, int slot, float[] origin, float[] centre, float radius) {
+        var h = fn("kender_hull_set_chunk", DESC_HULL_CHUNK);
+        if (!isOk() || h == null) return -1;
+        try {
+            HullScratch s = HULL_SCRATCH.get();
+            MemorySegment.copy(origin, 0, s.a, JAVA_FLOAT, 0, 3);
+            MemorySegment.copy(centre, 0, s.b, JAVA_FLOAT, 0, 3);
+            return (int) h.invoke(id, slot, s.a, s.b, radius);
+        } catch (Throwable t) { hullFailed("set_chunk", t); return -1; }
+    }
+
+    public static int hullSetMesh(long id, int slot, int lod, int layer, long atlas, byte[] bytes, int length) {
+        var h = fn("kender_hull_set_mesh", DESC_HULL_MESH);
+        if (!isOk() || h == null) return -1;
+        try {
+            MemorySegment data = length == 0 ? MemorySegment.NULL : HULL_SCRATCH.get().mesh(bytes, length);
+            return (int) h.invoke(id, slot, lod, layer, atlas, data, (long) length);
+        } catch (Throwable t) { hullFailed("set_mesh", t); return -1; }
+    }
+
+    public static void hullSetLight(long id, int slot, float block, float sky) {
+        var h = fn("kender_hull_set_light", DESC_HULL_LIGHT);
+        if (!isOk() || h == null) return;
+        try { h.invoke(id, slot, block, sky); } catch (Throwable t) { hullFailed("set_light", t); }
+    }
+
+    public static void hullSetLightProbes(long id, int slot, float block, float sky, int blockCorners, int skyCorners) {
+        if (!isOk()) return;
+        var h = fn("kender_hull_set_light_probes", DESC_HULL_LIGHT_PROBES);
+        if (h == null) {
+            hullSetLight(id, slot, block, sky);
+            return;
+        }
+        try { h.invoke(id, slot, block, sky, blockCorners, skyCorners); }
+        catch (Throwable t) { hullFailed("set_light_probes", t); }
+    }
+
+    public static void hullSetLod(long id, int slot, int lod) {
+        var h = fn("kender_hull_set_lod", DESC_HULL_LOD);
+        if (!isOk() || h == null) return;
+        try { h.invoke(id, slot, lod); } catch (Throwable t) { hullFailed("set_lod", t); }
+    }
+
+    public static void hullRemoveChunk(long id, int slot) {
+        var h = fn("kender_hull_remove_chunk", DESC_HULL_SLOT);
+        if (!isOk() || h == null) return;
+        try { h.invoke(id, slot); } catch (Throwable t) { hullFailed("remove_chunk", t); }
+    }
+
+    /** {@code pose}: rotation xyzw, then the world centre and radius of the body's bounding sphere. */
+    public static void hullSetPose(long id, float[] parent, float[] pose) {
+        var h = fn("kender_hull_set_pose", DESC_HULL_POSE);
+        if (!isOk() || h == null) return;
+        try {
+            HullScratch s = HULL_SCRATCH.get();
+            MemorySegment.copy(parent, 0, s.a, JAVA_FLOAT, 0, 16);
+            MemorySegment.copy(pose, 0, s.b, JAVA_FLOAT, 0, 8);
+            h.invoke(id, s.a, s.b);
+        } catch (Throwable t) { hullFailed("set_pose", t); }
+    }
+
+    public static void hullRemove(long id) {
+        var h = fn("kender_hull_remove", DESC_HULL_ID);
+        if (!isOk() || h == null) return;
+        try { h.invoke(id); } catch (Throwable t) { hullFailed("remove", t); }
+    }
+
+    public static void hullRemoveAll() {
+        var h = fn("kender_hull_remove_all", DESC_HULL_NONE);
+        if (!isOk() || h == null) return;
+        try { h.invoke(); } catch (Throwable t) { hullFailed("remove_all", t); }
+    }
+
+    /** bodies, chunks drawn, chunks considered, quads drawn, vertex megabytes. */
+    public static long[] hullStats() {
+        long[] out = new long[5];
+        var h = fn("kender_hull_stats", DESC_HULL_STATS);
+        if (!isOk() || h == null) return out;
+        try {
+            HullScratch s = HULL_SCRATCH.get();
+            h.invoke(s.stats);
+            MemorySegment.copy(s.stats, JAVA_LONG, 0, out, 0, 5);
+        } catch (Throwable t) { hullFailed("stats", t); }
+        return out;
+    }
+
     private static MethodHandle fn(String name, FunctionDescriptor desc) {
         return KenderNative.function(name, desc);
     }

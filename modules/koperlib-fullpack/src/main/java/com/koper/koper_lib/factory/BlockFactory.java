@@ -62,6 +62,14 @@ public class BlockFactory {
         
         if (alreadyRegistered) {
             if (!com.koper.koper_lib.loader.FullpackTombstones.claimBlock(id)) return;
+            // a block a mod registered in java can still be a big block through its pack json. only
+            // that flag crosses over: storing the whole json for java blocks changed how physics
+            // and grid code treat them
+            com.koper.koper_lib.api.bigblock.KoperBigBlocks.packDeclared(id, merged.bigBlock);
+            // a block this factory built is still ours: clearAll() wiped its json, and its events,
+            // shapes and connections read nothing until it is back
+            if (com.koper.koper_lib.loader.FullpackTombstones.isFactoryBlock(BuiltInRegistries.BLOCK.getValue(id)))
+                ContentRegistry.storeBlockData(merged.id, merged);
             refreshAssets(id, merged, json);
             // reload wiped the brain bindings but the Block object survives — hook it back up,
             // otherwise every placed machine loses its block entity until the game restarts
@@ -71,6 +79,8 @@ public class BlockFactory {
         }
 
         BlockBehaviour.Properties settings = ContentRegistry.createBlockSettings(merged.id);
+        // a big block's collision depends on whether its parts stand around it
+        if (Boolean.TRUE.equals(merged.bigBlock)) settings.dynamicShape();
 
         if (merged.hardness != null && merged.resistance != null) {
             settings.strength(merged.hardness, merged.resistance);
@@ -152,16 +162,24 @@ public class BlockFactory {
                 KoperBlockStates.addToDefinition(merged, builder);
             }
 
+            // see-through blocks drew the face against their own kind, so a wall of glass showed a
+            // frame inside every seam (owner 2026-12-09, pressure glass). vanilla glass skips that face
+            @Override
+            protected boolean skipRendering(BlockState state, BlockState neighbour, net.minecraft.core.Direction direction) {
+                if (Boolean.TRUE.equals(merged.cullAgainstSelf) && neighbour.is(this)) return true;
+                return super.skipRendering(state, neighbour, direction);
+            }
+
             @Override
             public BlockState getStateForPlacement(BlockPlaceContext context) {
                 BlockState placed = defaultBlockState();
                 String from = merged.facingFrom;
                 if (from != null && placed.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.HORIZONTAL_FACING)) {
                     placed = placed.setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.HORIZONTAL_FACING,
-                            context.getHorizontalDirection());
+                            turned(context.getHorizontalDirection(), merged.facingTurns));
                 } else if (from != null && placed.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.FACING)) {
                     placed = placed.setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.FACING,
-                            from.equals("face") ? context.getClickedFace() : context.getNearestLookingDirection());
+                            from.equals("face") ? context.getClickedFace() : turned(context.getNearestLookingDirection(), merged.facingTurns));
                 } else if (placed.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.HORIZONTAL_FACING)) {
                     placed = placed.setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.HORIZONTAL_FACING,
                             context.getHorizontalDirection().getOpposite());
@@ -178,7 +196,8 @@ public class BlockFactory {
                         top ? net.minecraft.world.level.block.state.properties.Half.TOP : net.minecraft.world.level.block.state.properties.Half.BOTTOM);
                 }
                 placed = KoperBlockConnections.stateFor(context.getLevel(), context.getClickedPos(), placed, merged);
-                return placed;
+                var offsetRule = com.koper.koper_lib.api.core.KoperPlacedOffset.rule(this);
+                return offsetRule == null ? placed : offsetRule.placed(placed, context);
             }
 
             // connected textures used to be refreshed only from setPlacedBy + destroy, so anything
@@ -298,13 +317,21 @@ public class BlockFactory {
             @Override
             protected net.minecraft.world.phys.shapes.VoxelShape getShape(BlockState state, BlockGetter level,
                     BlockPos pos, net.minecraft.world.phys.shapes.CollisionContext ctx) {
-                return KoperBlockShapes.visual(merged, this, state);
+                var offsetRule = com.koper.koper_lib.api.core.KoperPlacedOffset.rule(this);
+                if (offsetRule == null) return KoperBlockShapes.visual(merged, this, state);
+                var moved = offsetRule.offset(state);
+                return KoperBlockShapes.visual(merged, this, offsetRule.rest(state)).move(moved.x, moved.y, moved.z);
             }
 
             @Override
             protected net.minecraft.world.phys.shapes.VoxelShape getCollisionShape(BlockState state, BlockGetter level,
                     BlockPos pos, net.minecraft.world.phys.shapes.CollisionContext ctx) {
-                return KoperBlockShapes.collision(merged, this, state);
+                if (com.koper.koper_lib.api.bigblock.KoperBigBlocks.isBig(state))
+                    return com.koper.koper_lib.api.bigblock.KoperBigBlocks.collision(state, level, pos);
+                var offsetRule = com.koper.koper_lib.api.core.KoperPlacedOffset.rule(this);
+                if (offsetRule == null) return KoperBlockShapes.collision(merged, this, state);
+                var moved = offsetRule.offset(state);
+                return KoperBlockShapes.collision(merged, this, offsetRule.rest(state)).move(moved.x, moved.y, moved.z);
             }
         };
 
@@ -318,7 +345,14 @@ public class BlockFactory {
         bindBrain(customBlock, merged);
 
         emitBlockAssets(id, merged, json);
-        KoperLib.LOGGER.info("BlockFactory: Registered block: " + merged.id);
+        com.koper.koper_lib.core.KoperLog.detail(KoperLib.LOGGER, "BlockFactory: Registered block: " + merged.id);
+    }
+
+    // up/down stay put, only the horizontal ring turns
+    static net.minecraft.core.Direction turned(net.minecraft.core.Direction d, int quarterTurns) {
+        if (d.getAxis().isVertical()) return d;
+        for (int i = 0; i < quarterTurns; i++) d = d.getCounterClockWise();
+        return d;
     }
 
     private static void spillBrain(Level level, BlockPos pos) {
@@ -378,8 +412,8 @@ public class BlockFactory {
                     Identifier.fromNamespaceAndPath(id.getNamespace(), "loot_table/blocks/" + id.getPath() + ".json"), lootJson);
         } else if (Boolean.TRUE.equals(merged.dropsSelf)) {
             String lootJson = """
-                {"type":"minecraft:block","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"%s"}],"condition":{"type":"minecraft:survives_explosion"}}]}
-                """.formatted(merged.id);
+                {"type":"minecraft:block","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"%s"%s}],"condition":{"type":"minecraft:survives_explosion"}}]}
+                """.formatted(merged.id, keepStatesFunction(merged));
             KoperLib.VIRTUAL_PACK.addServerAsset(
                     Identifier.fromNamespaceAndPath(id.getNamespace(), "loot_table/blocks/" + id.getPath() + ".json"), lootJson);
         }
@@ -645,6 +679,39 @@ public class BlockFactory {
 
     private static void addAssetState(java.util.List<String> out, String state) {
         if (!out.contains(state)) out.add(state);
+    }
+
+    // "keep_states": the drop copies those states into the item's block_state component, so placing it
+    // puts the same block back. an int state still at its lowest value is left off: a part nobody
+    // upgraded stays a plain item and stacks with a crafted one
+    static String keepStatesFunction(KoperBlockData data) {
+        if (data.keepStates == null || data.keepStates.isEmpty()) return "";
+        StringBuilder names = new StringBuilder(), stock = new StringBuilder();
+        boolean allInts = true;
+        for (String keep : data.keepStates) {
+            String spec = null;
+            for (String state : data.stateProperties) {
+                String[] parts = state.split(":");
+                if (state.equals(keep) || parts.length >= 2 && parts[1].equals(keep)) spec = state;
+            }
+            if (spec == null) {
+                KoperLib.LOGGER.error("[BlockFactory] {}: keep_states names '{}', which is not one of its states; drops of this block do not keep it", data.id, keep);
+                continue;
+            }
+            if (names.length() > 0) names.append(',');
+            names.append('"').append(keep).append('"');
+            String[] parts = spec.split(":");
+            if (parts.length == 4 && parts[0].equals("int")) {
+                if (stock.length() > 0) stock.append(',');
+                stock.append('"').append(keep).append("\":\"").append(parts[2]).append('"');
+            } else allInts = false;
+        }
+        if (names.length() == 0) return "";
+        // 26.3 loot format: one "modifier" on the entry, one "condition" on the modifier
+        String condition = allInts
+                ? ",\"condition\":{\"type\":\"minecraft:inverted\",\"term\":{\"type\":\"minecraft:match_block\",\"blocks\":\"%s\",\"state\":{%s}}}".formatted(data.id, stock)
+                : "";
+        return ",\"modifier\":{\"type\":\"minecraft:copy_state\",\"block\":\"%s\",\"properties\":[%s]%s}".formatted(data.id, names, condition);
     }
 
     private static String customDropsLoot(KoperBlockData data) {

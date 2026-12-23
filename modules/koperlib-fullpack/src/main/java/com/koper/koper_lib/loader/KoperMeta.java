@@ -26,13 +26,47 @@ public class KoperMeta {
     public final List<String> requiresPacks;  // pack folder names or namespaces this pack needs
     public final List<String> requiresMods;   // fabric mod IDs this pack needs
     public final List<String> downloadLinks;  // optional HTTPS pages/files, shown only for manual use
+    public final Api api;
+
+    /**
+     * What the pack declares about the scripting API.
+     * {@code version} is the apiver it was written against ("" = whatever this KoperLib ships),
+     * {@code none} is "api": "none" (noapiver), {@code sandbox} false asks for Lua outside the sandbox.
+     */
+    public record Api(String version, List<String> experimental, boolean allExperimental,
+                      boolean none, boolean sandbox) {
+        public static final Api DEFAULT = new Api("", List.of(), false, false, true);
+
+        public Api {
+            experimental = List.copyOf(experimental);
+        }
+
+        public boolean wantsOutsideSandbox() {
+            return none && !sandbox;
+        }
+
+        static Api parse(JsonObject json) {
+            String version = str(json, "api_version", "");
+            boolean none = json.has("api") && "none".equalsIgnoreCase(json.get("api").getAsString());
+            boolean all = false;
+            List<String> features = List.of();
+            if (json.has("experimental")) {
+                var el = json.get("experimental");
+                if (el.isJsonArray()) features = strList(json, "experimental");
+                else if (el.isJsonPrimitive()) all = el.getAsBoolean();
+            }
+            boolean sandbox = !json.has("sandbox") || json.get("sandbox").getAsBoolean();
+            return new Api(version, features, all, none, sandbox);
+        }
+    }
 
     // set by FullPackLoader after loading; points to the pack dir on disk — used by dev watcher
     public Path sourcePath;
 
     private KoperMeta(String packFormat, String name, String namespace, String description,
                       String author, String version, String koperlibMin, boolean isLegacy,
-                      List<String> requiresPacks, List<String> requiresMods, List<String> downloadLinks) {
+                      List<String> requiresPacks, List<String> requiresMods, List<String> downloadLinks,
+                      Api api) {
         this.packFormat = packFormat;
         this.name = name;
         this.namespace = namespace;
@@ -44,6 +78,7 @@ public class KoperMeta {
         this.requiresPacks = Collections.unmodifiableList(requiresPacks);
         this.requiresMods  = Collections.unmodifiableList(requiresMods);
         this.downloadLinks = Collections.unmodifiableList(downloadLinks);
+        this.api = api == null ? Api.DEFAULT : api;
     }
 
     public static KoperMeta load(File packDir) {
@@ -79,7 +114,7 @@ public class KoperMeta {
             String minVer  = str(json, "koperlib",   "");
 
             return new KoperMeta("K1", name, ns, desc, author, version, minVer, false,
-                List.of(), List.of(), strListEither(json, "download_links", "downloads"));
+                List.of(), List.of(), strListEither(json, "download_links", "downloads"), Api.parse(json));
         } catch (Exception e) {
             KoperLib.LOGGER.warn("Failed to parse fullpack.json in {}: {}", dirName, e.getMessage());
             return null;
@@ -102,7 +137,8 @@ public class KoperMeta {
             List<String> reqMods  = strList(json, "requires_mods");
             List<String> links = strListEither(json, "download_links", "downloads");
 
-            return new KoperMeta(format, name, ns, desc, author, version, minVer, false, reqPacks, reqMods, links);
+            return new KoperMeta(format, name, ns, desc, author, version, minVer, false, reqPacks, reqMods, links,
+                Api.parse(json));
         } catch (Exception e) {
             KoperLib.LOGGER.warn("Failed to parse pack.kopermeta in {}: {}", dirName, e.getMessage());
             return null;
@@ -123,7 +159,7 @@ public class KoperMeta {
                 if (kl.has("namespace")) ns = kl.get("namespace").getAsString();
             }
 
-            return new KoperMeta("legacy", dirName, ns, desc, "", "1.0.0", "", true, List.of(), List.of(), List.of());
+            return new KoperMeta("legacy", dirName, ns, desc, "", "1.0.0", "", true, List.of(), List.of(), List.of(), Api.DEFAULT);
         } catch (Exception e) {
             KoperLib.LOGGER.warn("Failed to parse pack.mcmeta in {}: {}", dirName, e.getMessage());
             return null;

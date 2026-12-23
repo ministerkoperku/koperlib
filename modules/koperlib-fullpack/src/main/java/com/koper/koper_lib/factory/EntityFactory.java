@@ -187,7 +187,7 @@ public class EntityFactory {
             }
             }
 
-            KoperLib.LOGGER.info("EntityFactory: Registered entity: " + merged.id + " (AI: " + merged.aiType + ")");
+            com.koper.koper_lib.core.KoperLog.detail(KoperLib.LOGGER, "EntityFactory: Registered entity: " + merged.id + " (AI: " + merged.aiType + ")");
         }
 
         ENTITY_DATA.put(entityId, merged);
