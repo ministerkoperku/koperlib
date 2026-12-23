@@ -26,7 +26,7 @@ Khysics turns a group of blocks into a physics body. It falls, tips over, rolls,
 
 ![A Mechanics Dream car driving over rough ground and rocks with the player riding in the seat](../../branding/media/khysics-vehicle.webp)
 
-*A Mechanics Dream car with suspension, steering, engine and mounted drill driving across rough ground while the player rides in the seat.*
+*A simple Mechanics Dream car: wheels, steering, an engine and a seat, driving through rubble with the player on board.*
 
 Khysics is a library. It gives mods the physics, and the mods decide what you build with it. **Mechanics Dream** is the main one: cars, planes, boats and machines.
 
