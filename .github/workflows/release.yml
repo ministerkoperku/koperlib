@@ -16,7 +16,8 @@ jobs:
         include:
           # the older ubuntu keeps the glibc the linux libraries ask for low
           - { os: ubuntu-22.04, name: linux, targets: "x86_64-unknown-linux-gnu x86_64-pc-windows-gnu aarch64-linux-android" }
-          - { os: macos-latest, name: macos, targets: "aarch64-apple-darwin x86_64-apple-darwin" }
+          # zig links these without a mac: github's mac runners can keep a job queued until it is cancelled
+          - { os: ubuntu-22.04, name: macos, targets: "aarch64-apple-darwin x86_64-apple-darwin" }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -28,10 +29,17 @@ jobs:
       - name: Windows linker
         if: matrix.name == 'linux'
         run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
+      - name: Mac linker
+        if: matrix.name == 'macos'
+        run: |
+          python3 -m pip install --user ziglang==0.13.0 cargo-zigbuild==0.20.1
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Build
         working-directory: engine
         shell: bash
         run: |
+          build=build
+          [ "${{ matrix.name }}" = macos ] && build=zigbuild
           if [ "${{ matrix.name }}" = linux ]; then
             ndk="${ANDROID_NDK_HOME:-$ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
             export CC_aarch64_linux_android="$ndk/aarch64-linux-android26-clang"
@@ -40,7 +48,7 @@ jobs:
             export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
           fi
           for target in ${{ matrix.targets }}; do
-            cargo build --release --locked --target "$target"
+            cargo "$build" --release --locked --target "$target"
             mkdir -p "../natives/$target/release"
             find "target/$target/release" -maxdepth 1 -type f \( -name '*.so' -o -name '*.dll' -o -name '*.dylib' \) -exec cp {} "../natives/$target/release/" \;
           done
